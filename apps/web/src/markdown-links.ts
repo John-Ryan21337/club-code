@@ -9,6 +9,7 @@ const RELATIVE_FILE_PATH_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+(?::\d
 const RELATIVE_FILE_NAME_PATTERN = /^[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+(?::\d+){0,2}$/;
 const POSITION_SUFFIX_PATTERN = /:\d+(?::\d+)?$/;
 const POSITION_ONLY_PATTERN = /^\d+(?::\d+)?$/;
+const PARENT_PATH_SEGMENT_PATTERN = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 const POSIX_FILE_ROOT_PREFIXES = [
   "/Users/",
   "/home/",
@@ -49,7 +50,7 @@ function unwrapMarkdownLinkDestination(value: string): string {
   return value.startsWith("<") && value.endsWith(">") ? value.slice(1, -1) : value;
 }
 
-export function normalizeMarkdownLinkDestination(value: string): string {
+function normalizeMarkdownLinkDestination(value: string): string {
   return unwrapMarkdownLinkDestination(value.trim());
 }
 
@@ -66,13 +67,10 @@ function normalizeWindowsDrivePath(path: string): string {
   return /^\/[A-Za-z]:[\\/]/.test(path) ? path.slice(1) : path;
 }
 
-function parseFileUrlHref(
-  href: string,
-  options?: { readonly decodePath?: boolean },
-): { path: string; hash: string } | null {
+function parseFileUrlHref(href: string): { path: string; hash: string } | null {
   try {
     const parsed = new URL(href);
-    if (parsed.protocol.toLowerCase() !== "file:") return null;
+    if (parsed.protocol !== "file:" || parsed.hostname) return null;
 
     const rawPath = parsed.pathname;
     if (rawPath.length === 0) return null;
@@ -81,20 +79,12 @@ function parseFileUrlHref(
     const normalizedPath = normalizeWindowsDrivePath(rawPath);
 
     return {
-      path: options?.decodePath === false ? normalizedPath : safeDecode(normalizedPath),
+      path: safeDecode(normalizedPath),
       hash: parsed.hash,
     };
   } catch {
     return null;
   }
-}
-
-export function rewriteMarkdownFileUriHref(href: string | undefined): string | null {
-  if (!href) return null;
-  const normalizedHref = normalizeMarkdownLinkDestination(href);
-  const target = parseFileUrlHref(normalizedHref, { decodePath: false });
-  if (!target) return null;
-  return `${target.path}${target.hash}`;
 }
 
 function looksLikePosixFilesystemPath(path: string): boolean {
@@ -136,6 +126,7 @@ function stripTrailingSeparators(path: string): string {
 
 function normalizePathForWorkspaceComparison(path: string): string {
   const normalized = stripTrailingSeparators(normalizeWindowsDrivePath(path).replaceAll("\\", "/"));
+  if (PARENT_PATH_SEGMENT_PATTERN.test(normalized)) return "";
   return WINDOWS_DRIVE_PATH_PATTERN.test(normalized) || normalized.startsWith("//")
     ? normalized.toLowerCase()
     : normalized;
@@ -209,18 +200,18 @@ export function resolveMarkdownFileLinkTarget(
 ): string | null {
   if (!href) return null;
   const rawHref = normalizeMarkdownLinkDestination(href);
-  if (rawHref.length === 0 || rawHref.startsWith("#")) return null;
+  if (rawHref.length === 0 || rawHref.startsWith("#") || rawHref.startsWith("//")) return null;
 
   const fileUrlTarget = rawHref.toLowerCase().startsWith("file:")
     ? parseFileUrlHref(rawHref)
     : null;
   const source = fileUrlTarget ?? stripSearchAndHash(rawHref);
   const decodedPath = normalizeWindowsDrivePath(
-    fileUrlTarget ? source.path.trim() : safeDecode(source.path.trim()),
+    fileUrlTarget ? source.path : safeDecode(source.path.trim()),
   );
   const decodedHash = safeDecode(source.hash.trim());
 
-  if (decodedPath.length === 0) return null;
+  if (decodedPath.length === 0 || decodedPath.includes("\0")) return null;
   if (
     !WINDOWS_DRIVE_PATH_PATTERN.test(decodedPath) &&
     !WINDOWS_UNC_PATH_PATTERN.test(decodedPath) &&

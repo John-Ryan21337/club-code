@@ -17,9 +17,8 @@ import React, {
   useState,
   type ReactNode,
 } from "react";
-import type { Components, ExtraProps } from "react-markdown";
+import type { AllowElement, Components, ExtraProps, Options } from "react-markdown";
 import ReactMarkdown from "react-markdown";
-import { defaultUrlTransform } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -34,10 +33,9 @@ import { LRUCache } from "../lib/lruCache";
 import { copyTextToClipboard } from "../lib/copyToClipboard";
 import { useTheme } from "../hooks/useTheme";
 import {
-  normalizeMarkdownLinkDestination,
   resolveMarkdownFileLinkMeta,
   resolveWorkspaceDownloadTarget,
-  rewriteMarkdownFileUriHref,
+  type MarkdownFileLinkMeta,
 } from "../markdown-links";
 import { readLocalApi } from "../localApi";
 import { getLocalShellCapabilities } from "../localCapabilities";
@@ -77,6 +75,7 @@ interface ChatMarkdownProps {
 }
 
 const EMPTY_MARKDOWN_SKILLS: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">> = [];
+const EMPTY_WORKSPACE_ROOTS: ReadonlyArray<string> = [];
 const MarkdownStreamingContext = createContext(false);
 
 // Keep the component type stable across text chunks. An inline renderer in the
@@ -368,7 +367,6 @@ interface MarkdownFileLinkProps {
   className?: string | undefined;
 }
 
-const MARKDOWN_LINK_HREF_PATTERN = /\[[^\]]*]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g;
 const MARKDOWN_FILE_LINK_CLASS_NAME =
   "chat-markdown-file-link relative top-[2px] max-w-full no-underline";
 const MARKDOWN_FILE_LINK_ICON_CLASS_NAME = "chat-markdown-file-link-icon size-3.5 shrink-0";
@@ -446,19 +444,42 @@ function buildFileLinkParentSuffixByPath(filePaths: ReadonlyArray<string>): Map<
   return suffixByPath;
 }
 
-function extractMarkdownLinkHrefs(text: string): string[] {
-  const hrefs: string[] = [];
-  for (const match of text.matchAll(MARKDOWN_LINK_HREF_PATTERN)) {
-    const href = match[1]?.trim();
-    if (!href) continue;
-    hrefs.push(href);
-  }
-  return hrefs;
-}
+type MarkdownElement = NonNullable<ExtraProps["node"]>;
+type MarkdownParent = NonNullable<Parameters<AllowElement>[2]>;
+type FileLinkPresentation = { meta: MarkdownFileLinkMeta; parentSuffix: string | undefined };
 
-function normalizeMarkdownLinkHrefKey(href: string): string {
-  const normalizedHref = normalizeMarkdownLinkDestination(href);
-  return rewriteMarkdownFileUriHref(normalizedHref) ?? normalizedHref;
+function rehypeMarkdownFileLinks(
+  cwd: string | undefined,
+  additionalWorkspaceRoots: ReadonlyArray<string>,
+  linksByNode: WeakMap<MarkdownElement, FileLinkPresentation>,
+) {
+  return (tree: MarkdownParent) => {
+    const links: Array<{ node: MarkdownElement; meta: MarkdownFileLinkMeta }> = [];
+
+    function collectLinks(parent: MarkdownParent) {
+      for (const node of parent.children) {
+        if (node.type !== "element") continue;
+        if (node.tagName === "a" && typeof node.properties.href === "string") {
+          const meta = resolveMarkdownFileLinkMeta(
+            node.properties.href,
+            cwd,
+            additionalWorkspaceRoots,
+          );
+          if (meta) links.push({ node, meta });
+        }
+        collectLinks(node);
+      }
+    }
+
+    // Read parsed hrefs before React Markdown sanitizes URLs for DOM attributes.
+    collectLinks(tree);
+    const parentSuffixByPath = buildFileLinkParentSuffixByPath(
+      links.map(({ meta }) => meta.filePath),
+    );
+    for (const { node, meta } of links) {
+      linksByNode.set(node, { meta, parentSuffix: parentSuffixByPath.get(meta.filePath) });
+    }
+  };
 }
 
 const MarkdownFileLink = memo(function MarkdownFileLink({
@@ -473,8 +494,11 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   className,
 }: MarkdownFileLinkProps) {
   const localShellCapabilities = getLocalShellCapabilities();
-  const canOpenLocalEditor = localShellCapabilities.canOpenLocalEditor;
-  const canRevealLocalPath = localShellCapabilities.canOpenLocalPath;
+  const canOpenLocalPath = localShellCapabilities.canOpenLocalPath;
+  const openInAssociatedApp = targetPath === filePath && /\.(?:pdf|docx)$/i.test(filePath);
+  const canOpen = openInAssociatedApp
+    ? canOpenLocalPath
+    : localShellCapabilities.canOpenLocalEditor;
   const handleCopy = useCallback((value: string, title: string) => {
     void copyTextToClipboard(value).then(
       () => {
@@ -497,7 +521,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   }, []);
 
   const handleOpen = useCallback(() => {
-    if (!canOpenLocalEditor) {
+    if (!canOpen) {
       if (!downloadHref) {
         handleCopy(targetPath, "Full path");
       }
@@ -508,7 +532,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
     if (!api) {
       toastManager.add({
         type: "error",
-        title: "Open in editor is unavailable",
+        title: openInAssociatedApp ? "Unable to open file" : "Open in editor is unavailable",
       });
       return;
     }
@@ -523,7 +547,11 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         }
       }
 
-      await openInPreferredEditor(api, targetPath);
+      if (openInAssociatedApp) {
+        await api.shell.openPath(filePath);
+      } else {
+        await openInPreferredEditor(api, targetPath);
+      }
     })().catch((error) => {
       toastManager.add(
         stackedThreadToast({
@@ -533,7 +561,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         }),
       );
     });
-  }, [canOpenLocalEditor, downloadHref, handleCopy, openPolicy, targetPath]);
+  }, [canOpen, downloadHref, filePath, handleCopy, openInAssociatedApp, openPolicy, targetPath]);
 
   const handleDownload = useCallback(() => {
     if (!downloadHref) return;
@@ -547,7 +575,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   }, [downloadHref]);
 
   const handleReveal = useCallback(() => {
-    if (!canRevealLocalPath) {
+    if (!canOpenLocalPath) {
       handleCopy(filePath, "Full path");
       return;
     }
@@ -582,7 +610,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         }),
       );
     });
-  }, [canRevealLocalPath, filePath, handleCopy, openPolicy, targetPath]);
+  }, [canOpenLocalPath, filePath, handleCopy, openPolicy, targetPath]);
 
   const handleContextMenu = useCallback(
     async (event: ReactMouseEvent<HTMLAnchorElement>) => {
@@ -594,8 +622,12 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
 
       const clicked = await api.contextMenu.show(
         [
-          ...(canOpenLocalEditor ? ([{ id: "open", label: "Open in editor" }] as const) : []),
-          ...(canRevealLocalPath
+          ...(canOpen
+            ? ([
+                { id: "open", label: openInAssociatedApp ? "Open file" : "Open in editor" },
+              ] as const)
+            : []),
+          ...(canOpenLocalPath
             ? ([{ id: "reveal", label: getFileManagerRevealLabel() }] as const)
             : []),
           ...(downloadHref ? ([{ id: "download", label: "Download file" }] as const) : []),
@@ -626,14 +658,15 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       }
     },
     [
-      canOpenLocalEditor,
-      canRevealLocalPath,
+      canOpen,
+      canOpenLocalPath,
       displayPath,
       downloadHref,
       handleCopy,
       handleDownload,
       handleOpen,
       handleReveal,
+      openInAssociatedApp,
       targetPath,
     ],
   );
@@ -643,13 +676,13 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       <TooltipTrigger
         render={
           <a
-            href={!canOpenLocalEditor && downloadHref ? downloadHref : href}
-            download={!canOpenLocalEditor && downloadHref ? "" : undefined}
+            href={!canOpen && downloadHref ? downloadHref : href}
+            download={!canOpen && downloadHref ? "" : undefined}
             className={cn(MARKDOWN_FILE_LINK_CLASS_NAME, className)}
             data-open-policy={openPolicy}
             onClick={(event) => {
               event.stopPropagation();
-              if (!canOpenLocalEditor && downloadHref) return;
+              if (!canOpen && downloadHref) return;
               event.preventDefault();
               handleOpen();
             }}
@@ -698,7 +731,7 @@ function areMarkdownFileLinkPropsEqual(
 function ChatMarkdown({
   text,
   cwd,
-  additionalWorkspaceRoots = [],
+  additionalWorkspaceRoots = EMPTY_WORKSPACE_ROOTS,
   isStreaming = false,
   normalizeCodexCitations = false,
   skills = EMPTY_MARKDOWN_SKILLS,
@@ -711,28 +744,14 @@ function ChatMarkdown({
       : text;
     return normalizeChatMarkdownMath(citationNormalizedText);
   }, [normalizeCodexCitations, text]);
-  const markdownFileLinkMetaByHref = useMemo(() => {
-    const metaByHref = new Map<
-      string,
-      NonNullable<ReturnType<typeof resolveMarkdownFileLinkMeta>>
-    >();
-    for (const href of extractMarkdownLinkHrefs(normalizedText)) {
-      const normalizedHref = normalizeMarkdownLinkHrefKey(href);
-      if (metaByHref.has(normalizedHref)) continue;
-      const meta = resolveMarkdownFileLinkMeta(normalizedHref, cwd, additionalWorkspaceRoots);
-      if (meta) {
-        metaByHref.set(normalizedHref, meta);
-      }
-    }
-    return metaByHref;
-  }, [additionalWorkspaceRoots, cwd, normalizedText]);
-  const fileLinkParentSuffixByPath = useMemo(() => {
-    const filePaths = [...markdownFileLinkMetaByHref.values()].map((meta) => meta.filePath);
-    return buildFileLinkParentSuffixByPath(filePaths);
-  }, [markdownFileLinkMetaByHref]);
-  const markdownUrlTransform = useCallback((href: string) => {
-    return rewriteMarkdownFileUriHref(href) ?? defaultUrlTransform(href);
-  }, []);
+  const { linksByNode, rehypePlugins } = useMemo(() => {
+    const linksByNode = new WeakMap<MarkdownElement, FileLinkPresentation>();
+    const rehypePlugins: Options["rehypePlugins"] = [
+      [rehypeMarkdownFileLinks, cwd, additionalWorkspaceRoots, linksByNode],
+      [rehypeKatex, { strict: false, throwOnError: false, trust: false }],
+    ];
+    return { linksByNode, rehypePlugins };
+  }, [additionalWorkspaceRoots, cwd]);
   const markdownComponents = useMemo<Components>(
     () => ({
       p({ node: _node, children, ...props }) {
@@ -741,14 +760,13 @@ function ChatMarkdown({
       li({ node: _node, children, ...props }) {
         return <li {...props}>{renderSkillInlineMarkdownChildren(children, skills)}</li>;
       },
-      a({ node: _node, href, ...props }) {
-        const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
-        const fileLinkMeta = normalizedHref ? markdownFileLinkMetaByHref.get(normalizedHref) : null;
-        if (!fileLinkMeta) {
+      a({ node, href, ...props }) {
+        const fileLink = node && linksByNode.get(node);
+        if (!fileLink) {
           return <a {...props} href={href} target="_blank" rel="noopener noreferrer" />;
         }
 
-        const parentSuffix = fileLinkParentSuffixByPath.get(fileLinkMeta.filePath);
+        const { meta: fileLinkMeta, parentSuffix } = fileLink;
         const labelParts = [fileLinkMeta.basename];
         if (typeof parentSuffix === "string" && parentSuffix.length > 0) {
           labelParts.push(parentSuffix);
@@ -807,16 +825,7 @@ function ChatMarkdown({
       },
       table: MarkdownTable,
     }),
-    [
-      additionalWorkspaceRoots,
-      cwd,
-      diffThemeName,
-      fileLinkParentSuffixByPath,
-      isStreaming,
-      markdownFileLinkMetaByHref,
-      resolvedTheme,
-      skills,
-    ],
+    [additionalWorkspaceRoots, cwd, diffThemeName, isStreaming, linksByNode, resolvedTheme, skills],
   );
 
   return (
@@ -824,9 +833,8 @@ function ChatMarkdown({
       <div className="chat-markdown w-full min-w-0 text-sm leading-relaxed text-foreground/80">
         <ReactMarkdown
           remarkPlugins={[remarkGfm, [remarkMath, { singleDollarTextMath: true }]]}
-          rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false, trust: false }]]}
+          rehypePlugins={rehypePlugins}
           components={markdownComponents}
-          urlTransform={markdownUrlTransform}
         >
           {normalizedText}
         </ReactMarkdown>
