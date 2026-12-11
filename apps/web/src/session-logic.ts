@@ -503,13 +503,32 @@ export function hasActionableProposedPlan(
   return proposedPlan !== null && proposedPlan.implementedAt === null;
 }
 
+const MAX_RECENT_RESUME_CLOSURES = 6;
+
+function isResumeTaskClosure(activity: OrchestrationThreadActivity): boolean {
+  return (
+    activity.turnId === null &&
+    activity.kind === "task.completed" &&
+    asRecord(activity.payload)?.reason === "unfinished_at_resume"
+  );
+}
+
 export function deriveWorkLogEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
   latestTurnId: TurnId | undefined,
+  options?: { includeResumeClosures: boolean },
 ): WorkLogEntry[] {
   const ordered = [...activities].toSorted(compareActivitiesByOrder);
+  const recentResumeClosures = options?.includeResumeClosures
+    ? new Set(ordered.filter(isResumeTaskClosure).slice(-MAX_RECENT_RESUME_CLOSURES))
+    : undefined;
   const entries = ordered
-    .filter((activity) => (latestTurnId ? activity.turnId === latestTurnId : true))
+    .filter((activity) => {
+      if (recentResumeClosures && isResumeTaskClosure(activity)) {
+        return recentResumeClosures.has(activity);
+      }
+      return !latestTurnId || activity.turnId === latestTurnId;
+    })
     .filter((activity) => activity.kind !== "tool.started" || isContextCompactionActivity(activity))
     .filter(
       (activity) => activity.kind !== "task.started" || isUserVisibleTaskStartedActivity(activity),

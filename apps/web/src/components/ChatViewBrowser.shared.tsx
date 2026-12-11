@@ -7926,6 +7926,93 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   }
 
   if (chatViewBrowserPart === "layout") {
+    it("shows Claude resume closures with an active turn across thread snapshot refresh", async () => {
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-claude-resume" as MessageId,
+        targetText: "Resume this conversation",
+        provider: "claudeAgent",
+      });
+      const baseThread = snapshot.threads[0]!;
+      const turnId = "turn-claude-resume-active" as TurnId;
+      const activeWork = {
+        id: EventId.make("claude-resume-active-work"),
+        kind: "tool.completed",
+        summary: "Read workspace",
+        tone: "tool" as const,
+        payload: {},
+        turnId,
+        createdAt: isoAt(132),
+      };
+      const activeThread: OrchestrationReadModel["threads"][number] = {
+        ...baseThread,
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: isoAt(130),
+          startedAt: isoAt(131),
+          completedAt: null,
+          assistantMessageId: null,
+        },
+        session: { ...baseThread.session!, status: "running", activeTurnId: turnId },
+        messages: baseThread.messages.slice(-2),
+        activities: [activeWork],
+      };
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: { ...snapshot, threads: [activeThread] },
+      });
+      const closure = {
+        id: EventId.make("claude-resume-closure"),
+        kind: "task.completed",
+        summary: "Task closed during session resume",
+        tone: "info" as const,
+        payload: { reason: "unfinished_at_resume", status: "stopped", detail: "Prior agent" },
+        turnId: null,
+        createdAt: isoAt(133),
+      };
+      const closureLabel = page.getByText(closure.summary, { exact: true });
+
+      try {
+        await expect.element(page.getByText(activeWork.summary, { exact: true })).toBeVisible();
+        await expect.element(closureLabel).not.toBeInTheDocument();
+
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: 2,
+            eventId: EventId.make("claude-resume-closure-event"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: closure.createdAt,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD_ID, activity: closure },
+          },
+        });
+        await expect.element(closureLabel).toBeVisible();
+        expect(document.querySelector(`[data-timeline-row-id="${closure.id}"]`)).toBeTruthy();
+
+        const refreshedClosure = {
+          ...closure,
+          payload: { ...closure.payload, detail: "Refreshed prior agent" },
+        };
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "snapshot",
+          snapshot: {
+            snapshotSequence: 3,
+            thread: { ...activeThread, activities: [activeWork, refreshedClosure] },
+          },
+        });
+        await expect.element(page.getByText(/Refreshed prior agent/)).toBeVisible();
+        await expect.element(closureLabel).toHaveLength(1);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
     it("bounds the ambient legibility scrim to the prompt width", async () => {
       const mounted = await mountChatView({
         viewport: DEFAULT_VIEWPORT,

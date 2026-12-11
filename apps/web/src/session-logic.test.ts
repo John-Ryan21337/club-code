@@ -877,7 +877,7 @@ describe("deriveWorkLogEntries", () => {
     expect(entries.map((entry) => entry.id)).toEqual(["turn-2"]);
   });
 
-  it("keeps the resume label on historical Claude task closures", () => {
+  it("includes only the most recent Claude resume closures in the chat work log", () => {
     const activity = makeActivity({
       id: "task-closed-while-resuming",
       kind: "task.completed",
@@ -889,12 +889,31 @@ describe("deriveWorkLogEntries", () => {
         detail: "The task had no recorded end.",
       },
     });
-    const [entry] = deriveWorkLogEntries([activity], undefined);
-    expect(entry).toMatchObject({
+    const closures = Array.from({ length: 7 }, (_, index) => ({
+      ...activity,
+      id: EventId.make(`resume-closure-${index}`),
+      sequence: index + 1,
+    }));
+    const activeTurnId = TurnId.make("active-turn");
+    const activities = [
+      ...closures.toReversed(),
+      makeActivity({ id: "active-work", turnId: activeTurnId, kind: "tool.completed" }),
+      makeActivity({ id: "other-session-task", kind: "task.completed" }),
+    ];
+    const entries = deriveWorkLogEntries(activities, activeTurnId, { includeResumeClosures: true });
+    expect(entries.map((entry) => entry.id)).toEqual([
+      "active-work",
+      ...closures.slice(1).map(({ id }) => id),
+    ]);
+    expect(entries.at(-1)).toMatchObject({
       label: "Task closed during session resume",
+      turnId: null,
       tone: "info",
       detail: "The task had no recorded end.",
     });
+    expect(deriveWorkLogEntries(activities, activeTurnId).map(({ id }) => id)).toEqual([
+      "active-work",
+    ]);
   });
 
   it("omits checkpoint captured info entries", () => {
