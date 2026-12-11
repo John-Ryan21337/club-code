@@ -474,6 +474,8 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
         }),
         ossMode: true,
         requireOssMode: true,
+        allowPaidUsage: true,
+        forbidFastServiceTier: true,
         expectedOssBaseUrl: "http://192.168.20.15:1234/v1",
       },
       (textGeneration) =>
@@ -482,7 +484,9 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           branch: "feature/local-model",
           stagedSummary: "M README.md",
           stagedPatch: "diff --git a/README.md b/README.md",
-          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "local-model", [
+            { id: "fastMode", value: true },
+          ]),
         }),
     ),
   );

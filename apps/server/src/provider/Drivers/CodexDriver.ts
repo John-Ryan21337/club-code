@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/unstable/http";
@@ -62,6 +63,7 @@ import {
   type ManagedProviderProbePolicy,
 } from "../makeManagedServerProvider.ts";
 import type { ProviderDriver, ProviderInstance } from "../ProviderDriver.ts";
+import { hasProviderAccountBindingChanged } from "../providerAccountBinding.ts";
 import type { ServerProviderDraft } from "../providerSnapshot.ts";
 import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
 import { installBundledAuditAndRepairSkill } from "../BundledAuditAndRepairSkill.ts";
@@ -335,6 +337,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         homePath: homeLayout.effectiveHomePath ?? "",
       } satisfies CodexSettings;
       const effectiveEnvironment = resolveCodexRuntimeEnvironment(effectiveConfig, runtime.env);
+      const usesNativeCloudCatalog =
+        !effectiveConfig.ossMode && effectiveConfig.modelProvider !== "openai";
+      const latestModelCatalog = yield* Ref.make<ServerProviderDraft | undefined>(undefined);
       const maintenanceCapabilities =
         effectiveConfig.runtimeSource === "bundled"
           ? runtime.maintenanceCapabilities
@@ -367,14 +372,16 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         instanceId,
         environment: effectiveEnvironment,
         prepareRuntimeHome: refreshCodexShadowHome,
+        getModelCatalog: Ref.get(latestModelCatalog),
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
       const textGeneration = yield* makeCodexTextGeneration(effectiveConfig, effectiveEnvironment);
 
       // Build a managed snapshot whose settings never change — mutations come
       // in as instance rebuilds from the registry rather than in-place
-      // updates. For OpenAI, use the cheap `codex --version` and
-      // `codex login status` checks. Configured cloud providers need native
+      // updates. For OpenAI, automatic checks use `codex --version` and
+      // `codex login status`. The Refresh action also loads the current
+      // catalog. Configured cloud providers need native
       // account and catalog discovery. OSS mode uses the cheap version
       // check plus LM Studio's
       // `/v1/models` response, which supplies the exact callable inventory.
@@ -385,47 +392,82 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       const checkCodexStatus =
         effectiveConfig.ossMode && effectiveConfig.enabled
           ? checkCodexOssProviderStatus(effectiveConfig, httpClient, effectiveEnvironment)
-          : effectiveConfig.modelProvider !== "openai" && !effectiveConfig.ossMode
+          : usesNativeCloudCatalog
             ? checkCodexProviderStatus(effectiveConfig, undefined, effectiveEnvironment)
             : checkCodexCliProviderStatus(effectiveConfig, effectiveEnvironment);
-      const checkProvider = Effect.gen(function* () {
-        const prepareStartedAtMs = yield* Clock.currentTimeMillis;
-        let prepareOutcome: ServerProviderProbePhaseDiagnostics["outcome"] = "success";
-        yield* refreshCodexShadowHome.pipe(
-          Effect.catch((cause) => {
-            prepareOutcome = "error";
-            return Effect.logWarning("codex.home.authRefreshBeforeStatusFailed", {
-              instanceId,
-              detail: cause.message,
-            });
-          }),
+      const checkProvider = (explicit = false) =>
+        Effect.gen(function* () {
+          const prepareStartedAtMs = yield* Clock.currentTimeMillis;
+          let prepareOutcome: ServerProviderProbePhaseDiagnostics["outcome"] = "success";
+          yield* refreshCodexShadowHome.pipe(
+            Effect.catch((cause) => {
+              prepareOutcome = "error";
+              return Effect.logWarning("codex.home.authRefreshBeforeStatusFailed", {
+                instanceId,
+                detail: cause.message,
+              });
+            }),
+          );
+          const prepareFinishedAtMs = yield* Clock.currentTimeMillis;
+          let checked = yield* checkCodexStatus;
+          if (usesNativeCloudCatalog) {
+            checked = { ...checked, modelCatalogSource: "native" };
+          } else if (!effectiveConfig.ossMode && checked.auth.status === "authenticated") {
+            const hasSameBinding = (other: ServerProviderDraft) =>
+              checked.version === other.version &&
+              !hasProviderAccountBindingChanged(checked.auth, other.auth);
+            const previous = yield* Ref.get(latestModelCatalog);
+            const cached =
+              previous?.modelCatalogSource === "native" && hasSameBinding(previous)
+                ? previous
+                : undefined;
+            const native = explicit
+              ? yield* checkCodexProviderStatus(effectiveConfig, undefined, effectiveEnvironment)
+              : undefined;
+            const catalog = native?.status === "ready" && hasSameBinding(native) ? native : cached;
+            if (catalog) {
+              checked = {
+                ...checked,
+                modelCatalogSource: "native",
+                models: catalog.models,
+                skills: catalog.skills,
+              };
+            }
+          }
+          yield* Ref.set(latestModelCatalog, checked);
+          return stampIdentity({
+            ...checked,
+            probePhases: [
+              {
+                phase: "prepare-runtime-home",
+                outcome: prepareOutcome,
+                durationMs: Math.max(0, Math.floor(prepareFinishedAtMs - prepareStartedAtMs)),
+              },
+              ...(checked.probePhases ?? []),
+            ],
+          });
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
         );
-        const prepareFinishedAtMs = yield* Clock.currentTimeMillis;
-        const checked = yield* checkCodexStatus;
-        return stampIdentity({
-          ...checked,
-          probePhases: [
-            {
-              phase: "prepare-runtime-home",
-              outcome: prepareOutcome,
-              durationMs: Math.max(0, Math.floor(prepareFinishedAtMs - prepareStartedAtMs)),
-            },
-            ...(checked.probePhases ?? []),
-          ],
-        });
-      }).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-      );
       const snapshot = yield* makeManagedServerProvider<CodexSettings>({
         maintenanceCapabilities,
         getSettings: Effect.succeed(effectiveConfig),
         streamSettings: Stream.never,
         haveSettingsChanged: () => false,
         initialSnapshot: (settings) =>
-          makePendingCodexProvider(settings).pipe(Effect.map(stampIdentity)),
-        checkProvider,
+          makePendingCodexProvider(settings).pipe(
+            Effect.map((pending) =>
+              stampIdentity(
+                usesNativeCloudCatalog ? { ...pending, modelCatalogSource: "native" } : pending,
+              ),
+            ),
+          ),
+        checkProvider: checkProvider(),
+        ...(enabled && !effectiveConfig.ossMode && !usesNativeCloudCatalog
+          ? { checkProviderExplicit: checkProvider(true) }
+          : {}),
         // Prompt sends need fresh rate-limit metadata, not another pair of
         // `codex --version` / `codex login status` subprocesses. Upstream
         // Codex obtains this data from BackendClient's account usage request;

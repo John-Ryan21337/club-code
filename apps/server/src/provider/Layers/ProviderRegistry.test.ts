@@ -1090,6 +1090,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         assert.deepStrictEqual(mergeProviderSnapshot(localProvider, cloudProvider).models, [
           ...cloudProvider.models,
         ]);
+
+        const nativeProvider = {
+          ...cloudProvider,
+          modelCatalogSource: "native",
+          models: [
+            {
+              slug: "gpt-6.3-astra",
+              name: "GPT-6.3-Astra",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        } as const satisfies ServerProvider;
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(cloudProvider, nativeProvider).models,
+          nativeProvider.models,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, cloudProvider).models,
+          cloudProvider.models,
+        );
       });
 
       it("treats every LM Studio refresh inventory as authoritative", () => {
@@ -1914,7 +1935,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
-      it.effect("returns the cached provider list when a manual refresh fails", () =>
+      it.effect("refreshes the native catalog and retains cache on failure", () =>
         Effect.gen(function* () {
           const codexDriver = ProviderDriverKind.make("codex");
           const codexInstanceId = ProviderInstanceId.make("codex");
@@ -1931,6 +1952,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             slashCommands: [],
             skills: [],
           } as const satisfies ServerProvider;
+          const nativeProvider: ServerProvider = {
+            ...cachedProvider,
+            version: "0.170.0",
+            modelCatalogSource: "native",
+            models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+          };
+          const nativeCatalogAvailable = yield* Ref.make(false);
           const usageRefreshedProvider = {
             ...cachedProvider,
             accountRateLimits: {
@@ -1960,6 +1988,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               }),
               getSnapshot: Effect.succeed(cachedProvider),
               refresh: Effect.die(new Error("simulated refresh failure")),
+              refreshExplicit: Ref.get(nativeCatalogAvailable).pipe(
+                Effect.flatMap((available) =>
+                  available
+                    ? Effect.succeed(nativeProvider)
+                    : Effect.die(new Error("probe failed")),
+                ),
+              ),
               refreshAccountUsage: () => Effect.succeed(usageRefreshedProvider),
               streamChanges: Stream.empty,
             },
@@ -2000,6 +2035,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             ]);
             assert.deepStrictEqual(yield* registry.refreshInstanceAccountUsage(codexInstanceId), [
               usageRefreshedProvider,
+            ]);
+            yield* Ref.set(nativeCatalogAvailable, true);
+            assert.deepStrictEqual(yield* registry.refresh(codexDriver), [nativeProvider]);
+            assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
+              nativeProvider,
             ]);
           }).pipe(Effect.provide(runtimeServices));
         }),

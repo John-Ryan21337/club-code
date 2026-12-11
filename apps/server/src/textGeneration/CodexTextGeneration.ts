@@ -216,7 +216,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           // Codex Fast (`service_tier="fast"`) is a paid route; honor the
           // selection only when the instance's `allowPaidUsage` setting is on.
           ...(codexConfig.allowPaidUsage &&
-          codexConfig.modelProvider !== "gcp" &&
+          !codexConfig.ossMode &&
+          codexConfig.modelProvider === "openai" &&
           getModelSelectionBooleanOptionValue(modelSelection, "fastMode") === true
             ? ["--config", `service_tier="fast"`]
             : []),

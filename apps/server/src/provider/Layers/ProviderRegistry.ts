@@ -164,7 +164,9 @@ export const mergeProviderSnapshot = (
     // the LM Studio list even while auth presentation is retained.
     models:
       (nextProvider.driver === ProviderDriverKind.make("codex") &&
-        nextProvider.auth.type === "local") ||
+        (nextProvider.auth.type === "local" ||
+          nextProvider.modelCatalogSource === "native" ||
+          previousProvider.modelCatalogSource === "native")) ||
       (previousProvider.driver === ProviderDriverKind.make("codex") &&
         nextProvider.driver === ProviderDriverKind.make("codex") &&
         previousProvider.auth.type !== nextProvider.auth.type &&
@@ -331,6 +333,7 @@ const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource
   driverKind: instance.driverKind,
   getSnapshot: instance.snapshot.getSnapshot,
   refresh: instance.snapshot.refresh,
+  refreshExplicit: instance.snapshot.refreshExplicit,
   refreshAccountUsage: instance.snapshot.refreshAccountUsage,
   consumeRateLimitResetCredit: instance.snapshot.consumeRateLimitResetCredit,
   streamChanges: instance.snapshot.streamChanges,
@@ -622,8 +625,12 @@ export const ProviderRegistryLive = Layer.effect(
 
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (
       providerSource: ProviderSnapshotSource,
+      explicit = false,
     ) {
-      return yield* providerSource.refresh.pipe(
+      const refresh = explicit
+        ? (providerSource.refreshExplicit ?? providerSource.refresh)
+        : providerSource.refresh;
+      return yield* refresh.pipe(
         Effect.flatMap((nextProvider) =>
           correlateSnapshotWithSource(providerSource, nextProvider).pipe(
             Effect.flatMap(syncProvider),
@@ -634,7 +641,7 @@ export const ProviderRegistryLive = Layer.effect(
 
     const refreshAll = Effect.fn("refreshAll")(function* () {
       const sources = yield* getLiveSources;
-      return yield* Effect.forEach(sources, (source) => refreshOneSource(source), {
+      return yield* Effect.forEach(sources, (source) => refreshOneSource(source, true), {
         concurrency: "unbounded",
         discard: true,
       }).pipe(Effect.andThen(Ref.get(providersRef)));
@@ -653,7 +660,7 @@ export const ProviderRegistryLive = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, true);
     });
 
     const refreshInstance = Effect.fn("refreshInstance")(function* (
@@ -664,7 +671,7 @@ export const ProviderRegistryLive = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, true);
     });
 
     const refreshInstanceAccountUsage = Effect.fn("refreshInstanceAccountUsage")(function* (

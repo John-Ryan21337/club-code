@@ -1265,22 +1265,21 @@ function parseCodexSkillsListResponse(
   });
 }
 
-const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
-  client: CodexClient.CodexAppServerClientShape,
+export const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
+  requestPage: (
+    cursor: string | undefined,
+  ) => Effect.Effect<CodexSchema.V2ModelListResponse, CodexErrors.CodexAppServerError>,
 ) {
-  const models: ServerProviderModel[] = [];
+  const data: CodexSchema.V2ModelListResponse["data"][number][] = [];
   let cursor: string | null | undefined = undefined;
 
   do {
-    const response: CodexSchema.V2ModelListResponse = yield* client.request(
-      "model/list",
-      cursor ? { cursor } : {},
-    );
-    models.push(...parseCodexModelListResponse(response));
+    const response: CodexSchema.V2ModelListResponse = yield* requestPage(cursor ?? undefined);
+    data.push(...response.data);
     cursor = response.nextCursor;
   } while (cursor);
 
-  return models;
+  return parseCodexModelListResponse({ data, nextCursor: null });
 });
 
 export function buildCodexProviderAppServerArgs(
@@ -1379,7 +1378,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       client.request("skills/list", {
         cwds: [input.cwd],
       }),
-      requestAllCodexModels(client),
+      requestAllCodexModels((cursor) => client.request("model/list", cursor ? { cursor } : {})),
     ],
     { concurrency: "unbounded" },
   );

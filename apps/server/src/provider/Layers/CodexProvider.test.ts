@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { CodexSettings } from "@cafecode/contracts";
@@ -7,11 +8,40 @@ import {
   buildCodexProviderAppServerArgs,
   fallbackCodexModelsFromSettings,
   parseCodexModelListResponse,
+  requestAllCodexModels,
 } from "./CodexProvider.ts";
 
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 describe("parseCodexModelListResponse", () => {
+  it("orders the native default first when it is delivered on a later page", async () => {
+    const base = {
+      defaultReasoningEffort: "high",
+      description: "Astra",
+      displayName: "Astra",
+      hidden: false,
+      supportedReasoningEfforts: [],
+    };
+    const cursors: (string | undefined)[] = [];
+    const models = await Effect.runPromise(
+      requestAllCodexModels((cursor) => {
+        cursors.push(cursor);
+        return Effect.succeed(
+          cursor
+            ? {
+                data: [{ ...base, id: "astra", model: "astra", isDefault: true }],
+                nextCursor: null,
+              }
+            : {
+                data: [{ ...base, id: "sol", model: "sol", isDefault: false }],
+                nextCursor: "next",
+              },
+        );
+      }),
+    );
+    expect(cursors).toEqual([undefined, "next"]);
+    expect(models.map(({ slug }) => slug)).toEqual(["astra", "sol"]);
+  });
   it("places the 6.3 Astra fallback first only on a compatible CLI", () => {
     const settings = decodeCodexSettings({ customModels: ["custom-model"] });
     const models = fallbackCodexModelsFromSettings(settings, "0.177.3");

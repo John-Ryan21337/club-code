@@ -180,6 +180,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly checkProviderExplicit?: Effect.Effect<ServerProvider, ServerSettingsError>;
   readonly refreshAccountUsage?: (input: {
     readonly settings: Settings;
     readonly snapshot: ServerProvider;
@@ -283,6 +284,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const fullRefreshSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
     scope,
   );
+  const explicitRefreshSingleFlight = input.checkProviderExplicit
+    ? yield* makeSingleFlight<ServerProvider, ServerSettingsError>(scope)
+    : fullRefreshSingleFlight;
   const accountUsageSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
     scope,
   );
@@ -396,7 +400,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
-    options?: { readonly forceRefresh?: boolean },
+    options?: { readonly forceRefresh?: boolean; readonly explicit?: boolean },
   ) {
     const forceRefresh = options?.forceRefresh === true;
     const previousSettings = yield* Ref.get(settingsRef);
@@ -406,7 +410,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     }
 
     const startedAtMs = yield* Clock.currentTimeMillis;
-    const probedSnapshot = yield* input.checkProvider;
+    const probedSnapshot = yield* options?.explicit
+      ? (input.checkProviderExplicit ?? input.checkProvider)
+      : input.checkProvider;
     const finishedAtMs = yield* Clock.currentTimeMillis;
     const previousSnapshot = yield* Ref.get(snapshotStateRef).pipe(
       Effect.map((state) => state.snapshot),
@@ -502,12 +508,16 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
     return nextSnapshot;
   });
-  const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
-    snapshotMutationSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
+  const applySnapshot = (
+    nextSettings: Settings,
+    options?: { readonly forceRefresh?: boolean; readonly explicit?: boolean },
+  ) => snapshotMutationSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
 
-  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
+  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (explicit = false) {
     const operation = input.getSettings.pipe(
-      Effect.flatMap((nextSettings) => applySnapshot(nextSettings, { forceRefresh: true })),
+      Effect.flatMap((nextSettings) =>
+        applySnapshot(nextSettings, { forceRefresh: true, explicit }),
+      ),
     );
     const externallyAdmittedOperation = waitsForExternalInitialRefresh
       ? operation.pipe(
@@ -519,7 +529,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           Effect.andThen(Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot))),
         )
       : operation;
-    return yield* fullRefreshSingleFlight.run(externallyAdmittedOperation);
+    const singleFlight = explicit ? explicitRefreshSingleFlight : fullRefreshSingleFlight;
+    return yield* singleFlight.run(externallyAdmittedOperation);
   });
 
   const applyAccountUsageBase = Effect.fn("applyAccountUsage")(function* () {
@@ -737,6 +748,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       Effect.orDie,
     ),
     refresh: refreshSnapshot().pipe(Effect.tapError(Effect.logError), Effect.orDie),
+    ...(input.checkProviderExplicit
+      ? {
+          refreshExplicit: refreshSnapshot(true).pipe(
+            Effect.tapError(Effect.logError),
+            Effect.orDie,
+          ),
+        }
+      : {}),
     ...(input.refreshAccountUsage
       ? {
           refreshAccountUsage: (options?: { readonly force?: boolean }) =>

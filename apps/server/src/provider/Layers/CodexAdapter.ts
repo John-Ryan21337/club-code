@@ -23,6 +23,7 @@ import {
   type ProviderEvent,
   ProviderInstanceId,
   type ProviderRuntimeEvent,
+  type ServerProvider,
   type ProviderRequestKind,
   ProviderThreadGoal,
   type ProviderThreadGoalSetInput,
@@ -117,6 +118,7 @@ const CODEX_HOOK_OUTPUT_PREVIEW_CHARS = 4_096;
 const CODEX_PLUGIN_ATTRIBUTION_MAX_CHARS = 512;
 
 type CodexServiceTier = NonNullable<CodexSessionRuntimeOptions["serviceTier"]>;
+type CodexModelCatalog = Pick<ServerProvider, "models" | "modelCatalogSource">;
 
 /**
  * The service tier the operator's model selection asks for, before the
@@ -156,12 +158,28 @@ function codexServiceTierOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
   config: Pick<CodexSettings, "allowPaidUsage" | "modelProvider" | "ossMode">,
+  catalog: CodexModelCatalog | undefined,
 ): Pick<CodexSessionRuntimeOptions, "serviceTier"> {
   const requested = codexRequestedServiceTier(modelSelection, instanceId);
-  // The pinned Vertex catalog omits paid speed tiers. A saved OpenAI
-  // preference stays stored if an instance changes providers.
-  const allowsPaidTier = config.allowPaidUsage && !config.ossMode && config.modelProvider !== "gcp";
-  return { serviceTier: allowsPaidTier ? requested : "default" };
+  if (requested === "default" || !config.allowPaidUsage || config.ossMode || !modelSelection) {
+    return { serviceTier: "default" };
+  }
+  if (requested === "ultrafast" && catalog?.modelCatalogSource !== "native") {
+    return { serviceTier: "default" };
+  }
+  const model = catalog?.models.find(({ slug }) => slug === modelSelection.model);
+  if (model || catalog?.modelCatalogSource === "native") {
+    const supported = model?.capabilities?.optionDescriptors?.some(
+      (option) =>
+        (requested === "priority" && option.id === "fastMode" && option.type === "boolean") ||
+        (option.id === "serviceTier" &&
+          option.type === "select" &&
+          option.options.some(({ id }) => id === requested)),
+    );
+    return { serviceTier: supported ? requested : "default" };
+  }
+  // Only the historical OpenAI Fast preference can work before discovery.
+  return { serviceTier: config.modelProvider === "openai" ? requested : "default" };
 }
 
 /**
@@ -231,6 +249,7 @@ export interface CodexAdapterLiveOptions {
   readonly instanceId?: ProviderInstanceId;
   readonly environment?: NodeJS.ProcessEnv;
   readonly prepareRuntimeHome?: Effect.Effect<void, CodexShadowHomeError>;
+  readonly getModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly makeRuntime?: (
     options: CodexSessionRuntimeOptions,
   ) => Effect.Effect<
@@ -2652,6 +2671,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   options?: CodexAdapterLiveOptions,
 ) {
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("codex");
+  const getModelCatalog = options?.getModelCatalog ?? Effect.succeed(undefined);
   const effectiveAutoCompactTokenLimit = resolveCodexAutoCompactTokenLimit({
     configuredLimit: codexConfig.autoCompactTokenLimit,
     ultraCaching: codexConfig.ultraCaching,
@@ -2954,15 +2974,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
           ),
         );
+        const modelCatalog = yield* getModelCatalog;
+        const defaultModel =
+          modelCatalog?.modelCatalogSource === "native"
+            ? modelCatalog.models.find((model) => !model.isCustom)?.slug
+            : codexConfig.modelProvider === "openai"
+              ? (modelCatalog?.models.find(({ slug }) => slug === "gpt-6.3-astra")?.slug ??
+                DEFAULT_MODEL_BY_PROVIDER[PROVIDER])
+              : undefined;
         const contextModelSelection =
           input.modelSelection?.instanceId === boundInstanceId
             ? input.modelSelection
-            : input.modelSelection === undefined &&
-                !codexConfig.ossMode &&
-                codexConfig.modelProvider === "openai"
+            : input.modelSelection === undefined && !codexConfig.ossMode && defaultModel
               ? {
                   instanceId: boundInstanceId,
-                  model: DEFAULT_MODEL_BY_PROVIDER[PROVIDER] ?? "gpt-6-astra",
+                  model: defaultModel,
                 }
               : undefined;
         const modelContextWindow = resolveCodexContextWindow(
@@ -3012,8 +3038,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           modelProvider: codexConfig.modelProvider,
           agentBrowserMcp,
           ...(contextModelSelection !== undefined ? { model: contextModelSelection.model } : {}),
-          ...codexServiceTierOverride(input.modelSelection, boundInstanceId, codexConfig),
-          effort: codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig),
+          ...codexServiceTierOverride(
+            input.modelSelection,
+            boundInstanceId,
+            codexConfig,
+            modelCatalog,
+          ),
+          effort: codexEffortOverride(contextModelSelection, boundInstanceId, codexConfig),
           ...(currentTransportPolicy !== undefined
             ? { transportPolicy: currentTransportPolicy }
             : {}),
@@ -3244,6 +3275,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
+    const modelCatalog = yield* getModelCatalog;
     const reasoningEffort = codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig);
     yield* logCodexBlockedPaidServiceTier({
       phase: "turn/start",
@@ -3272,7 +3304,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ? { model: input.modelSelection.model }
           : {}),
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        ...codexServiceTierOverride(input.modelSelection, boundInstanceId, codexConfig),
+        ...codexServiceTierOverride(
+          input.modelSelection,
+          boundInstanceId,
+          codexConfig,
+          modelCatalog,
+        ),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),
       })

@@ -22,7 +22,7 @@ import {
   TurnId,
 } from "@cafecode/contracts";
 import { CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT } from "@cafecode/shared/codexCompaction";
-import { createModelSelection } from "@cafecode/shared/model";
+import { createModelCapabilities, createModelSelection } from "@cafecode/shared/model";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
@@ -424,6 +424,38 @@ const sessionErrorLayer = it.layer(
       const codexConfig = decodeCodexSettings({ allowPaidUsage: true });
       return yield* makeCodexAdapter(codexConfig, {
         makeRuntime: sessionRuntimeFactory.factory,
+        getModelCatalog: Effect.succeed({
+          modelCatalogSource: "native",
+          models: [
+            {
+              slug: "gpt-6-astra",
+              name: "Astra",
+              isCustom: false,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [
+                  {
+                    id: "serviceTier",
+                    type: "select",
+                    label: "Speed",
+                    options: [
+                      { id: "default", label: "Standard" },
+                      { id: "priority", label: "Fast" },
+                      { id: "ultrafast", label: "Ultra Fast" },
+                    ],
+                  },
+                ],
+              }),
+            },
+            {
+              slug: "gpt-5.3-codex",
+              name: "GPT-5.3 Codex",
+              isCustom: false,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
+              }),
+            },
+          ],
+        }),
       });
     }),
   ).pipe(
@@ -435,6 +467,77 @@ const sessionErrorLayer = it.layer(
 );
 
 sessionErrorLayer("CodexAdapterLive session errors", (it) => {
+  it.effect.each([
+    { modelProvider: "openai", slug: "gpt-6.3-astra", fastTier: "priority" },
+    { modelProvider: "amazon-bedrock", slug: "openai.gpt-6.3-astra", fastTier: "default" },
+    {
+      modelProvider: "amazon-bedrock-runtime",
+      slug: "global.openai.gpt-6.3-astra",
+      fastTier: "default",
+    },
+  ] as const)(
+    "uses the native $modelProvider default and checks paid tiers against its catalog",
+    ({ modelProvider, slug, fastTier }) => {
+      const runtimeFactory = makeRuntimeFactory();
+      const layer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({ modelProvider, allowPaidUsage: true }), {
+          makeRuntime: runtimeFactory.factory,
+          getModelCatalog: Effect.succeed({
+            modelCatalogSource: "native",
+            models: [
+              {
+                slug,
+                name: "Astra",
+                isCustom: false,
+                capabilities: createModelCapabilities({
+                  optionDescriptors:
+                    modelProvider === "openai"
+                      ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
+                      : [],
+                }),
+              },
+            ],
+          }),
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const owner = ProviderInstanceId.make("codex");
+        const threadId = asThreadId("native-model-default");
+        yield* adapter.startSession({ threadId, runtimeMode: "approval-required" });
+        const start = runtimeFactory.factory.mock.lastCall?.[0];
+        assert.equal(start?.model, slug);
+        assert.equal(start?.modelContextWindow, 200_000);
+        assert.equal(start?.serviceTier, "default");
+
+        const staleUltraFast = createModelSelection(owner, slug, [
+          { id: "serviceTier", value: "ultrafast" },
+          { id: "fastMode", value: true },
+        ]);
+        yield* adapter.startSession({
+          threadId,
+          runtimeMode: "approval-required",
+          modelSelection: staleUltraFast,
+        });
+        assert.equal(runtimeFactory.factory.mock.lastCall?.[0].serviceTier, "default");
+        const runtime = runtimeFactory.lastRuntime;
+        yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: staleUltraFast });
+        assert.equal(runtime?.sendTurnImpl.mock.lastCall?.[0].serviceTier, "default");
+        yield* adapter.sendTurn({
+          threadId,
+          input: "hello",
+          modelSelection: createModelSelection(owner, slug, [{ id: "fastMode", value: true }]),
+        });
+        assert.equal(runtime?.sendTurnImpl.mock.lastCall?.[0].serviceTier, fastTier);
+      }).pipe(Effect.provide(layer));
+    },
+  );
   it.effect(
     "sends explicit speed tiers at startup and on turns without leaking across instances",
     () =>
