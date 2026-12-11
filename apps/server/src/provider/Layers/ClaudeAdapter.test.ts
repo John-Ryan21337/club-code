@@ -5823,7 +5823,7 @@ describe("ClaudeAdapterLive", () => {
         if (resolved._tag !== "Some" || resolved.value.type !== "request.resolved") {
           assert.fail("Expected the user decision");
         }
-        assert.equal(resolved.value.requestId, requestId);
+        assert.equal(resolved.value.requestId, requested.value.requestId);
         assert.equal(resolved.value.payload.decision, decision);
         assert.deepEqual(yield* Effect.promise(() => permissionPromise), {
           behavior: "allow",
