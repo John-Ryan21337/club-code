@@ -9,15 +9,17 @@ import {
 
 describe("provider compatibility matrix", () => {
   it("pins exact public CLI and protocol versions", () => {
-    expect(approvedProviderCliVersion("codex")).toBe("0.169.1");
-    expect(approvedProviderCliVersion("claude")).toBe("2.1.327");
-    expect(PROVIDER_COMPATIBILITY_MATRIX.providers.codex.protocolRef).toHaveLength(40);
-    expect(PROVIDER_COMPATIBILITY_MATRIX.providers.claude.agentSdkVersion).toBe("0.3.327");
+    expect(approvedProviderCliVersion("codex")).toBe("0.177.3");
+    expect(approvedProviderCliVersion("claude")).toBe("2.1.341");
+    expect(PROVIDER_COMPATIBILITY_MATRIX.providers.codex.protocolRef).toBe(
+      "58a34cdec07973026e933ce8ee6d436df11d22b9",
+    );
+    expect(PROVIDER_COMPATIBILITY_MATRIX.providers.claude.agentSdkVersion).toBe("0.3.341");
   });
 
   it("maps only compatibility-managed npm packages", () => {
-    expect(approvedVersionForNpmPackage("@openai/codex")).toBe("0.169.1");
-    expect(approvedVersionForNpmPackage("@anthropic-ai/claude-code")).toBe("2.1.327");
+    expect(approvedVersionForNpmPackage("@openai/codex")).toBe("0.177.3");
+    expect(approvedVersionForNpmPackage("@anthropic-ai/claude-code")).toBe("2.1.341");
     expect(approvedVersionForNpmPackage("opencode-ai")).toBeNull();
   });
 

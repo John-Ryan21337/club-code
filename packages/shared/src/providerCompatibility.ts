@@ -1,17 +1,17 @@
 export const PROVIDER_COMPATIBILITY_MATRIX = {
   schemaVersion: 1,
-  approvedAt: "2026-11-17",
+  approvedAt: "2026-12-11",
   providers: {
     codex: {
-      cliVersion: "0.169.1",
+      cliVersion: "0.177.3",
       npmPackage: "@openai/codex",
-      protocolRef: "c376cf7396eff83ce4c6ac61b9553df142e7a0be",
+      protocolRef: "58a34cdec07973026e933ce8ee6d436df11d22b9",
     },
     claude: {
-      cliVersion: "2.1.327",
+      cliVersion: "2.1.341",
       npmPackage: "@anthropic-ai/claude-code",
-      // See docs/provider-update-20261117.md for release and capability coverage.
-      agentSdkVersion: "0.3.327",
+      // See docs/provider-update-20261211.md for release and compatibility coverage.
+      agentSdkVersion: "0.3.341",
     },
   },
   requiredGates: [
