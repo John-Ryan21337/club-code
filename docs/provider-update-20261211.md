@@ -14,6 +14,7 @@ The release bundles GPT-6.3 Astra as the catalog default. It also reports differ
 On the Windows x64 0.177.3 app-server, the hosted catalog reported GPT-6.3 Astra as its default and offered Low, Medium, High, XHigh, Max, Ultra and Persistent reasoning. Fast was its only paid speed. Club Code defaults to High, 200K context and Standard speed. Astra also offers 272K and 872K context. Paid speed requires the provider instance's Allow paid usage switch.
 
 Vertex AI and the Bedrock routes returned their own model IDs and six reasoning efforts through Ultra. Those Astra entries offered no paid speed and no Persistent reasoning. These checks exercised native model discovery without submitting cloud inference.
+
 ## Claude
 
 The server, scripts, and desktop runtime share the same exact Agent SDK pin and Yarn lockfile. Agent SDK 0.3.333 changed the default transport for subprocess MCP server configuration to initialization over stdin. Club Code explicitly selects that transport for its browser MCP connection and retains its Claude Code 2.1.327 minimum for that connection. The newer SDK also reports managed plugin loading failures and Linux sandbox startup warnings. [Claude Agent SDK changelog](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md), [Claude Agent SDK reference](https://code.claude.com/docs/en/agent-sdk/typescript)
