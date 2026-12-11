@@ -2513,14 +2513,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.approval-response-requested": {
+          // A session rule is effective only after the provider resolves this request.
           if (event.payload.decision === "acceptForSession") {
-            const session = yield* projectionThreadSessionRepository.getByThreadId({
-              threadId: event.payload.threadId,
-            });
-            // Claude checks the live SDK callback before granting a session rule.
-            if (Option.isSome(session) && session.value.providerName === "claudeAgent") {
-              return;
-            }
+            return;
           }
           const existingRow = yield* projectionPendingApprovalRepository.getByRequestId({
             requestId: event.payload.requestId,

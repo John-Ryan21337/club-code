@@ -4744,6 +4744,7 @@ describe("ProviderRuntimeIngestion", () => {
   ])("projects approval actions for $provider ($supportsSessionApproval)", async (testCase) => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
+    const decision = testCase.expectedSessionApproval ? "acceptForSession" : "accept";
 
     harness.emit({
       type: "request.opened",
@@ -4770,7 +4771,7 @@ describe("ProviderRuntimeIngestion", () => {
       requestId: ApprovalRequestId.make("req-open"),
       payload: {
         requestType: "command_execution_approval",
-        decision: "accept",
+        decision,
       },
     });
 
@@ -4809,6 +4810,7 @@ describe("ProviderRuntimeIngestion", () => {
         : undefined;
     expect(resolvedPayload?.requestKind).toBe("command");
     expect(resolvedPayload?.requestType).toBe("command_execution_approval");
+    expect(resolvedPayload?.decision).toBe(decision);
   });
 
   it("maps runtime.error into errored session state", async () => {
