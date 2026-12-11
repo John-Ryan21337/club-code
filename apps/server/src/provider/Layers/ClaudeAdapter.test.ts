@@ -5737,6 +5737,7 @@ describe("ClaudeAdapterLive", () => {
     { label: "empty suggestions", suggestions: [] },
     { label: "SDK suppression", suggestions: [sessionRule], suppress: true },
     { label: "an explicit ask rule", suggestions: [sessionRule], matchedAskRule: true },
+    { label: "an unchecked Auto request", suggestions: [sessionRule], autoModeUnchecked: true },
     {
       label: "a scoped local rule limited to the session",
       suggestions: [{ ...sessionRule, destination: "localSettings" }],
@@ -5772,6 +5773,7 @@ describe("ClaudeAdapterLive", () => {
     allowed?: boolean;
     suppress?: boolean;
     matchedAskRule?: boolean;
+    autoModeUnchecked?: boolean;
   }>) {
     it.effect(`validates session approval for ${testCase.label}`, () => {
       const harness = makeHarness();
@@ -5792,6 +5794,7 @@ describe("ClaudeAdapterLive", () => {
             signal: new AbortController().signal,
             ...(testCase.suggestions ? { suggestions: testCase.suggestions } : {}),
             ...(testCase.suppress ? { suppressAlwaysAllowRule: true } : {}),
+            ...(testCase.autoModeUnchecked ? { autoModeUnchecked: true as const } : {}),
             ...(testCase.matchedAskRule
               ? { matchedAskRule: { toolName: "Bash", source: "projectSettings" } }
               : {}),

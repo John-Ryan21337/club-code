@@ -1577,9 +1577,13 @@ function sessionPermissionUpdatesFor(
   callbackOptions: Parameters<CanUseTool>[2],
 ): PermissionUpdate[] | undefined {
   const { suggestions, suppressAlwaysAllowRule, matchedAskRule } = callbackOptions;
+  // SDK 0.3.339+ marks Auto requests where a human approval covers one call.
+  const autoModeUnchecked =
+    "autoModeUnchecked" in callbackOptions && callbackOptions.autoModeUnchecked === true;
   if (
     suppressAlwaysAllowRule ||
     matchedAskRule !== undefined ||
+    autoModeUnchecked ||
     !Array.isArray(suggestions) ||
     suggestions.length === 0
   ) {
