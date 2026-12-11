@@ -514,6 +514,9 @@ function runtimeEventToActivities(
             requestId: toApprovalRequestId(event.requestId),
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
+            supportsSessionApproval:
+              event.payload.supportsSessionApproval ??
+              (event.provider === "codex" || event.provider === "opencode"),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
           },
           turnId: toTurnId(event.turnId) ?? null,

@@ -66,6 +66,7 @@ export interface PendingApproval {
   requestId: ApprovalRequestId;
   requestKind: "command" | "file-read" | "file-change";
   createdAt: string;
+  supportsSessionApproval: boolean;
   detail?: string;
 }
 
@@ -257,6 +258,7 @@ export function derivePendingApprovals(
         requestId,
         requestKind,
         createdAt: activity.createdAt,
+        supportsSessionApproval: payload?.supportsSessionApproval === true,
         ...(detail ? { detail } : {}),
       });
       continue;

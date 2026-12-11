@@ -9,6 +9,7 @@ import type {
   Options as ClaudeQueryOptions,
   PermissionMode,
   PermissionResult,
+  PermissionUpdate,
   SDKControlInterruptResponse,
   SDKMessage,
   SDKUserMessage,
@@ -5664,9 +5665,10 @@ describe("ClaudeAdapterLive", () => {
           signal: new AbortController().signal,
           suggestions: [
             {
-              type: "setMode",
-              mode: "default",
+              type: "addRules",
+              behavior: "allow",
               destination: "session",
+              rules: [{ toolName: "Bash", ruleContent: "pwd" }],
             },
           ],
           toolUseID: "tool-use-1",
@@ -5683,6 +5685,7 @@ describe("ClaudeAdapterLive", () => {
       if (requested.value.type !== "request.opened") {
         return;
       }
+      assert.isTrue(requested.value.payload.supportsSessionApproval);
       assert.deepEqual(requested.value.providerRefs, {
         providerItemId: ProviderItemId.make("tool-use-1"),
       });
@@ -5714,12 +5717,122 @@ describe("ClaudeAdapterLive", () => {
       });
 
       const permissionResult = yield* Effect.promise(() => permissionPromise);
-      assert.equal((permissionResult as PermissionResult).behavior, "allow");
+      assert.deepEqual(permissionResult, { behavior: "allow", updatedInput: { command: "pwd" } });
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  const sessionRule = {
+    type: "addRules",
+    behavior: "allow",
+    destination: "session",
+    rules: [{ toolName: "Bash", ruleContent: "pwd" }],
+  } satisfies PermissionUpdate;
+
+  for (const testCase of [
+    { label: "a scoped session rule", suggestions: [sessionRule], allowed: true },
+    { label: "missing suggestions" },
+    { label: "empty suggestions", suggestions: [] },
+    { label: "SDK suppression", suggestions: [sessionRule], suppress: true },
+    { label: "an explicit ask rule", suggestions: [sessionRule], matchedAskRule: true },
+    {
+      label: "a scoped local rule limited to the session",
+      suggestions: [{ ...sessionRule, destination: "localSettings" }],
+      allowed: true,
+    },
+    {
+      label: "a durable project rule",
+      suggestions: [{ ...sessionRule, destination: "projectSettings" }],
+    },
+    {
+      label: "a mixed destination batch",
+      suggestions: [sessionRule, { ...sessionRule, destination: "userSettings" }],
+    },
+    {
+      label: "a mode change",
+      suggestions: [{ type: "setMode", mode: "bypassPermissions", destination: "session" }],
+    },
+    {
+      label: "a whole-tool rule",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Bash" }] }],
+    },
+    {
+      label: "a universal wildcard rule",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Bash", ruleContent: "*" }] }],
+    },
+    {
+      label: "a rule for a different tool",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Write", ruleContent: "note.md" }] }],
+    },
+  ] satisfies ReadonlyArray<{
+    label: string;
+    suggestions?: PermissionUpdate[];
+    allowed?: boolean;
+    suppress?: boolean;
+    matchedAskRule?: boolean;
+  }>) {
+    it.effect(`validates session approval for ${testCase.label}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "approval-required",
+        });
+        yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+        const input = { command: "pwd" };
+        const permissionPromise = harness.getLastCreateQueryInput()!.options.canUseTool!(
+          "Bash",
+          input,
+          {
+            signal: new AbortController().signal,
+            ...(testCase.suggestions ? { suggestions: testCase.suggestions } : {}),
+            ...(testCase.suppress ? { suppressAlwaysAllowRule: true } : {}),
+            ...(testCase.matchedAskRule
+              ? { matchedAskRule: { toolName: "Bash", source: "projectSettings" } }
+              : {}),
+            toolUseID: "tool-session-permission",
+            requestId: "native-session-permission",
+          },
+        );
+
+        const requested = yield* Stream.runHead(adapter.streamEvents);
+        if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+          assert.fail("Expected a human approval request");
+        }
+        assert.isDefined(requested.value.requestId);
+        const requestId = ApprovalRequestId.make(requested.value.requestId!);
+        assert.equal(requested.value.payload.supportsSessionApproval, testCase.allowed === true);
+        assert.notProperty(requested.value.payload.args, "suggestions");
+        assert.notProperty(requested.value.raw?.payload, "suggestions");
+
+        if (!testCase.allowed) {
+          const failure = yield* Effect.flip(
+            adapter.respondToRequest(session.threadId, requestId, "acceptForSession"),
+          );
+          assert.include(failure.message, "Session approval is unavailable for this request.");
+        }
+
+        const decision = testCase.allowed ? "acceptForSession" : "accept";
+        yield* adapter.respondToRequest(session.threadId, requestId, decision);
+        const resolved = yield* Stream.runHead(adapter.streamEvents);
+        if (resolved._tag !== "Some" || resolved.value.type !== "request.resolved") {
+          assert.fail("Expected the user decision");
+        }
+        assert.equal(resolved.value.requestId, requestId);
+        assert.equal(resolved.value.payload.decision, decision);
+        assert.deepEqual(yield* Effect.promise(() => permissionPromise), {
+          behavior: "allow",
+          updatedInput: input,
+          ...(testCase.allowed ? { updatedPermissions: [sessionRule] } : {}),
+        });
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
 
   it.effect("honors rule-forced Claude approvals even in full-access mode", () => {
     const harness = makeHarness();

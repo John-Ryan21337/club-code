@@ -3306,6 +3306,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <ComposerPendingApprovalActions
                   requestId={activePendingApproval.requestId}
                   isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
+                  supportsSessionApproval={activePendingApproval.supportsSessionApproval}
                   onRespondToApproval={onRespondToApproval}
                 />
               </div>
@@ -3611,6 +3612,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <ComposerPendingApprovalActions
                 requestId={activePendingApproval.requestId}
                 isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
+                supportsSessionApproval={activePendingApproval.supportsSessionApproval}
                 onRespondToApproval={onRespondToApproval}
               />
             </div>

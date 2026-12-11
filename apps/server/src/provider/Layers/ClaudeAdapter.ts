@@ -344,7 +344,7 @@ interface AssistantTextBlockState {
 interface PendingApproval {
   readonly requestType: CanonicalRequestType;
   readonly detail?: string;
-  readonly suggestions?: ReadonlyArray<PermissionUpdate>;
+  readonly sessionPermissionUpdates?: PermissionUpdate[];
   readonly decision: Deferred.Deferred<ProviderApprovalDecision>;
 }
 
@@ -1570,6 +1570,51 @@ function classifyRequestType(toolName: string): CanonicalRequestType {
     : itemType === "file_change"
       ? "file_change_approval"
       : "dynamic_tool_call";
+}
+
+function sessionPermissionUpdatesFor(
+  toolName: string,
+  callbackOptions: Parameters<CanUseTool>[2],
+): PermissionUpdate[] | undefined {
+  const { suggestions, suppressAlwaysAllowRule, matchedAskRule } = callbackOptions;
+  if (
+    suppressAlwaysAllowRule ||
+    matchedAskRule !== undefined ||
+    !Array.isArray(suggestions) ||
+    suggestions.length === 0
+  ) {
+    return undefined;
+  }
+
+  // The SDK can suggest localSettings for Bash. Keep its scoped rule
+  // content and apply it only to this session. Mode and directory updates and
+  // rules from other destinations are outside this approval action's scope.
+  const updates: PermissionUpdate[] = [];
+  for (const suggestion of suggestions) {
+    if (
+      suggestion?.type !== "addRules" ||
+      suggestion.behavior !== "allow" ||
+      (suggestion.destination !== "session" && suggestion.destination !== "localSettings") ||
+      !Array.isArray(suggestion.rules) ||
+      suggestion.rules.length === 0
+    ) {
+      return undefined;
+    }
+
+    const rules: typeof suggestion.rules = [];
+    for (const rule of suggestion.rules) {
+      if (
+        rule?.toolName !== toolName ||
+        typeof rule.ruleContent !== "string" ||
+        /^[\s*?:./\\]*$/.test(rule.ruleContent)
+      ) {
+        return undefined;
+      }
+      rules.push({ toolName, ruleContent: rule.ruleContent });
+    }
+    updates.push({ type: "addRules", behavior: "allow", destination: "session", rules });
+  }
+  return updates;
 }
 
 function isTodoTool(toolName: string): boolean {
@@ -5333,15 +5378,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : "Permission rule requires confirmation."
           : toolDetail;
         const decisionDeferred = yield* Deferred.make<ProviderApprovalDecision>();
+        const sessionPermissionUpdates = sessionPermissionUpdatesFor(toolName, callbackOptions);
         const pendingApproval: PendingApproval = {
           requestType,
           detail,
           decision: decisionDeferred,
-          ...(callbackOptions.suggestions ? { suggestions: callbackOptions.suggestions } : {}),
+          ...(sessionPermissionUpdates ? { sessionPermissionUpdates } : {}),
         };
 
         const requestedStamp = yield* makeEventStamp();
-        yield* offerRuntimeEvent({
+        const onAbort = () => {
+          if (!pendingApprovals.has(requestId)) {
+            return;
+          }
+          pendingApprovals.delete(requestId);
+          runFork(Deferred.succeed(decisionDeferred, "cancel"));
+        };
+        pendingApprovals.set(requestId, pendingApproval);
+        callbackOptions.signal.addEventListener("abort", onAbort, { once: true });
+        // The signal may have fired while the request was being prepared.
+        if (callbackOptions.signal.aborted) onAbort();
+
+        const decision = yield* offerRuntimeEvent({
           type: "request.opened",
           eventId: requestedStamp.eventId,
           provider: PROVIDER,
@@ -5352,6 +5410,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: {
             requestType,
             detail,
+            supportsSessionApproval: sessionPermissionUpdates !== undefined,
             args: {
               toolName,
               input: toolInput,
@@ -5371,25 +5430,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ...(matchedAskRule ? { matchedAskRule: true } : {}),
             },
           },
-        });
-
-        pendingApprovals.set(requestId, pendingApproval);
-
-        const onAbort = () => {
-          if (!pendingApprovals.has(requestId)) {
-            return;
-          }
-          pendingApprovals.delete(requestId);
-          runFork(Deferred.succeed(decisionDeferred, "cancel"));
-        };
-
-        callbackOptions.signal.addEventListener("abort", onAbort, {
-          once: true,
-        });
-        // The signal may have fired while the approval event was being emitted.
-        if (callbackOptions.signal.aborted) onAbort();
-
-        const decision = yield* Deferred.await(decisionDeferred).pipe(
+        }).pipe(
+          Effect.andThen(Deferred.await(decisionDeferred)),
           Effect.ensuring(
             Effect.sync(() => {
               callbackOptions.signal.removeEventListener("abort", onAbort);
@@ -5427,9 +5469,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return {
             behavior: "allow",
             updatedInput: toolInput,
-            ...(decision === "acceptForSession" && pendingApproval.suggestions
+            ...(decision === "acceptForSession" && pendingApproval.sessionPermissionUpdates
               ? {
-                  updatedPermissions: [...pendingApproval.suggestions],
+                  updatedPermissions: pendingApproval.sessionPermissionUpdates,
                 }
               : {}),
           } satisfies PermissionResult;
@@ -6224,6 +6266,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           provider: PROVIDER,
           method: "item/requestApproval/decision",
           detail: `Unknown pending approval request: ${requestId}`,
+        });
+      }
+      if (decision === "acceptForSession" && !pending.sessionPermissionUpdates) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "item/requestApproval/decision",
+          detail:
+            "Session approval is unavailable for this request. Select Approve once to allow it.",
         });
       }
 

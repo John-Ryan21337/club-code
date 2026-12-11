@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   CheckpointRef,
   CommandId,
   CorrelationId,
@@ -3806,7 +3807,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
     }),
   );
 
-  it.effect("ignores non-stale provider approval response failures", () =>
+  it.effect("keeps a Claude approval pending after a rejected session response", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const eventStore = yield* OrchestrationEventStore;
@@ -3852,8 +3853,8 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           projectId: ProjectId.make("project-nonstale-approval"),
           title: "Thread Non-Stale Approval",
           modelSelection: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-5-codex",
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-5",
           },
           runtimeMode: "approval-required",
           interactionMode: "default",
@@ -3861,6 +3862,34 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           worktreePath: null,
           createdAt: "2026-02-26T12:45:01.000Z",
           updatedAt: "2026-02-26T12:45:01.000Z",
+        },
+      });
+
+      const threadId = ThreadId.make("thread-nonstale-approval");
+      const requestId = ApprovalRequestId.make("approval-request-nonstale-existing");
+      const createdAt = "2026-02-26T12:45:02.000Z";
+      yield* appendAndProject({
+        type: "thread.session-set",
+        eventId: EventId.make("evt-nonstale-approval-session"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: CommandId.make("cmd-nonstale-approval-session"),
+        causationEventId: null,
+        correlationId: CorrelationId.make("cmd-nonstale-approval-session"),
+        metadata: {},
+        payload: {
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "claudeAgent",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
         },
       });
 
@@ -3892,6 +3921,19 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       });
 
       yield* appendAndProject({
+        type: "thread.approval-response-requested",
+        eventId: EventId.make("evt-nonstale-approval-session-response"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: CommandId.make("cmd-nonstale-approval-session-response"),
+        causationEventId: null,
+        correlationId: CorrelationId.make("cmd-nonstale-approval-session-response"),
+        metadata: { requestId },
+        payload: { threadId, requestId, decision: "acceptForSession", createdAt },
+      });
+
+      yield* appendAndProject({
         type: "thread.activity-appended",
         eventId: EventId.make("evt-nonstale-approval-4"),
         aggregateKind: "thread",
@@ -3910,7 +3952,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
             summary: "Provider approval response failed",
             payload: {
               requestId: "approval-request-nonstale-existing",
-              detail: "Provider timed out while responding to approval request",
+              detail: "Session approval is unavailable for this request.",
             },
             turnId: TurnId.make("turn-nonstale-failure"),
             createdAt: "2026-02-26T12:45:03.000Z",

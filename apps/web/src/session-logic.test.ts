@@ -144,6 +144,7 @@ describe("derivePendingApprovals", () => {
         requestId: "req-1",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
+        supportsSessionApproval: false,
         detail: "yarn lint",
       },
     ]);
@@ -160,6 +161,7 @@ describe("derivePendingApprovals", () => {
         payload: {
           requestId: "req-request-type",
           requestType: "command_execution_approval",
+          supportsSessionApproval: true,
           detail: "pwd",
         },
       }),
@@ -170,6 +172,7 @@ describe("derivePendingApprovals", () => {
         requestId: "req-request-type",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
+        supportsSessionApproval: true,
         detail: "pwd",
       },
     ]);

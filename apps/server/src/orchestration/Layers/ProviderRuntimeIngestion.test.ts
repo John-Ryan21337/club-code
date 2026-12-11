@@ -4735,27 +4735,36 @@ describe("ProviderRuntimeIngestion", () => {
     expect(reopened.latestTurn?.state).toBe("running");
   });
 
-  it("maps canonical request events into approval activities with requestKind", async () => {
+  it.each([
+    { provider: "codex", expectedSessionApproval: true },
+    { provider: "opencode", expectedSessionApproval: true },
+    { provider: "claudeAgent", expectedSessionApproval: false },
+    { provider: "claudeAgent", supportsSessionApproval: false, expectedSessionApproval: false },
+    { provider: "claudeAgent", supportsSessionApproval: true, expectedSessionApproval: true },
+  ])("projects approval actions for $provider ($supportsSessionApproval)", async (testCase) => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
 
     harness.emit({
       type: "request.opened",
       eventId: asEventId("evt-request-opened"),
-      provider: ProviderDriverKind.make("codex"),
+      provider: ProviderDriverKind.make(testCase.provider),
       createdAt: now,
       threadId: asThreadId("thread-1"),
       requestId: ApprovalRequestId.make("req-open"),
       payload: {
         requestType: "command_execution_approval",
         detail: "pwd",
+        ...(testCase.supportsSessionApproval !== undefined
+          ? { supportsSessionApproval: testCase.supportsSessionApproval }
+          : {}),
       },
     });
 
     harness.emit({
       type: "request.resolved",
       eventId: asEventId("evt-request-resolved"),
-      provider: ProviderDriverKind.make("codex"),
+      provider: ProviderDriverKind.make(testCase.provider),
       createdAt: now,
       threadId: asThreadId("thread-1"),
       requestId: ApprovalRequestId.make("req-open"),
@@ -4789,6 +4798,7 @@ describe("ProviderRuntimeIngestion", () => {
         : undefined;
     expect(requestedPayload?.requestKind).toBe("command");
     expect(requestedPayload?.requestType).toBe("command_execution_approval");
+    expect(requestedPayload?.supportsSessionApproval).toBe(testCase.expectedSessionApproval);
 
     const resolved = thread?.activities.find(
       (activity: ProviderRuntimeTestActivity) => activity.id === "evt-request-resolved",

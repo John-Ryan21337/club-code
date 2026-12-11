@@ -2513,6 +2513,15 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.approval-response-requested": {
+          if (event.payload.decision === "acceptForSession") {
+            const session = yield* projectionThreadSessionRepository.getByThreadId({
+              threadId: event.payload.threadId,
+            });
+            // Claude checks the live SDK callback before granting a session rule.
+            if (Option.isSome(session) && session.value.providerName === "claudeAgent") {
+              return;
+            }
+          }
           const existingRow = yield* projectionPendingApprovalRepository.getByRequestId({
             requestId: event.payload.requestId,
           });
