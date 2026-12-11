@@ -33,4 +33,21 @@ describe("Codex context budgets", () => {
     expect(resolveCodexContextWindow(selection("gpt-6-astra"), true)).toBeUndefined();
     expect(resolveCodexContextWindow(undefined)).toBeUndefined();
   });
+
+  it("uses the pinned Astra capacities for hosted and Bedrock model IDs", () => {
+    for (const model of [
+      "gpt-6.3-astra",
+      "openai.gpt-6.3-astra",
+      "global.openai.gpt-6.3-astra",
+      "us.openai.gpt-6.3-astra",
+    ]) {
+      expect(resolveCodexContextWindow(selection(model))).toBe(200_000);
+      expect(resolveCodexContextWindow(selection(model, "272k"))).toBe(272_000);
+      expect(resolveCodexContextWindow(selection(model, "872k"))).toBe(872_000);
+      expect(resolveCodexContextWindow(selection(model), true)).toBeUndefined();
+    }
+    expect(resolveCodexContextWindow(selection("custom.openai.gpt-6.3-astra"))).toBeUndefined();
+    expect(resolveCodexContextWindow(selection("gpt-6.1-sol", "272k"))).toBe(272_000);
+    expect(resolveCodexContextWindow(selection("gpt-6.1-sol", "500k"))).toBe(500_000);
+  });
 });

@@ -1552,7 +1552,12 @@ export type LmStudioBaseUrl = typeof LmStudioBaseUrl.Type;
 export const CodexAutoCompactTokenLimit = Schema.Int.check(Schema.isGreaterThan(0));
 export type CodexAutoCompactTokenLimit = typeof CodexAutoCompactTokenLimit.Type;
 
-export const CodexModelProvider = Schema.Literals(["openai", "gcp"]);
+export const CodexModelProvider = Schema.Literals([
+  "openai",
+  "gcp",
+  "amazon-bedrock",
+  "amazon-bedrock-runtime",
+]);
 export type CodexModelProvider = typeof CodexModelProvider.Type;
 
 export const CodexSettings = makeProviderSettingsSchema(
@@ -1593,12 +1598,14 @@ export const CodexSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Cloud provider",
         description:
-          "Google Cloud requires native Codex Vertex AI authentication and project configuration. LM Studio mode takes precedence.",
+          "Configure cloud access in Codex before you select Vertex AI or Bedrock. LM Studio mode takes precedence.",
         providerSettingsForm: {
           control: "select",
           options: [
             { value: "openai", label: "OpenAI / ChatGPT" },
             { value: "gcp", label: "Google Cloud Vertex AI" },
+            { value: "amazon-bedrock", label: "Amazon Bedrock" },
+            { value: "amazon-bedrock-runtime", label: "Amazon Bedrock Runtime" },
           ],
           clearWhenEmpty: "omit",
         },

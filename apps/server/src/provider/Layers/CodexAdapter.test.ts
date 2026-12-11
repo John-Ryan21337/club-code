@@ -536,12 +536,16 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
           "cli-default",
           "low",
           "xhigh",
+          "persistent",
         ] as const) {
-          const expected = selected === "low" || selected === "xhigh" ? selected : "high";
+          const expected =
+            selected === "low" || selected === "xhigh" || selected === "persistent"
+              ? selected
+              : "high";
           const threadId = asThreadId(`effort-${selected ?? "unset"}`);
           const modelSelection = createModelSelection(
             ProviderInstanceId.make("codex"),
-            "gpt-6.1-sol",
+            "gpt-6.3-astra",
             selected ? [{ id: "reasoningEffort", value: selected }] : [],
           );
           yield* adapter.startSession({
@@ -864,32 +868,50 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
     }).pipe(Effect.provide(localLayer));
   });
 
-  it.effect("routes Vertex AI through its own runtime instead of the OpenAI HTTP override", () => {
-    const localRuntimeFactory = makeRuntimeFactory();
-    const localLayer = Layer.effect(
-      CodexAdapter,
-      makeCodexAdapter(decodeCodexSettings({ modelProvider: "gcp" }), {
-        makeRuntime: localRuntimeFactory.factory,
-      }),
-    ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
-      Layer.provideMerge(ServerSettingsService.layerTest()),
-      Layer.provideMerge(providerSessionDirectoryTestLayer),
-      Layer.provideMerge(NodeServices.layer),
-    );
-    return Effect.gen(function* () {
-      const adapter = yield* CodexAdapter;
-      yield* adapter.startSession({
-        provider: ProviderDriverKind.make("codex"),
-        threadId: asThreadId("vertex-thread"),
-        runtimeMode: "approval-required",
-      });
-      const input = localRuntimeFactory.factory.mock.calls[0]?.[0];
-      assert.equal(input?.modelProvider, "gcp");
-      assert.equal(input?.transportPolicy, undefined);
-      assert.equal(input?.runtimeMode, "approval-required");
-    }).pipe(Effect.provide(localLayer));
-  });
+  it.effect.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+    "routes %s through its native runtime and drops unsupported Persistent effort",
+    (modelProvider) => {
+      const localRuntimeFactory = makeRuntimeFactory();
+      const localLayer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({ modelProvider }), {
+          makeRuntime: localRuntimeFactory.factory,
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("native-cloud-thread");
+        const modelSelection = createModelSelection(
+          ProviderInstanceId.make("codex"),
+          modelProvider === "gcp" ? "gpt-6.3-astra" : "global.openai.gpt-6.3-astra",
+          [{ id: "reasoningEffort", value: "persistent" }],
+        );
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          modelSelection,
+          runtimeMode: "approval-required",
+        });
+        const input = localRuntimeFactory.factory.mock.calls[0]?.[0];
+        assert.equal(input?.modelProvider, modelProvider);
+        assert.equal(input?.transportPolicy, undefined);
+        assert.equal(input?.runtimeMode, "approval-required");
+        assert.equal(input?.model, modelSelection.model);
+        assert.equal(input?.effort, "high");
+        assert.equal(input?.modelContextWindow, 200_000);
+        yield* adapter.sendTurn({ threadId, input: "hello", modelSelection });
+        assert.equal(
+          localRuntimeFactory.lastRuntime?.sendTurnImpl.mock.lastCall?.[0].effort,
+          "high",
+        );
+      }).pipe(Effect.provide(localLayer));
+    },
+  );
 
   it.effect("propagates Codex OSS mode into runtime launch options", () => {
     const localRuntimeFactory = makeRuntimeFactory();

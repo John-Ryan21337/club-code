@@ -50,6 +50,7 @@ import { makeCodexAdapter } from "../Layers/CodexAdapter.ts";
 import {
   checkCodexCliProviderStatus,
   checkCodexOssProviderStatus,
+  checkCodexProviderStatus,
   consumeCodexRateLimitResetCredit,
   isCodexCliLoginStatusProbeInconclusive,
   makePendingCodexProvider,
@@ -203,10 +204,14 @@ export function withDefaultCodexShadowHome(input: {
 
 export function resolveCodexAuthActions(input: {
   readonly ossMode: boolean;
+  readonly modelProvider: CodexSettings["modelProvider"];
   readonly runtimeSource: CodexSettings["runtimeSource"];
   readonly platform: NodeJS.Platform;
 }): ServerProvider["authActions"] | undefined {
-  return !input.ossMode && input.runtimeSource === "bundled" && input.platform === "win32"
+  return !input.ossMode &&
+    input.modelProvider === "openai" &&
+    input.runtimeSource === "bundled" &&
+    input.platform === "win32"
     ? { login: true }
     : undefined;
 }
@@ -270,6 +275,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         allowPaidUsage: config.allowPaidUsage,
         authActions: resolveCodexAuthActions({
           ossMode: layoutConfig.ossMode,
+          modelProvider: layoutConfig.modelProvider,
           runtimeSource: layoutConfig.runtimeSource,
           platform: process.platform,
         }),
@@ -367,12 +373,10 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
 
       // Build a managed snapshot whose settings never change — mutations come
       // in as instance rebuilds from the registry rather than in-place
-      // updates. The snapshot health check intentionally mirrors upstream
-      // Codex CLI's cheap `codex --version` + `codex login status` path.
-      // Starting `codex app-server` just to draw the provider badge can run
-      // model/skill metadata requests and block for long enough to show a
-      // false "provider unavailable" warning before the user has sent a
-      // message. OSS mode uses the same cheap version check plus LM Studio's
+      // updates. For OpenAI, use the cheap `codex --version` and
+      // `codex login status` checks. Configured cloud providers need native
+      // account and catalog discovery. OSS mode uses the cheap version
+      // check plus LM Studio's
       // `/v1/models` response, which supplies the exact callable inventory.
       // It must not start app-server under a status deadline: a fresh shadow
       // home blocks app-server startup on a one-time state-DB index, and a
@@ -381,7 +385,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       const checkCodexStatus =
         effectiveConfig.ossMode && effectiveConfig.enabled
           ? checkCodexOssProviderStatus(effectiveConfig, httpClient, effectiveEnvironment)
-          : checkCodexCliProviderStatus(effectiveConfig, effectiveEnvironment);
+          : effectiveConfig.modelProvider !== "openai" && !effectiveConfig.ossMode
+            ? checkCodexProviderStatus(effectiveConfig, undefined, effectiveEnvironment)
+            : checkCodexCliProviderStatus(effectiveConfig, effectiveEnvironment);
       const checkProvider = Effect.gen(function* () {
         const prepareStartedAtMs = yield* Clock.currentTimeMillis;
         let prepareOutcome: ServerProviderProbePhaseDiagnostics["outcome"] = "success";

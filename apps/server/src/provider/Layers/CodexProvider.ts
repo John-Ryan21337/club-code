@@ -139,13 +139,17 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   xhigh: "Extra High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 function reasoningEffortLabel(reasoningEffort: string): string {
   // Codex rust-v0.143.0 keeps reasoning effort as a non-empty
   // open string advertised by the model. Keep known friendly labels, but never
   // reject or render an undefined label for a newly introduced upstream effort.
-  return REASONING_EFFORT_LABELS[reasoningEffort] ?? reasoningEffort;
+  const label = Object.hasOwn(REASONING_EFFORT_LABELS, reasoningEffort)
+    ? REASONING_EFFORT_LABELS[reasoningEffort]
+    : undefined;
+  return label ?? reasoningEffort;
 }
 
 function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["account"]) {
@@ -176,6 +180,9 @@ function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["accoun
     case "business":
       return "ChatGPT Business Subscription";
     case "ent26":
+    case "hc_consumption":
+    case "law":
+    case "finserv":
     case "enterprise_cbp_automation":
     case "enterprise_cbp_usage_based":
     case "enterprise":
@@ -907,13 +914,11 @@ function mapCodexModelCapabilities(
   );
   const defaultReasoning = reasoningOptions.find((option) => option.isDefault)?.id;
   const contextDescriptor = codexContextWindowDescriptor(model.model);
-  // Codex 0.154.0 advertises Fast with the `priority` service-tier wire id.
-  // Keep the deprecated `additionalSpeedTiers` alias for older compatible CLIs.
-  // A backend-advertised `ultrafast` tier is a distinct paid route: it must not
-  // be relabelled as Fast, so only the exact `priority` id matches here.
-  const supportsFastMode =
-    model.serviceTiers?.some((tier) => tier.id === "priority") === true ||
-    (model.additionalSpeedTiers ?? []).includes("fast");
+  // The explicit service tier catalog takes precedence over the legacy alias.
+  // Keep Standard as the Club default even when Codex has a paid catalog default.
+  const supportsFastMode = model.serviceTiers
+    ? model.serviceTiers.some((tier) => tier.id === "priority" || tier.id === "fast")
+    : (model.additionalSpeedTiers ?? []).includes("fast");
   const supportsUltraFast = model.serviceTiers?.some((tier) => tier.id === "ultrafast") === true;
   return createModelCapabilities({
     optionDescriptors: [
@@ -1004,10 +1009,16 @@ function makeStaticCodexReasoningCapabilities(input: {
 
 const CODEX_STANDARD_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 const CODEX_MAX_REASONING_EFFORTS = [...CODEX_STANDARD_REASONING_EFFORTS, "max"] as const;
-// Includes the visible Codex 0.169.1 catalog and older fallback entries. The live
+// Includes the Codex 0.177.3 default and older fallback entries. The live
 // app-server response remains authoritative when available; this fallback keeps
 // fresh installs usable before the full Codex probe refreshes provider cache.
 const CODEX_ULTRA_REASONING_EFFORTS = [...CODEX_MAX_REASONING_EFFORTS, "ultra"] as const;
+const MINIMUM_STATIC_CODEX_MODEL_VERSIONS: Readonly<Record<string, string>> = {
+  "gpt-6.3-astra": "0.177.3",
+  "gpt-6.2-sol": "0.169.1",
+  "gpt-6.2-astra": "0.169.1",
+  "gpt-6.1-terra": "0.165.0",
+};
 
 // Lightweight provider status deliberately avoids `codex app-server`; keep a
 // conservative model fallback so a fresh install still has selectable Codex
@@ -1028,6 +1039,16 @@ const KNOWN_CUSTOM_CODEX_MODELS: ReadonlyMap<string, ServerProviderModel> = new 
 ]);
 
 const STATIC_CODEX_MODELS: ReadonlyArray<ServerProviderModel> = [
+  {
+    slug: "gpt-6.3-astra",
+    name: "GPT-6.3-Astra",
+    isCustom: false,
+    capabilities: makeStaticCodexReasoningCapabilities({
+      defaultEffort: "low",
+      supportedEfforts: [...CODEX_ULTRA_REASONING_EFFORTS, "persistent"],
+      supportsFastMode: true,
+    }),
+  },
   ...["sol", "astra"].map(
     (family): ServerProviderModel => ({
       slug: `gpt-6.2-${family}`,
@@ -1154,13 +1175,15 @@ const STATIC_CODEX_MODELS: ReadonlyArray<ServerProviderModel> = [
 export function parseCodexModelListResponse(
   response: CodexSchema.V2ModelListResponse,
 ): ReadonlyArray<ServerProviderModel> {
-  return response.data.map((model) => ({
-    slug: model.model,
-    name: toDisplayName(model),
-    ...(model.modelSpecialty ? { modelSpecialty: model.modelSpecialty } : {}),
-    isCustom: false,
-    capabilities: mapCodexModelCapabilities(model),
-  }));
+  return response.data
+    .toSorted((left, right) => Number(right.isDefault) - Number(left.isDefault))
+    .map((model) => ({
+      slug: model.model,
+      name: toDisplayName(model),
+      ...(model.modelSpecialty ? { modelSpecialty: model.modelSpecialty } : {}),
+      isCustom: false,
+      capabilities: mapCodexModelCapabilities(model),
+    }));
 }
 
 function appendCustomCodexModels(
@@ -1175,9 +1198,13 @@ function appendCustomCodexModels(
   const originalFallback = models.find((model) => model.capabilities)?.capabilities;
   const fallbackCapabilities = originalFallback
     ? createModelCapabilities({
-        optionDescriptors:
-          originalFallback.optionDescriptors?.filter((option) => option.id !== "contextWindow") ??
-          [],
+        optionDescriptors: (originalFallback.optionDescriptors ?? []).flatMap((option) => {
+          if (["contextWindow", "fastMode", "serviceTier"].includes(option.id)) return [];
+          if (option.id === "reasoningEffort" && option.type === "select") {
+            return [{ ...option, options: option.options.filter(({ id }) => id !== "persistent") }];
+          }
+          return [option];
+        }),
       })
     : null;
   const customEntries: ServerProviderModel[] = [];
@@ -1262,8 +1289,8 @@ export function buildCodexProviderAppServerArgs(
 ): ReadonlyArray<string> {
   return ossMode
     ? [...CODEX_LMSTUDIO_ROOT_ARGS, "app-server"]
-    : modelProvider === "gcp"
-      ? ["app-server", "-c", 'model_provider="gcp"']
+    : modelProvider !== "openai"
+      ? ["app-server", "-c", `model_provider="${modelProvider}"`]
       : ["app-server"];
 }
 
@@ -1339,7 +1366,8 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
   const rateLimitsCheckedAt = DateTime.formatIso(yield* DateTime.now);
   const accountRateLimits =
-    !input.ossMode && accountResponse.account
+    !input.ossMode &&
+    (accountResponse.account?.type === "chatgpt" || accountResponse.account?.type === "apiKey")
       ? yield* client.request("account/rateLimits/read", undefined).pipe(
           Effect.map((response) => codexAppServerRateLimitsToServer(response, rateLimitsCheckedAt)),
           Effect.option,
@@ -1459,11 +1487,7 @@ export const fallbackCodexModelsFromSettings = (
     }).filter((model) => {
       // Gate only the cold-start fallback. The account's live native catalog
       // remains authoritative, including models delivered ahead of a CLI update.
-      const minimumVersion = model.slug.startsWith("gpt-6.2-")
-        ? "0.169.1"
-        : model.slug === "gpt-6.1-terra"
-          ? "0.165.0"
-          : undefined;
+      const minimumVersion = MINIMUM_STATIC_CODEX_MODEL_VERSIONS[model.slug];
       return (
         !minimumVersion ||
         (!!cliVersion &&
@@ -1477,8 +1501,11 @@ export const fallbackCodexModelsFromSettings = (
 const configuredCodexModels = (
   codexSettings: CodexSettings,
   cliVersion?: string | null,
-): ServerProvider["models"] =>
-  codexSettings.ossMode ? [] : fallbackCodexModelsFromSettings(codexSettings, cliVersion);
+): ServerProvider["models"] => {
+  if (codexSettings.ossMode) return [];
+  if (codexSettings.modelProvider !== "openai") return customCodexModelsFromSettings(codexSettings);
+  return fallbackCodexModelsFromSettings(codexSettings, cliVersion);
+};
 
 export function parseLmStudioModelInventory(
   openAiPayload: unknown,
@@ -2210,7 +2237,9 @@ export const checkCodexCliProviderStatus = Effect.fn("checkCodexCliProviderStatu
     });
   }
 
-  if (codexSettings.modelProvider === "gcp") {
+  if (codexSettings.modelProvider !== "openai") {
+    const label =
+      codexSettings.modelProvider === "gcp" ? "Google Cloud Vertex AI" : "Amazon Bedrock";
     return buildServerProvider({
       presentation: CODEX_PRESENTATION,
       enabled: true,
@@ -2221,9 +2250,8 @@ export const checkCodexCliProviderStatus = Effect.fn("checkCodexCliProviderStatu
         installed: true,
         version: parsedVersion,
         status: "warning",
-        auth: { status: "unknown", label: "Google Cloud Vertex AI" },
-        message:
-          "Google Cloud is configured. Refresh this provider to check native authentication and available models.",
+        auth: { status: "unknown", label },
+        message: "Refresh this provider to check Codex authentication and available models.",
       },
     });
   }

@@ -352,33 +352,36 @@ describe("buildCodexAppServerArgs", () => {
     ]);
   });
 
-  it("keeps native Vertex AI credentials and HTTPS when an OpenAI fallback policy exists", () => {
-    assert.deepStrictEqual(
-      buildCodexAppServerArgs({ responsesWebsockets: "disabled" }, false, 7, "gcp"),
-      [
+  it.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+    "keeps native %s credentials and HTTPS when an OpenAI fallback policy exists",
+    (modelProvider) => {
+      assert.deepStrictEqual(
+        buildCodexAppServerArgs({ responsesWebsockets: "disabled" }, false, 7, modelProvider),
+        [
+          "app-server",
+          "-c",
+          `model_provider="${modelProvider}"`,
+          "-c",
+          "agents.max_concurrent_threads_per_session=7",
+          "-c",
+          "features.multi_agent_v2.max_concurrent_threads_per_session=8",
+        ],
+      );
+      assert.deepStrictEqual(buildCodexAppServerArgs(undefined, false, undefined, modelProvider), [
         "app-server",
         "-c",
-        'model_provider="gcp"',
+        `model_provider="${modelProvider}"`,
+      ]);
+      assert.deepStrictEqual(buildCodexAppServerArgs(undefined, true, undefined, modelProvider), [
+        "--oss",
+        "--local-provider",
+        "lmstudio",
         "-c",
-        "agents.max_concurrent_threads_per_session=7",
-        "-c",
-        "features.multi_agent_v2.max_concurrent_threads_per_session=8",
-      ],
-    );
-    assert.deepStrictEqual(buildCodexAppServerArgs(undefined, false, undefined, "gcp"), [
-      "app-server",
-      "-c",
-      'model_provider="gcp"',
-    ]);
-    assert.deepStrictEqual(buildCodexAppServerArgs(undefined, true, undefined, "gcp"), [
-      "--oss",
-      "--local-provider",
-      "lmstudio",
-      "-c",
-      'model_provider="lmstudio"',
-      "app-server",
-    ]);
-  });
+        'model_provider="lmstudio"',
+        "app-server",
+      ]);
+    },
+  );
 
   it("uses a Cafe-scoped OpenAI provider when Responses WebSockets are disabled", () => {
     assert.deepStrictEqual(buildCodexAppServerArgs({ responsesWebsockets: "disabled" }), [

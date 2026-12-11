@@ -74,7 +74,7 @@ import { getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
-import { resolveCodexContextWindow } from "../CodexContextWindow.ts";
+import { codexHostedModelSlug, resolveCodexContextWindow } from "../CodexContextWindow.ts";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import { codexSafetyBlockMessage, readCodexSafetyBlock } from "../CodexSafetyBlock.ts";
 import {
@@ -155,10 +155,13 @@ function codexRequestedServiceTier(
 function codexServiceTierOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
-  allowPaidUsage: boolean,
+  config: Pick<CodexSettings, "allowPaidUsage" | "modelProvider" | "ossMode">,
 ): Pick<CodexSessionRuntimeOptions, "serviceTier"> {
   const requested = codexRequestedServiceTier(modelSelection, instanceId);
-  return { serviceTier: allowPaidUsage || requested === "default" ? requested : "default" };
+  // The pinned Vertex catalog omits paid speed tiers. A saved OpenAI
+  // preference stays stored if an instance changes providers.
+  const allowsPaidTier = config.allowPaidUsage && !config.ossMode && config.modelProvider !== "gcp";
+  return { serviceTier: allowsPaidTier ? requested : "default" };
 }
 
 /**
@@ -200,15 +203,18 @@ function logCodexBlockedPaidServiceTier(input: {
 function codexEffortOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
-  ossMode: boolean,
+  config: Pick<CodexSettings, "ossMode" | "modelProvider">,
 ): CodexSessionRuntimeOptions["effort"] {
   const selection = modelSelection?.instanceId === instanceId ? modelSelection : undefined;
   const explicit = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-  if (explicit && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
-    return explicit as CodexSessionRuntimeOptions["effort"];
+  const unsupportedPersistent =
+    explicit === "persistent" && !config.ossMode && config.modelProvider !== "openai";
+  if (explicit && !unsupportedPersistent && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
+    return explicit;
   }
   // Native/local custom models may not support reasoning effort.
-  return !ossMode && (!selection || /^gpt-[56](?:[.-]|$)/.test(selection.model))
+  return !config.ossMode &&
+    (!selection || /^gpt-[56](?:[.-]|$)/.test(codexHostedModelSlug(selection.model)))
     ? "high"
     : undefined;
 }
@@ -2665,7 +2671,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     isCodexTransportPolicyPersistenceEnabled(adapterEnvironment);
   const responsesWebsocketsAllowed = isCodexResponsesWebsocketsAllowed(adapterEnvironment);
   const initialTransportPolicy: CodexTransportPolicyEntry | undefined =
-    codexConfig.modelProvider === "gcp"
+    codexConfig.modelProvider !== "openai"
       ? undefined
       : responsesWebsocketsAllowed
         ? transportPolicyPersistenceEnabled
@@ -2677,7 +2683,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             observedAt: DateTime.formatIso(yield* DateTime.now),
             source: "cafe.operator-policy",
           };
-  if (!responsesWebsocketsAllowed && codexConfig.modelProvider !== "gcp") {
+  if (!responsesWebsocketsAllowed && codexConfig.modelProvider === "openai") {
     yield* Effect.logInfo("codex.transportPolicy.httpsOnly", {
       instanceId: boundInstanceId,
       reason: CODEX_HTTPS_ONLY_POLICY_REASON,
@@ -2951,7 +2957,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const contextModelSelection =
           input.modelSelection?.instanceId === boundInstanceId
             ? input.modelSelection
-            : input.modelSelection === undefined && !codexConfig.ossMode
+            : input.modelSelection === undefined &&
+                !codexConfig.ossMode &&
+                codexConfig.modelProvider === "openai"
               ? {
                   instanceId: boundInstanceId,
                   model: DEFAULT_MODEL_BY_PROVIDER[PROVIDER] ?? "gpt-6-astra",
@@ -3004,12 +3012,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           modelProvider: codexConfig.modelProvider,
           agentBrowserMcp,
           ...(contextModelSelection !== undefined ? { model: contextModelSelection.model } : {}),
-          ...codexServiceTierOverride(
-            input.modelSelection,
-            boundInstanceId,
-            codexConfig.allowPaidUsage,
-          ),
-          effort: codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig.ossMode),
+          ...codexServiceTierOverride(input.modelSelection, boundInstanceId, codexConfig),
+          effort: codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig),
           ...(currentTransportPolicy !== undefined
             ? { transportPolicy: currentTransportPolicy }
             : {}),
@@ -3240,11 +3244,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
-    const reasoningEffort = codexEffortOverride(
-      input.modelSelection,
-      boundInstanceId,
-      codexConfig.ossMode,
-    );
+    const reasoningEffort = codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig);
     yield* logCodexBlockedPaidServiceTier({
       phase: "turn/start",
       threadId: input.threadId,
@@ -3272,11 +3272,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ? { model: input.modelSelection.model }
           : {}),
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        ...codexServiceTierOverride(
-          input.modelSelection,
-          boundInstanceId,
-          codexConfig.allowPaidUsage,
-        ),
+        ...codexServiceTierOverride(input.modelSelection, boundInstanceId, codexConfig),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),
       })

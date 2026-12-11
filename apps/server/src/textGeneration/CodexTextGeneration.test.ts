@@ -285,7 +285,7 @@ function withFakeCodexSpawner<A, E, R>(
     requireReasoningEffort?: string;
     forbidReasoningEffort?: boolean;
     ossMode?: boolean;
-    modelProvider?: "openai" | "gcp";
+    modelProvider?: CodexSettings["modelProvider"];
     requireOssMode?: boolean;
     expectedOssBaseUrl?: string;
     stdinMustContain?: string;
@@ -320,8 +320,12 @@ function withFakeCodexSpawner<A, E, R>(
         );
 
         expect(command.command).toBe("fake-codex");
-        if (input.modelProvider === "gcp" && !input.ossMode) {
-          expect(command.args.slice(0, 3)).toEqual(["-c", 'model_provider="gcp"', "exec"]);
+        if (input.modelProvider && input.modelProvider !== "openai" && !input.ossMode) {
+          expect(command.args.slice(0, 3)).toEqual([
+            "-c",
+            `model_provider="${input.modelProvider}"`,
+            "exec",
+          ]);
         }
         if (input.requireOssMode) {
           expect(command.args.slice(0, 6)).toEqual([
@@ -483,21 +487,28 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
     ),
   );
 
-  it.effect("uses the selected Vertex AI provider for Codex text generation", () =>
-    withFakeCodexSpawner(
-      {
-        output: JSON.stringify({ subject: "Generate with Vertex AI", body: "" }),
-        modelProvider: "gcp",
-      },
-      (textGeneration) =>
-        textGeneration.generateCommitMessage({
-          cwd: process.cwd(),
-          branch: "feature/vertex-ai",
-          stagedSummary: "M README.md",
-          stagedPatch: "diff --git a/README.md b/README.md",
-          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
-        }),
-    ),
+  it.effect.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+    "uses native %s for Codex text generation without unsupported Persistent effort",
+    (modelProvider) =>
+      withFakeCodexSpawner(
+        {
+          output: JSON.stringify({ subject: "Generate with the native cloud provider", body: "" }),
+          modelProvider,
+          requireReasoningEffort: "low",
+        },
+        (textGeneration) =>
+          textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/vertex-ai",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            modelSelection: createModelSelection(
+              ProviderInstanceId.make("codex"),
+              modelProvider === "gcp" ? "gpt-6.3-astra" : "openai.gpt-6.3-astra",
+              [{ id: "reasoningEffort", value: "persistent" }],
+            ),
+          }),
+      ),
   );
 
   it.effect("defaults git text generation codex effort to low", () =>

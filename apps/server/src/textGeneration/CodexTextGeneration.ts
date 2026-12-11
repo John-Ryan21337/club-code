@@ -188,17 +188,21 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     const outputPath = yield* writeTempFile(operation, "codex-output", "");
 
     const runCodexCommand = Effect.fn("runCodexJson.runCodexCommand")(function* () {
+      const selectedEffort = getModelSelectionStringOptionValue(modelSelection, "reasoningEffort");
       const reasoningEffort =
-        getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
-        CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT;
+        selectedEffort === "persistent" &&
+        !codexConfig.ossMode &&
+        codexConfig.modelProvider !== "openai"
+          ? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT
+          : (selectedEffort ?? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT);
       const command = ChildProcess.make(
         codexConfig.binaryPath || "codex",
         [
           // Root LM Studio selection; `--oss` alone leaves exec's embedded
           // app-server on `openai` (modelProviderMismatch).
           ...(codexConfig.ossMode ? CODEX_LMSTUDIO_ROOT_ARGS : []),
-          ...(!codexConfig.ossMode && codexConfig.modelProvider === "gcp"
-            ? ["-c", 'model_provider="gcp"']
+          ...(!codexConfig.ossMode && codexConfig.modelProvider !== "openai"
+            ? ["-c", `model_provider="${codexConfig.modelProvider}"`]
             : []),
           "exec",
           "--ephemeral",
@@ -212,6 +216,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           // Codex Fast (`service_tier="fast"`) is a paid route; honor the
           // selection only when the instance's `allowPaidUsage` setting is on.
           ...(codexConfig.allowPaidUsage &&
+          codexConfig.modelProvider !== "gcp" &&
           getModelSelectionBooleanOptionValue(modelSelection, "fastMode") === true
             ? ["--config", `service_tier="fast"`]
             : []),

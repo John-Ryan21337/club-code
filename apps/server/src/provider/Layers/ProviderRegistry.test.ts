@@ -827,26 +827,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
-      it.effect("labels the Codex 0.147 Enterprise automation plan as Enterprise", () =>
-        Effect.gen(function* () {
-          const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>
-            Effect.succeed(
-              makeCodexProbeSnapshot({
-                account: {
+      it.effect.each(["enterprise_cbp_automation", "hc_consumption", "law", "finserv"] as const)(
+        "labels the Codex %s plan as Enterprise",
+        (planType) =>
+          Effect.gen(function* () {
+            const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
                   account: {
-                    type: "chatgpt",
-                    email: "automation@example.com",
-                    planType: "enterprise_cbp_automation",
+                    account: {
+                      type: "chatgpt",
+                      email: "automation@example.com",
+                      planType,
+                    },
+                    requiresOpenaiAuth: false,
                   },
-                  requiresOpenaiAuth: false,
-                },
-              }),
-            ),
-          );
+                }),
+              ),
+            );
 
-          assert.strictEqual(status.auth.status, "authenticated");
-          assert.strictEqual(status.auth.label, "ChatGPT Enterprise Subscription");
-        }),
+            assert.strictEqual(status.auth.status, "authenticated");
+            assert.strictEqual(status.auth.label, "ChatGPT Enterprise Subscription");
+          }),
       );
 
       it.effect("returns unauthenticated when app-server requires OpenAI auth", () =>
