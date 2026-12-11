@@ -1580,10 +1580,14 @@ function sessionPermissionUpdatesFor(
   // SDK 0.3.339+ marks Auto requests where a human approval covers one call.
   const autoModeUnchecked =
     "autoModeUnchecked" in callbackOptions && callbackOptions.autoModeUnchecked === true;
+  // SDK 0.3.341 forwards the native policy that disables always-allow rules.
+  const managedRulesOnly =
+    "managedRulesOnly" in callbackOptions && callbackOptions.managedRulesOnly === true;
   if (
     suppressAlwaysAllowRule ||
     matchedAskRule !== undefined ||
     autoModeUnchecked ||
+    managedRulesOnly ||
     !Array.isArray(suggestions) ||
     suggestions.length === 0
   ) {
