@@ -3818,7 +3818,7 @@ describe("ClaudeAdapterLive", () => {
         output_file: "",
         summary: "The task had no recorded end.",
         session_id: sessionId,
-        uuid: "old-agent-closed",
+        uuid: "550e8400-e29b-41d4-a716-446655440001",
       });
       harness.query.emit({
         type: "system",
@@ -3829,13 +3829,13 @@ describe("ClaudeAdapterLive", () => {
         output_file: "",
         summary: "The task finished.",
         session_id: sessionId,
-        uuid: "current-shell-completed",
+        uuid: "550e8400-e29b-41d4-a716-446655440002",
       });
 
       const [closed, completed] = Array.from(yield* Fiber.join(taskEvents));
       assert.equal(closed?.turnId, undefined);
       assert.deepEqual(closed?.payload, {
-        taskId: "old-agent",
+        taskId: RuntimeTaskId.make("old-agent"),
         taskType: "local_agent",
         reason: "unfinished_at_resume",
         status: "failed",
@@ -3843,7 +3843,7 @@ describe("ClaudeAdapterLive", () => {
       });
       assert.equal(completed?.turnId, turn.turnId);
       assert.deepEqual(completed?.payload, {
-        taskId: "current-shell",
+        taskId: RuntimeTaskId.make("current-shell"),
         status: "completed",
         durationMs: 1_582,
         summary: "The task finished.",
