@@ -12,4 +12,6 @@ Explicit Stop, provider safety blocks, approvals, sandbox rules, and tool restri
 
 Claude-bound input also tells Claude to use its native permission flow for work the user has already authorized. Native prompts still require the applicable decision, and a one-time tool approval covers only that call. Club Code starts recovered Claude sessions with the next turn's selected mode and uses the mode reported by native replies and events. If a mode change reports a different mode, Club Code stops before sending the prompt in that mode.
 
+Claude follow-ups that require a different permission mode enter the existing follow-up queue. The queue retains the message and its selected modes for the next eligible turn. An explicit Steer uses the active turn's permission mode. If a thread read opened an unused Claude query before the next mode was known, Club Code reopens it with the selected mode and the same resume cursor.
+
 This change guides model behavior. It does not guarantee that every model will follow the guidance. Deterministic tests verify delivery and routing; they do not measure model compliance. Activation requires the updated provider runtime. Building this change does not restart the running app.

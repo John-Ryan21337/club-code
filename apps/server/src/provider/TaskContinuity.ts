@@ -20,6 +20,7 @@ If the user has authorized the operation for the current task, use Claude's norm
 Do not ask for the same authorization again in chat.
 A one-time tool approval applies only to that call.
 Respect native permission prompts, denials, and sandbox restrictions.
+If the message steers an active turn, continue within that turn's current permission mode.
 Ask the user when the scope changes or a new decision is needed.
 </club-code-permissions>`;
 

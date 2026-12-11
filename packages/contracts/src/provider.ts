@@ -104,6 +104,9 @@ export type ProviderSendTurnInput = typeof ProviderSendTurnInput.Type;
 export const ProviderSteerTurnInput = Schema.Struct({
   threadId: ThreadId,
   expectedTurnId: TurnId,
+  /** Claude mode constraints for a new turn that races an active turn. */
+  interactionMode: Schema.optional(ProviderInteractionMode),
+  runtimeMode: Schema.optional(RuntimeMode),
   input: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),
   ),

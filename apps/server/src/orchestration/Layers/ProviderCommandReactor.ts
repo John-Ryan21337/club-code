@@ -2,7 +2,7 @@ import {
   type ChatAttachment,
   CommandId,
   EventId,
-  type ManualFollowUpId,
+  ManualFollowUpId,
   MessageId,
   type ModelSelection,
   type OrchestrationMessage,
@@ -43,7 +43,11 @@ import {
   resolveThreadWorkspaceDirectories,
 } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
-import { ProviderAdapterProcessError, ProviderAdapterRequestError } from "../../provider/Errors.ts";
+import {
+  ProviderAdapterPermissionModeChangePendingError,
+  ProviderAdapterProcessError,
+  ProviderAdapterRequestError,
+} from "../../provider/Errors.ts";
 import type { ProviderServiceError } from "../../provider/Errors.ts";
 import { hasLiveProviderRuntimeOwner } from "../../provider/providerRuntimeOwnerEvidence.ts";
 import {
@@ -75,6 +79,9 @@ import {
 } from "../../systemPromptFile.ts";
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
+const isClaudePermissionModeChangePendingError = Schema.is(
+  ProviderAdapterPermissionModeChangePendingError,
+);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const RAW_PROVIDER_PROCESS_FAILURE_PATTERN =
   /\b(?:ProviderAdapterProcessError|Provider adapter process error|process exited with code|Claude Code process exited|Codex CLI .*failed to run)\b/i;
@@ -393,6 +400,15 @@ function isUnsupportedLiveSteerFailure(cause: Cause.Cause<unknown>): boolean {
   const providerError = findProviderAdapterRequestError(cause);
   const detail = `${providerError?.detail ?? ""}\n${Cause.pretty(cause)}`.toLowerCase();
   return detail.includes("does not support live steering");
+}
+
+function isClaudePermissionModeChangePending(cause: Cause.Cause<unknown>): boolean {
+  const error = cause.reasons.find(Cause.isFailReason)?.error;
+  return (
+    isClaudePermissionModeChangePendingError(error) ||
+    (isProviderAdapterRequestError(error) &&
+      error.remoteErrorTag === "ProviderAdapterPermissionModeChangePendingError")
+  );
 }
 
 function isCodexNoActiveTurnToSteerFailure(cause: Cause.Cause<unknown>): boolean {
@@ -2278,6 +2294,55 @@ const make = Effect.gen(function* () {
       runtimeActiveSession !== undefined &&
       runtimeActiveSession.providerInstanceId !== undefined &&
       runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId;
+
+    const deferClaudePermissionModeChange = (blockingTurnId: TurnId | undefined) =>
+      Effect.gen(function* () {
+        if (event.payload.manualFollowUpId !== undefined) {
+          yield* releaseManualFollowUp();
+          return;
+        }
+        if (event.payload.dispatchSource === "auto-nudge") {
+          yield* appendProviderFailureActivity({
+            threadId: event.payload.threadId,
+            kind: "provider.turn.start.failed",
+            summary: "Claude Auto Nudge could not start",
+            detail: "The active turn requires a different Claude permission mode.",
+            turnId: blockingTurnId ?? null,
+            createdAt: event.payload.createdAt,
+          });
+          return;
+        }
+        yield* orchestrationEngine.dispatch({
+          type: "thread.manual-follow-up.defer",
+          commandId: CommandId.make(`provider:defer-claude:${event.eventId}`),
+          threadId: event.payload.threadId,
+          followUpId: ManualFollowUpId.make(event.payload.messageId),
+          messageId: event.payload.messageId,
+          dispatch: {
+            modelSelection: desiredModelSelection,
+            titleSeed: event.payload.titleSeed ?? thread.title,
+            runtimeMode: event.payload.runtimeMode,
+            interactionMode: event.payload.interactionMode,
+            ...(event.payload.sourceProposedPlan !== undefined
+              ? { sourceProposedPlan: event.payload.sourceProposedPlan }
+              : {}),
+          },
+          createdAt: event.payload.createdAt,
+        });
+      }).pipe(
+        Effect.catchCause((cause) =>
+          appendProviderFailureActivity({
+            threadId: event.payload.threadId,
+            kind: "provider.turn.start.failed",
+            summary: "Claude follow-up could not be queued",
+            detail: formatFailureDetail(cause),
+            turnId: blockingTurnId ?? null,
+            createdAt: event.payload.createdAt,
+            messageId: event.payload.messageId,
+          }).pipe(Effect.asVoid),
+        ),
+      );
+
     if (
       runtimeActiveSession?.status === "running" &&
       runtimeActiveSession.activeTurnId !== undefined &&
@@ -2411,27 +2476,16 @@ const make = Effect.gen(function* () {
           ),
         );
 
-      yield* appendProviderDiagnosticActivity({
-        threadId: event.payload.threadId,
-        kind: "runtime.warning",
-        summary: "Turn start routed to active steer",
-        detail:
-          "Provider runtime still had an active turn while the projection accepted a new turn start. Club Code routed this message through the active turn's steering path instead of starting a second Codex turn, matching upstream Codex CLI/TUI pending-input behavior.",
-        turnId: activeTurnId,
-        createdAt: event.payload.createdAt,
-        payload: {
-          provider: runtimeActiveSession.provider,
-          providerInstanceId: runtimeActiveSession.providerInstanceId,
-          recovery: "turn-start-routed-to-active-steer",
-          messageId: event.payload.messageId,
-          activeTurnId,
-        },
-      });
-
       yield* providerService
         .steerTurn({
           threadId: event.payload.threadId,
           expectedTurnId: activeTurnId,
+          ...(runtimeActiveSession.provider === "claudeAgent"
+            ? {
+                interactionMode: event.payload.interactionMode,
+                runtimeMode: event.payload.runtimeMode,
+              }
+            : {}),
           ...(normalizedInput ? { input: normalizedInput } : {}),
           ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
         })
@@ -2454,11 +2508,31 @@ const make = Effect.gen(function* () {
                 },
                 createdAt: updatedAt,
               });
+              yield* appendProviderDiagnosticActivity({
+                threadId: event.payload.threadId,
+                kind: "runtime.warning",
+                summary: "Turn start routed to active steer",
+                detail: "The provider accepted the message as input to its active turn.",
+                turnId: activeTurnId,
+                createdAt: event.payload.createdAt,
+                payload: {
+                  provider: runtimeActiveSession.provider,
+                  providerInstanceId: runtimeActiveSession.providerInstanceId,
+                  recovery: "turn-start-routed-to-active-steer",
+                  messageId: event.payload.messageId,
+                  activeTurnId,
+                },
+              });
             }),
           ),
           Effect.catchCause((cause) => {
+            if (isClaudePermissionModeChangePending(cause)) {
+              return deferClaudePermissionModeChange(activeTurnId);
+            }
             if (isCodexNoActiveTurnToSteerFailure(cause)) {
-              return recoverNoActiveTurnSteerAsStart(cause);
+              return runtimeActiveSession.provider === "claudeAgent"
+                ? deferClaudePermissionModeChange(activeTurnId)
+                : recoverNoActiveTurnSteerAsStart(cause);
             }
             const codexNonSteerableTurnKind = detectCodexNonSteerableTurnKind(cause);
             const unsupportedLiveSteer = isUnsupportedLiveSteerFailure(cause);
@@ -2601,6 +2675,9 @@ const make = Effect.gen(function* () {
         }),
       ),
       Effect.catchCause((cause) => {
+        if (isClaudePermissionModeChangePending(cause)) {
+          return deferClaudePermissionModeChange(undefined);
+        }
         const activeTurnId = detectCodexActiveTurnRunningStartFailure(cause);
         return activeTurnId !== undefined
           ? recoverActiveCodexStartAsSteer(activeTurnId, cause)

@@ -70,9 +70,9 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public readonly cancelAsyncMessageCalls: Array<string> = [];
   public readonly setModelCalls: Array<string | undefined> = [];
   public readonly setPermissionModeCalls: Array<string> = [];
-  public permissionModeReceipt: (mode: PermissionMode) => { mode?: PermissionMode } | undefined = (
-    mode,
-  ) => ({ mode });
+  public permissionModeReceipt: (
+    mode: PermissionMode,
+  ) => { mode?: PermissionMode } | undefined | Promise<undefined> = (mode) => ({ mode });
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
   public interruptResponse: SDKControlInterruptResponse | undefined;
   public cancelAsyncMessageResult = true;
@@ -237,6 +237,7 @@ function makeHarness(config?: {
   readonly claudeConfig?: Partial<ClaudeSettings>;
   readonly instanceId?: ProviderInstanceId;
   readonly onAuthStatusChanged?: ClaudeAdapterLiveOptions["onAuthStatusChanged"];
+  readonly replacementQuery?: FakeClaudeQuery;
 }) {
   const query = new FakeClaudeQuery();
   let createInput:
@@ -250,8 +251,9 @@ function makeHarness(config?: {
     ...(config?.instanceId ? { instanceId: config.instanceId } : {}),
     environment: baseEnvWithoutClaudeConfigDir(),
     createQuery: (input) => {
+      const createdQuery = createInput === undefined ? query : (config?.replacementQuery ?? query);
       createInput = input;
-      return query;
+      return createdQuery;
     },
     ...(config?.nativeEventLogger
       ? {
@@ -7119,65 +7121,142 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
-  it.effect("keeps the applied permission mode and blocks a mismatched Claude prompt", () => {
-    const harness = makeHarness();
-    return Effect.gen(function* () {
-      const adapter = yield* ClaudeAdapter;
-      const session = yield* adapter.startSession({
-        threadId: THREAD_ID,
-        provider: ProviderDriverKind.make("claudeAgent"),
-        runtimeMode: "full-access",
-      });
-      const firstTurn = yield* adapter.sendTurn({
-        threadId: session.threadId,
-        input: "Inspect this.",
-        interactionMode: "default",
-        attachments: [],
-      });
-      const turnCompleted = yield* Stream.filter(
-        adapter.streamEvents,
-        (event) => event.type === "turn.completed",
-      ).pipe(Stream.runHead, Effect.forkChild);
-      harness.query.emit({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        errors: [],
-        session_id: "sdk-session-permission-mode-mismatch",
-        uuid: "result-permission-mode-mismatch",
-        user_message_uuid: firstTurn.turnId,
-      } as unknown as SDKMessage);
-      yield* Fiber.join(turnCompleted);
-
-      harness.query.permissionModeReceipt = () => ({ mode: "bypassPermissions" });
-      const denied = yield* Effect.flip(
-        adapter.sendTurn({
+  it.effect.each(["named receipt", "status before empty receipt"] as const)(
+    "keeps the applied permission mode and blocks a mismatched Claude prompt from $0",
+    (report) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const firstTurn = yield* adapter.sendTurn({
           threadId: session.threadId,
-          input: "Only make a plan.",
+          input: "Inspect this.",
+          interactionMode: "default",
+          attachments: [],
+        });
+        const turnCompleted = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-permission-mode-mismatch",
+          uuid: "result-permission-mode-mismatch",
+          user_message_uuid: firstTurn.turnId,
+        } as unknown as SDKMessage);
+        yield* Fiber.join(turnCompleted);
+
+        const receipt = Promise.withResolvers<undefined>();
+        const requestStarted = Promise.withResolvers<void>();
+        harness.query.permissionModeReceipt = () => {
+          requestStarted.resolve();
+          return report === "named receipt" ? { mode: "bypassPermissions" } : receipt.promise;
+        };
+        const deniedFiber = yield* Effect.flip(
+          adapter.sendTurn({
+            threadId: session.threadId,
+            input: "Only make a plan.",
+            interactionMode: "plan",
+            attachments: [],
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Effect.promise(() => requestStarted.promise);
+        if (report === "status before empty receipt") {
+          const modeReported = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.raw?.method === "claude/system/status",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          harness.query.emit({
+            type: "system",
+            subtype: "status",
+            session_id: "sdk-session-permission-mode-mismatch",
+            uuid: "12345678-1234-4234-8234-123456789abc",
+            permissionMode: "bypassPermissions",
+            status: null,
+          });
+          yield* Fiber.join(modeReported);
+          receipt.resolve(undefined);
+        }
+        const denied = yield* Fiber.join(deniedFiber);
+        assert.equal(denied._tag, "ProviderAdapterRequestError");
+        assert.include(denied.message, "bypassPermissions");
+        assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
+
+        // An older host can acknowledge a successful change without a mode.
+        harness.query.permissionModeReceipt = () => undefined;
+        const retry = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Try the plan again.",
           interactionMode: "plan",
           attachments: [],
+        });
+        assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "plan"]);
+        const prompts = yield* Effect.promise(() =>
+          readPromptMessages(harness.getLastCreateQueryInput(), 2),
+        );
+        assert.deepEqual(
+          prompts.map((prompt) => String(prompt.uuid)),
+          [firstTurn.turnId, retry.turnId],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("reopens an unused resumed Claude query read before the first Plan send", () => {
+    const replacementQuery = new FakeClaudeQuery();
+    const harness = makeHarness({ replacementQuery });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const resume = "550e8400-e29b-41d4-a716-446655440000";
+      const session = yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { threadId: RESUME_THREAD_ID, resume, turnCount: 3 },
+      });
+      yield* adapter.readThread(session.threadId);
+      const first = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Only plan.",
+        interactionMode: "plan",
+      });
+      assert.equal(harness.query.closeCalls, 1);
+      assert.equal(harness.getLastCreateQueryInput()?.options.permissionMode, "plan");
+      assert.equal(harness.getLastCreateQueryInput()?.options.resume, resume);
+      assert.deepEqual(first.resumeCursor, session.resumeCursor);
+      assert.deepEqual(replacementQuery.setPermissionModeCalls, []);
+      const blocked = yield* Effect.flip(
+        adapter.steerTurn({
+          threadId: session.threadId,
+          expectedTurnId: first.turnId,
+          input: "Use Auto instead.",
+          interactionMode: "auto",
         }),
       );
-      assert.equal(denied._tag, "ProviderAdapterRequestError");
-      assert.include(denied.message, "bypassPermissions");
-      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
-
-      // An older host can acknowledge a successful change without a mode.
-      harness.query.permissionModeReceipt = () => undefined;
-      const retry = yield* adapter.sendTurn({
+      assert.equal(blocked._tag, "ProviderAdapterPermissionModeChangePendingError");
+      yield* adapter.steerTurn({
         threadId: session.threadId,
-        input: "Try the plan again.",
+        expectedTurnId: first.turnId,
+        input: "Include a test plan.",
         interactionMode: "plan",
-        attachments: [],
       });
-      assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "plan"]);
       const prompts = yield* Effect.promise(() =>
         readPromptMessages(harness.getLastCreateQueryInput(), 2),
       );
-      assert.deepEqual(
-        prompts.map((prompt) => String(prompt.uuid)),
-        [firstTurn.turnId, retry.turnId],
-      );
+      assert.deepEqual(prompts[1]?.message.content, [
+        { type: "text", text: "Include a test plan." },
+      ]);
+      assert.deepEqual(replacementQuery.setPermissionModeCalls, []);
+      assert.deepEqual(replacementQuery.interruptCalls, []);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

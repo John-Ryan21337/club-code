@@ -1148,6 +1148,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           const turn = yield* routed.adapter.steerTurn({
             threadId: input.threadId,
             expectedTurnId: activeSession.activeTurnId,
+            ...(routed.adapter.provider === "claudeAgent" && input.interactionMode !== undefined
+              ? { interactionMode: input.interactionMode }
+              : {}),
             input: withTaskContinuityGuidance(input.input, routed.adapter.provider),
             ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
           });

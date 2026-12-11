@@ -41,7 +41,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { deriveServerPaths, ServerConfig } from "../../config.ts";
 import { TextGenerationError } from "@cafecode/contracts";
-import { ProviderAdapterRequestError } from "../../provider/Errors.ts";
+import {
+  ProviderAdapterPermissionModeChangePendingError,
+  ProviderAdapterRequestError,
+} from "../../provider/Errors.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -2086,6 +2089,152 @@ describe("ProviderCommandReactor", () => {
       true,
     );
   });
+
+  it.each(["stale", "running"])(
+    "defers a changed Claude permission mode with a %s projection",
+    async (projection) => {
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("claudeAgent"),
+        "claude-sonnet-5",
+      );
+      const harness = await createHarness({
+        liveSteer: "supported",
+        threadModelSelection: modelSelection,
+      });
+      const now = "2026-01-01T00:00:01.000Z";
+      const threadId = ThreadId.make("thread-1");
+      const activeTurnId = asTurnId("prior-claude-turn");
+      const session = {
+        provider: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runtimeMode: "full-access",
+        status: "running",
+        activeTurnId,
+        createdAt: now,
+        updatedAt: now,
+      } as const;
+      harness.runtimeSessions.push(session);
+      harness.steerTurn.mockReturnValueOnce(
+        Effect.fail(new ProviderAdapterPermissionModeChangePendingError()),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make("cmd-claude-base-full-access"),
+          threadId,
+          runtimeMode: "full-access",
+          createdAt: now,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("cmd-claude-preferred-plan"),
+          threadId,
+          interactionMode: "plan",
+          createdAt: now,
+        }),
+      );
+      const projectActiveTurn = () =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-project-prior-claude-active"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: session.provider,
+              providerInstanceId: session.providerInstanceId,
+              runtimeMode: session.runtimeMode,
+              activeTurnId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          }),
+        );
+      if (projection === "running") await projectActiveTurn();
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-claude-plan-after-current"),
+          threadId,
+          message: {
+            messageId: asMessageId("user-claude-plan-after-current"),
+            role: "user",
+            text: "Only plan this.",
+            attachments: [],
+          },
+          modelSelection,
+          interactionMode: "plan",
+          runtimeMode: "full-access",
+          createdAt: now,
+        }),
+      );
+      await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+      expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
+        expectedTurnId: activeTurnId,
+        interactionMode: "plan",
+        runtimeMode: "full-access",
+      });
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      if (projection === "stale") await projectActiveTurn();
+      const queued = async () =>
+        (await harness.readModel()).threads.find((thread) => thread.id === threadId)
+          ?.manualFollowUps[0];
+      await waitFor(async () => (await queued())?.status === "queued");
+      const followUp = (await queued())!;
+      expect(followUp).toMatchObject({
+        status: "queued",
+        message: { messageId: "user-claude-plan-after-current", text: "Only plan this." },
+        dispatch: { modelSelection, runtimeMode: "full-access", interactionMode: "plan" },
+      });
+      const activate = (suffix: string, createdAt: string) =>
+        Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.manual-follow-up.activate",
+            commandId: CommandId.make(`cmd-activate-deferred-claude-${suffix}`),
+            threadId,
+            followUpId: followUp.id,
+            activationMode: "automatic-after-settlement",
+            createdAt,
+          }),
+        );
+      await expect(activate("early", "2026-01-01T00:00:01.500Z")).rejects.toThrow(
+        /became active|not authoritatively ready/,
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("cmd-complete-prior-claude-turn"),
+          threadId,
+          turnId: activeTurnId,
+          checkpointTurnCount: 1,
+          checkpointRef: CheckpointRef.make("refs/cafe/test"),
+          status: "ready",
+          files: [],
+          completedAt: "2026-01-01T00:00:02.000Z",
+          createdAt: "2026-01-01T00:00:02.000Z",
+        }),
+      );
+      harness.runtimeSessions[0] = { ...session, status: "ready", activeTurnId: undefined };
+      await harness.markThreadReady(threadId, "2026-01-01T00:00:03.000Z");
+      await activate("settled", "2026-01-01T00:00:04.000Z");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        input: "Only plan this.",
+        interactionMode: "plan",
+      });
+      expect(harness.interruptTurn).not.toHaveBeenCalled();
+      await waitFor(async () => (await queued()) === undefined);
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(
+        thread?.messages.filter((entry) => entry.id === "user-claude-plan-after-current"),
+      ).toHaveLength(1);
+    },
+  );
 
   it("marks the turn running from sendTurn success when the provider omits turn.started", async () => {
     const harness = await createHarness();

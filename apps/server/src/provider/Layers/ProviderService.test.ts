@@ -43,6 +43,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import {
   ProviderAdapterProcessError,
+  ProviderAdapterPermissionModeChangePendingError,
   ProviderAdapterRequestError,
   ProviderAdapterSessionNotFoundError,
   ProviderUnsupportedError,
@@ -1213,6 +1214,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
         const turn = yield* provider.sendTurn({
           threadId: session.threadId,
           input: "queue this without interrupting Claude",
+          interactionMode: "default",
           attachments: [],
         });
 
@@ -1222,11 +1224,25 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.deepEqual(routing.claude.steerTurn.mock.calls[0]?.[0], {
           threadId: session.threadId,
           expectedTurnId: asTurnId("turn-claude-active"),
+          interactionMode: "default",
           input: withTaskContinuityGuidance(
             "queue this without interrupting Claude",
             CLAUDE_AGENT_DRIVER,
           ),
         });
+        routing.claude.steerTurn.mockReturnValueOnce(
+          Effect.fail(new ProviderAdapterPermissionModeChangePendingError()),
+        );
+        const deferred = yield* Effect.flip(
+          provider.sendTurn({
+            threadId: session.threadId,
+            input: "Only make a plan.",
+            interactionMode: "plan",
+          }),
+        );
+        assert.equal(deferred._tag, "ProviderAdapterPermissionModeChangePendingError");
+        assert.equal(routing.claude.steerTurn.mock.calls[1]?.[0].interactionMode, "plan");
+        assert.deepEqual(routing.claude.sendTurn.mock.calls, []);
         assert.deepEqual(routing.claude.interruptTurn.mock.calls, []);
       }),
   );
