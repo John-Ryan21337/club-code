@@ -1222,7 +1222,10 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.deepEqual(routing.claude.steerTurn.mock.calls[0]?.[0], {
           threadId: session.threadId,
           expectedTurnId: asTurnId("turn-claude-active"),
-          input: withTaskContinuityGuidance("queue this without interrupting Claude"),
+          input: withTaskContinuityGuidance(
+            "queue this without interrupting Claude",
+            CLAUDE_AGENT_DRIVER,
+          ),
         });
         assert.deepEqual(routing.claude.interruptTurn.mock.calls, []);
       }),
@@ -1264,8 +1267,12 @@ routing.layer("ProviderServiceLive routing", (it) => {
           yield* provider.sendTurn(sendInput);
           assert.deepEqual(adapter.sendTurn.mock.calls[0]?.[0], {
             ...sendInput,
-            input: withTaskContinuityGuidance(sendInput.input),
+            input: withTaskContinuityGuidance(sendInput.input, driver),
           });
+          assert.equal(
+            adapter.sendTurn.mock.calls[0]?.[0]?.input?.includes("<club-code-permissions>"),
+            driver === CLAUDE_AGENT_DRIVER,
+          );
           assert.equal(JSON.stringify(sendInput), original);
 
           if (adapter.adapter.capabilities.liveSteer !== "supported") {
@@ -1283,7 +1290,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
           const outgoing = adapter.steerTurn.mock.calls[0]?.[0];
           assert.deepEqual(outgoing, {
             ...steerInput,
-            input: withTaskContinuityGuidance(steerInput.input),
+            input: withTaskContinuityGuidance(steerInput.input, driver),
           });
           assert.equal(outgoing?.input?.split("<club-code-task-continuity>").length, 2);
           assert.deepEqual(adapter.interruptTurn.mock.calls, []);
@@ -1659,7 +1666,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
-  it.effect("recovers stale claudeAgent sessions for sendTurn using persisted cwd", () =>
+  it.effect("recovers stale Claude sessions with the next turn's mode and persisted cwd", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
 
@@ -1683,6 +1690,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
       yield* provider.sendTurn({
         threadId: initial.threadId,
         input: "resume with claude",
+        interactionMode: "auto",
         attachments: [],
       });
 
@@ -1693,12 +1701,14 @@ routing.layer("ProviderServiceLive routing", (it) => {
         const startPayload = resumedStartInput as {
           provider?: string;
           cwd?: string;
+          interactionMode?: string;
           modelSelection?: unknown;
           resumeCursor?: unknown;
           threadId?: string;
         };
         assert.equal(startPayload.provider, "claudeAgent");
         assert.equal(startPayload.cwd, "/tmp/project-claude-send-turn");
+        assert.equal(startPayload.interactionMode, "auto");
         assert.deepEqual(
           startPayload.modelSelection,
           createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-opus-4-6", [
@@ -1709,6 +1719,12 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(startPayload.threadId, initial.threadId);
       }
       assert.equal(routing.claude.sendTurn.mock.calls.length, 1);
+      assert.deepEqual(routing.claude.sendTurn.mock.calls[0]?.[0], {
+        threadId: initial.threadId,
+        input: withTaskContinuityGuidance("resume with claude", CLAUDE_AGENT_DRIVER),
+        interactionMode: "auto",
+        attachments: [],
+      });
     }),
   );
 

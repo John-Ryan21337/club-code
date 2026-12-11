@@ -69,6 +69,9 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public readonly cancelAsyncMessageCalls: Array<string> = [];
   public readonly setModelCalls: Array<string | undefined> = [];
   public readonly setPermissionModeCalls: Array<string> = [];
+  public permissionModeReceipt: (mode: PermissionMode) => { mode?: PermissionMode } | undefined = (
+    mode,
+  ) => ({ mode });
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
   public interruptResponse: SDKControlInterruptResponse | undefined;
   public cancelAsyncMessageResult = true;
@@ -122,8 +125,11 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     this.setModelCalls.push(model);
   };
 
-  readonly setPermissionMode = async (mode: PermissionMode): Promise<void> => {
+  readonly setPermissionMode = async (
+    mode: PermissionMode,
+  ): Promise<{ mode?: PermissionMode } | undefined> => {
     this.setPermissionModeCalls.push(mode);
+    return this.permissionModeReceipt(mode);
   };
 
   readonly setMaxThinkingTokens = async (
@@ -6852,6 +6858,143 @@ describe("ClaudeAdapterLive", () => {
       });
 
       assert.deepEqual(harness.query.setPermissionModeCalls, ["auto"]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect.each(["init", "status"] as const)(
+    "uses native %s permission mode on the next explicit turn",
+    (subtype) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          interactionMode: "auto",
+        });
+        const firstTurn = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Inspect this.",
+          interactionMode: "auto",
+          attachments: [],
+        });
+        const turnCompleted = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        const sessionId = "sdk-session-native-permission-mode";
+        const nativeModeReport = {
+          type: "system",
+          session_id: sessionId,
+          uuid: "12345678-1234-4234-8234-123456789abc",
+          permissionMode: "default",
+        } as const;
+        harness.query.emit(
+          subtype === "status"
+            ? { ...nativeModeReport, subtype, status: null }
+            : {
+                ...nativeModeReport,
+                subtype,
+                apiKeySource: "none" as const,
+                claude_code_version: "2.1.346",
+                cwd: process.cwd(),
+                tools: [],
+                mcp_servers: [],
+                model: "claude-sonnet-5",
+                slash_commands: [],
+                output_style: "default",
+                skills: [],
+                plugins: [],
+              },
+        );
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: sessionId,
+          uuid: "result-native-permission-mode",
+          user_message_uuid: firstTurn.turnId,
+        } as unknown as SDKMessage);
+        yield* Fiber.join(turnCompleted);
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Continue in Auto.",
+          interactionMode: "auto",
+          attachments: [],
+        });
+        assert.deepEqual(harness.query.setPermissionModeCalls, ["auto"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect("keeps the applied permission mode and blocks a mismatched Claude prompt", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      const firstTurn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Inspect this.",
+        interactionMode: "default",
+        attachments: [],
+      });
+      const turnCompleted = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: "sdk-session-permission-mode-mismatch",
+        uuid: "result-permission-mode-mismatch",
+        user_message_uuid: firstTurn.turnId,
+      } as unknown as SDKMessage);
+      yield* Fiber.join(turnCompleted);
+
+      harness.query.permissionModeReceipt = () => ({ mode: "bypassPermissions" });
+      const denied = yield* Effect.flip(
+        adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Only make a plan.",
+          interactionMode: "plan",
+          attachments: [],
+        }),
+      );
+      assert.equal(denied._tag, "ProviderAdapterRequestError");
+      assert.include(denied.message, "bypassPermissions");
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
+
+      // An older host can acknowledge a successful change without a mode.
+      harness.query.permissionModeReceipt = () => undefined;
+      const retry = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Try the plan again.",
+        interactionMode: "plan",
+        attachments: [],
+      });
+      assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "plan"]);
+      const prompts = yield* Effect.promise(() =>
+        readPromptMessages(harness.getLastCreateQueryInput(), 2),
+      );
+      assert.deepEqual(
+        prompts.map((prompt) => String(prompt.uuid)),
+        [firstTurn.turnId, retry.turnId],
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

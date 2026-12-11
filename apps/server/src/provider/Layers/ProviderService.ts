@@ -16,6 +16,7 @@ import {
   ModelSelection,
   NonNegativeInt,
   ThreadId,
+  type ProviderInteractionMode,
   ProviderInterruptTurnInput,
   ProviderRespondToRequestInput,
   ProviderRespondToUserInputInput,
@@ -721,6 +722,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const recoverSessionForThread = Effect.fn("recoverSessionForThread")(function* (input: {
     readonly binding: ProviderRuntimeBinding;
     readonly operation: string;
+    readonly interactionMode?: ProviderInteractionMode | undefined;
   }) {
     const bindingInstanceId = yield* requireBindingInstanceId(input.operation, input.binding);
     yield* Effect.annotateCurrentSpan({
@@ -772,6 +774,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
         ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
         runtimeMode: input.binding.runtimeMode ?? "full-access",
+        // Claude needs the first prompt's mode in query() options, including on resume.
+        ...(adapter.provider === "claudeAgent" && input.interactionMode !== undefined
+          ? { interactionMode: input.interactionMode }
+          : {}),
       } satisfies ProviderSessionStartInput;
       const recoveredFromRejectedResumeCursor = yield* Ref.make(false);
       const resumed = yield* adapter.startSession(startInput).pipe(
@@ -836,6 +842,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     readonly threadId: ThreadId;
     readonly operation: string;
     readonly allowRecovery: boolean;
+    readonly interactionMode?: ProviderInteractionMode | undefined;
   }) {
     const bindingOption = yield* directory.getBinding(input.threadId);
     const binding = Option.getOrUndefined(bindingOption);
@@ -870,6 +877,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     const recovered = yield* recoverSessionForThread({
       binding,
       operation: input.operation,
+      interactionMode: input.interactionMode,
     });
     return {
       adapter: recovered.adapter,
@@ -1120,6 +1128,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         threadId: input.threadId,
         operation: "ProviderService.sendTurn",
         allowRecovery: true,
+        interactionMode: input.interactionMode,
       });
       metricProvider = routed.adapter.provider;
       metricModel = input.modelSelection?.model;
@@ -1139,7 +1148,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           const turn = yield* routed.adapter.steerTurn({
             threadId: input.threadId,
             expectedTurnId: activeSession.activeTurnId,
-            input: withTaskContinuityGuidance(input.input),
+            input: withTaskContinuityGuidance(input.input, routed.adapter.provider),
             ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
           });
           yield* upsertRunningTurnBinding({
@@ -1155,7 +1164,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       }
       const turn = yield* routed.adapter.sendTurn({
         ...input,
-        input: withTaskContinuityGuidance(input.input),
+        input: withTaskContinuityGuidance(input.input, routed.adapter.provider),
       });
       yield* upsertRunningTurnBinding({
         threadId: input.threadId,
@@ -1226,7 +1235,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       });
       const turn = yield* routed.adapter.steerTurn({
         ...input,
-        input: withTaskContinuityGuidance(input.input),
+        input: withTaskContinuityGuidance(input.input, routed.adapter.provider),
       });
       yield* upsertRunningTurnBinding({
         threadId: input.threadId,

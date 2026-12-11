@@ -106,6 +106,9 @@ const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.UnknownFromJ
 const decodeUnknownJsonStringExit = Schema.decodeUnknownExit(Schema.UnknownFromJsonString);
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
+const isClaudePermissionMode = Schema.is(
+  Schema.Literals(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]),
+);
 export const CLAUDE_ULTRA_CACHING_APPEND_PROMPT = [
   "Keep context growth economical without sacrificing correctness.",
   "Do not repeat completed reasoning, large logs, or source already available by file and symbol.",
@@ -423,7 +426,9 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   // interface has not exposed the method yet. Keep it optional for older SDKs.
   readonly cancelAsyncMessage?: (messageUuid: string) => Promise<boolean>;
   readonly setModel: (model?: string) => Promise<void>;
-  readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  readonly setPermissionMode: (
+    mode: PermissionMode,
+  ) => Promise<{ readonly mode?: PermissionMode } | void>;
   readonly setMaxThinkingTokens: (
     maxThinkingTokens: number | null,
     thinkingDisplay?: ClaudeSdkThinkingDisplay,
@@ -4089,6 +4094,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (message.type !== "system") {
       return;
     }
+    if (
+      (message.subtype === "init" || message.subtype === "status") &&
+      isClaudePermissionMode(message.permissionMode)
+    ) {
+      context.currentPermissionMode = message.permissionMode;
+    }
 
     const stamp = yield* makeEventStamp();
     const base = {
@@ -5928,11 +5939,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             "Claude permission mode cannot be changed before the first streamed user prompt. Start the Claude session with the first turn's interaction mode instead.",
         });
       }
-      yield* Effect.tryPromise({
+      const receipt = yield* Effect.tryPromise({
         try: () => context.query.setPermissionMode(desiredPermissionMode),
         catch: (cause) => toRequestError(input.threadId, "turn/setPermissionMode", cause),
       });
-      context.currentPermissionMode = desiredPermissionMode;
+      // The SDK may omit the receipt for older hosts. Native init and status
+      // frames can update this fallback when they report a mode.
+      context.currentPermissionMode = receipt?.mode ?? desiredPermissionMode;
+      if (context.currentPermissionMode !== desiredPermissionMode) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/setPermissionMode",
+          detail: `Claude reports permission mode '${context.currentPermissionMode}'. Select a supported mode and try again.`,
+        });
+      }
     }
 
     const turnId = TurnId.make(yield* Random.nextUUIDv4);
