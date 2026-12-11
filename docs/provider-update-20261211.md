@@ -25,7 +25,7 @@ The official standalone 2.1.346 release includes a Windows ARM64 archive. Its ch
 
 ### Existing approvals and session usage
 
-When Claude reports a permission-mode change, Club Code uses the applied mode for later input. In Bypass mode, provider-bound guidance tells Claude to act on the operator's existing approval. Human-only SDK callbacks still ask for a decision. An eligible “Always allow this session” choice returns scoped rules to that session. One-time approvals, explicit asks and managed restrictions retain their scope.
+When Claude reports a permission-mode change, Club Code uses the applied mode for later input. Club Code tells Claude to use its normal permission flow when the operator has already authorized the operation, so the model can proceed without repeating the question in chat. Human-only SDK callbacks still ask for a decision. An eligible “Always allow this session” choice returns scoped rules to that session. One-time approvals, explicit asks and managed restrictions retain their scope.
 
 Claude's more precise usage value drives the displayed percentage. Its limit indicator continues to follow the provider's exhaustion signal. A background task that Claude closes on resume is recorded separately from live work.
 
