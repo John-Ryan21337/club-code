@@ -1957,6 +1957,14 @@ function nativeProviderRefs(
   return {};
 }
 
+function isClaudeUnfinishedTaskAtResume(message: SDKMessage): boolean {
+  return (
+    message.type === "system" &&
+    message.subtype === "task_notification" &&
+    message.reason === "unfinished_at_resume"
+  );
+}
+
 function extractAssistantTextBlocks(message: SDKMessage): Array<string> {
   if (message.type !== "assistant") {
     return [];
@@ -2324,7 +2332,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(typeof message.session_id === "string"
             ? { providerThreadId: message.session_id }
             : {}),
-          ...(context.turnState
+          ...(context.turnState && !isClaudeUnfinishedTaskAtResume(message)
             ? {
                 turnId: asCanonicalTurnId(context.turnState.turnId),
               }
@@ -2718,7 +2726,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     message: SDKMessage,
   ) {
     const turnState = context.turnState;
-    if (!turnState) {
+    if (!turnState || isClaudeUnfinishedTaskAtResume(message)) {
       return;
     }
 
@@ -4101,13 +4109,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.currentPermissionMode = message.permissionMode;
     }
 
+    // Claude's resume scan closes transcribed tasks without starting a turn.
+    const unfinishedAtResume = isClaudeUnfinishedTaskAtResume(sdkMessage);
     const stamp = yield* makeEventStamp();
     const base = {
       eventId: stamp.eventId,
       provider: PROVIDER,
       createdAt: stamp.createdAt,
       threadId: context.session.threadId,
-      ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+      ...(context.turnState && !unfinishedAtResume
+        ? { turnId: asCanonicalTurnId(context.turnState.turnId) }
+        : {}),
       providerRefs: nativeProviderRefs(context),
       raw: {
         source: "claude.sdk.message" as const,
@@ -4571,18 +4583,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
-      case "task_notification":
+      case "task_notification": {
+        const durationMs = message.duration_ms;
         yield* offerRuntimeEvent({
           ...base,
           type: "task.completed",
           payload: {
             taskId: RuntimeTaskId.make(message.task_id),
             status: message.status,
+            ...(unfinishedAtResume ? { reason: "unfinished_at_resume" as const } : {}),
+            ...(unfinishedAtResume &&
+            (message.task_type === "local_agent" || message.task_type === "local_workflow")
+              ? { taskType: message.task_type }
+              : {}),
+            ...(typeof durationMs === "number" &&
+            Number.isSafeInteger(durationMs) &&
+            durationMs >= 0
+              ? { durationMs }
+              : {}),
             ...(message.summary ? { summary: message.summary } : {}),
             ...(message.usage ? { usage: message.usage } : {}),
           },
         });
         return;
+      }
       case "files_persisted":
         yield* offerRuntimeEvent({
           ...base,

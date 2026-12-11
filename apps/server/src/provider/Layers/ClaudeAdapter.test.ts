@@ -3790,6 +3790,70 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("keeps tasks closed at Claude resume outside the active turn", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const taskEvents = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "task.completed",
+      ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+      const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+      yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        resumeCursor: { threadId: RESUME_THREAD_ID, resume: sessionId, turnCount: 3 },
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({ threadId: RESUME_THREAD_ID, input: "Continue." });
+
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "old-agent",
+        task_type: "local_agent",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        output_file: "",
+        summary: "The task had no recorded end.",
+        session_id: sessionId,
+        uuid: "old-agent-closed",
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "current-shell",
+        status: "completed",
+        duration_ms: 1_582,
+        output_file: "",
+        summary: "The task finished.",
+        session_id: sessionId,
+        uuid: "current-shell-completed",
+      });
+
+      const [closed, completed] = Array.from(yield* Fiber.join(taskEvents));
+      assert.equal(closed?.turnId, undefined);
+      assert.deepEqual(closed?.payload, {
+        taskId: "old-agent",
+        taskType: "local_agent",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        summary: "The task had no recorded end.",
+      });
+      assert.equal(completed?.turnId, turn.turnId);
+      assert.deepEqual(completed?.payload, {
+        taskId: "current-shell",
+        status: "completed",
+        durationMs: 1_582,
+        summary: "The task finished.",
+      });
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("keeps Claude task progress usage out of context window updates", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

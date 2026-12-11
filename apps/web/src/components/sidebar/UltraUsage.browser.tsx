@@ -122,7 +122,12 @@ function ultraProvider() {
         claude: snapshot,
         fable: {
           limitName: "Fable",
-          secondary: { usedPercent: 0, windowDurationMins: 10080, checkedAt },
+          secondary: {
+            usedPercent: 0,
+            usedPercentPrecise: 0.4,
+            windowDurationMins: 10080,
+            checkedAt,
+          },
         },
       },
     },
@@ -143,8 +148,14 @@ it("renders verified Ultra with only weekly bars, then a pending temporary sessi
   expect(document.querySelectorAll('[role="meter"]')).toHaveLength(2);
   await expect
     .element(page.getByRole("meter", { name: /Fable.*weekly/ }))
-    .toHaveAttribute("aria-valuenow", "0");
-  const primary = { usedPercent: 23, windowDurationMins: 300, checkedAt };
+    .toHaveAttribute("aria-valuenow", "0.4");
+  await expect.element(page.getByText("0.4% used")).toBeVisible();
+  const primary = {
+    usedPercent: 100,
+    usedPercentPrecise: 99.9,
+    windowDurationMins: 300,
+    checkedAt,
+  };
   const pending = { ...snapshot, primary };
   setProviders([
     {
@@ -162,7 +173,8 @@ it("renders verified Ultra with only weekly bars, then a pending temporary sessi
     .toBeVisible();
   await expect
     .element(page.getByRole("meter", { name: /session/ }))
-    .toHaveAttribute("aria-valuenow", "23");
+    .toHaveAttribute("aria-valuenow", "99.9");
+  await expect.element(page.getByText("The current session window is exhausted.")).toBeVisible();
   await screen.unmount();
 });
 
@@ -210,6 +222,6 @@ it("keeps Claude usage from the config stream when parallel refresh replies arri
   await expect.element(claudeWeekly, { timeout: 2_000 }).toHaveAttribute("aria-valuenow", "1");
   await expect
     .element(page.getByRole("meter", { name: /Fable.*weekly/ }))
-    .toHaveAttribute("aria-valuenow", "0");
+    .toHaveAttribute("aria-valuenow", "0.4");
   await screen.unmount();
 });

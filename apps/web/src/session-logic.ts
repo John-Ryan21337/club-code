@@ -639,6 +639,7 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   const taskDetailAsLabel =
     isTaskActivity &&
     !taskSummary &&
+    payload?.reason !== "unfinished_at_resume" &&
     typeof payload?.detail === "string" &&
     payload.detail.length > 0
       ? payload.detail

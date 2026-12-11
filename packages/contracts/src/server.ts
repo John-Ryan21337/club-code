@@ -94,6 +94,8 @@ export const ServerProviderAccountRateLimitWindow = Schema.Struct({
   // a usage figure. A window with only `resetsAt` is valid — consumers render
   // the reset and surface usage as "unknown" rather than fabricating a percentage.
   usedPercent: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  // For display. Exhaustion and pacing use usedPercent.
+  usedPercentPrecise: Schema.optionalKey(Percent),
   windowDurationMins: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   resetsAt: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   checkedAt: Schema.optionalKey(IsoDateTime),

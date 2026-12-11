@@ -16,7 +16,8 @@ describe("parseClaudeAccountUsage", () => {
         rate_limits_available: true,
         rate_limits: {
           five_hour: {
-            utilization: 20,
+            utilization: 100,
+            utilization_precise: 99.9,
             resets_at: "2026-07-27T10:00:00.000Z",
           },
           seven_day: {
@@ -30,7 +31,8 @@ describe("parseClaudeAccountUsage", () => {
           model_scoped: [
             {
               display_name: "Fable",
-              utilization: 12.5,
+              utilization: 12,
+              utilization_precise: 12.5,
               resets_at: "2026-08-01T09:00:00.000Z",
             },
           ],
@@ -58,7 +60,8 @@ describe("parseClaudeAccountUsage", () => {
         limitName: "Claude",
         planType: "max",
         primary: {
-          usedPercent: 20,
+          usedPercent: 100,
+          usedPercentPrecise: 99.9,
           windowDurationMins: 300,
           resetsAt: 1_785_146_400,
           checkedAt: CHECKED_AT,
@@ -88,7 +91,8 @@ describe("parseClaudeAccountUsage", () => {
           limitName: "Fable",
           planType: "max",
           secondary: {
-            usedPercent: 12.5,
+            usedPercent: 12,
+            usedPercentPrecise: 12.5,
             windowDurationMins: 10_080,
             resetsAt: 1_785_574_800,
             checkedAt: CHECKED_AT,
@@ -107,6 +111,35 @@ describe("parseClaudeAccountUsage", () => {
     });
     expect(JSON.stringify(parsed)).not.toContain("private-skill");
     expect(JSON.stringify(parsed)).not.toContain("total_cost_usd");
+  });
+
+  it("drops invalid and null display precision without losing authoritative percentages", () => {
+    const parsed = parseClaudeAccountUsage(
+      {
+        subscription_type: "max",
+        rate_limits_available: true,
+        rate_limits: {
+          five_hour: { utilization: 7, utilization_precise: 100.1 },
+          seven_day: { utilization: 20, utilization_precise: null },
+          model_scoped: [
+            { display_name: "Fable", utilization: 0, utilization_precise: 0 },
+            { display_name: "Opus", utilization: 12, utilization_precise: "12.4" },
+          ],
+        },
+      },
+      CHECKED_AT,
+    );
+    expect(parsed?.rateLimits.primary).toMatchObject({ usedPercent: 7 });
+    expect(parsed?.rateLimits.primary).not.toHaveProperty("usedPercentPrecise");
+    expect(parsed?.rateLimits.secondary).toMatchObject({ usedPercent: 20 });
+    expect(parsed?.rateLimits.secondary).not.toHaveProperty("usedPercentPrecise");
+    expect(parsed?.rateLimitsByLimitId?.["claude-model-1"]?.secondary).toMatchObject({
+      usedPercent: 0,
+      usedPercentPrecise: 0,
+    });
+    expect(parsed?.rateLimitsByLimitId?.["claude-model-2"]?.secondary).not.toHaveProperty(
+      "usedPercentPrecise",
+    );
   });
 
   it("decodes decorated subscription strings and canonicalizes the reported plan", () => {

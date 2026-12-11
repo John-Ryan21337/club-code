@@ -286,9 +286,10 @@ function windowRow(
   if (!window) {
     return null;
   }
+  const displayPercent = window.usedPercentPrecise ?? window.usedPercent;
   const usedPercent =
-    typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent)
-      ? clampPercent(window.usedPercent)
+    typeof displayPercent === "number" && Number.isFinite(displayPercent)
+      ? clampPercent(displayPercent)
       : null;
   const resetsAt =
     typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)

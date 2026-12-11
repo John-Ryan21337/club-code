@@ -874,6 +874,26 @@ describe("deriveWorkLogEntries", () => {
     expect(entries.map((entry) => entry.id)).toEqual(["turn-2"]);
   });
 
+  it("keeps the resume label on historical Claude task closures", () => {
+    const activity = makeActivity({
+      id: "task-closed-while-resuming",
+      kind: "task.completed",
+      summary: "Task closed during session resume",
+      tone: "info",
+      payload: {
+        reason: "unfinished_at_resume",
+        status: "failed",
+        detail: "The task had no recorded end.",
+      },
+    });
+    const [entry] = deriveWorkLogEntries([activity], undefined);
+    expect(entry).toMatchObject({
+      label: "Task closed during session resume",
+      tone: "info",
+      detail: "The task had no recorded end.",
+    });
+  });
+
   it("omits checkpoint captured info entries", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

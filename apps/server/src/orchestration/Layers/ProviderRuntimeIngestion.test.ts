@@ -5702,6 +5702,45 @@ describe("ProviderRuntimeIngestion", () => {
     ).toBe("# Plan title");
   });
 
+  it("records tasks closed at Claude resume as session work-log entries", async () => {
+    const harness = await createHarness();
+    const eventId = asEventId("evt-resume-task-closed");
+    harness.emit({
+      type: "task.completed",
+      eventId,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "old-workflow",
+        taskType: "local_workflow",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        summary: "The workflow had no recorded end.",
+      },
+    });
+    const thread = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some((activity: ProviderRuntimeTestActivity) => activity.id === eventId),
+    );
+    const activity = thread.activities.find(
+      (activity: ProviderRuntimeTestActivity) => activity.id === eventId,
+    );
+    expect(activity).toMatchObject({
+      kind: "task.completed",
+      tone: "info",
+      summary: "Task closed during session resume",
+      turnId: null,
+      payload: {
+        taskId: "old-workflow",
+        taskType: "local_workflow",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        detail: "The workflow had no recorded end.",
+      },
+    });
+    expect(activity?.payload).not.toHaveProperty("observed");
+  });
+
   it("projects provider hook lifecycle into bounded work-log activities", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

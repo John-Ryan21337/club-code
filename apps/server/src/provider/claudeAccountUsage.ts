@@ -72,6 +72,7 @@ function parseWindow(
   if (!record) return { valid: false };
 
   const utilization = readOptionalPercent(record.utilization);
+  const precise = readOptionalPercent(record.utilization_precise);
   const resetsAt = readResetEpochSeconds(record.resets_at);
   if (!utilization.valid || !resetsAt.valid) return { valid: false };
 
@@ -79,6 +80,11 @@ function parseWindow(
     valid: true,
     value: {
       ...(typeof utilization.value === "number" ? { usedPercent: utilization.value } : {}),
+      // Claude can report utilization=100 and utilization_precise=99.9 for an
+      // exhausted window. Keep the display value separate from limit decisions.
+      ...(precise.valid && typeof precise.value === "number"
+        ? { usedPercentPrecise: precise.value }
+        : {}),
       windowDurationMins,
       ...(typeof resetsAt.value === "number" ? { resetsAt: resetsAt.value } : {}),
       checkedAt,

@@ -537,6 +537,9 @@ export type TaskProgressPayload = typeof TaskProgressPayload.Type;
 const TaskCompletedPayload = Schema.Struct({
   taskId: RuntimeTaskId,
   status: Schema.Literals(["completed", "failed", "stopped"]),
+  reason: Schema.optional(Schema.Literal("unfinished_at_resume")),
+  taskType: Schema.optional(Schema.Literals(["local_agent", "local_workflow"])),
+  durationMs: Schema.optional(NonNegativeInt),
   summary: Schema.optional(TrimmedNonEmptyStringSchema),
   usage: Schema.optional(Schema.Unknown),
 });

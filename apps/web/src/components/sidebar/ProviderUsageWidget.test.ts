@@ -1,4 +1,4 @@
-import { ProviderInstanceId, type ServerProvider } from "@cafecode/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@cafecode/contracts";
 import { describe, expect, it } from "vitest";
 
 import { buildProviderUsageRows, canRefreshProviderUsage } from "./ProviderUsageWidget";
@@ -435,5 +435,35 @@ describe("buildProviderUsageRows", () => {
         message: "The provider reports no remaining individual spend allowance.",
       },
     ]);
+  });
+
+  it("displays precise Claude percentages and checks exhaustion against authoritative values", () => {
+    const checkedAt = "2026-07-23T20:05:00.000Z";
+    const rateLimits = {
+      limitId: "claude",
+      primary: { usedPercent: 100, usedPercentPrecise: 99.9 },
+    };
+    const [row] = buildProviderUsageRows([
+      provider({
+        driver: ProviderDriverKind.make("claudeAgent"),
+        accountRateLimits: {
+          checkedAt,
+          rateLimits,
+          rateLimitsByLimitId: {
+            claude: rateLimits,
+            "claude-model-1": {
+              limitId: "claude-model-1",
+              limitName: "Fable",
+              secondary: { usedPercent: 12, usedPercentPrecise: 12.5 },
+            },
+          },
+        },
+      }),
+    ]);
+    expect(row?.windows).toMatchObject([
+      { key: "claude:primary", usedPercent: 99.9, window: { usedPercent: 100 } },
+      { key: "claude-model-1:secondary", usedPercent: 12.5, window: { usedPercent: 12 } },
+    ]);
+    expect(row?.exhaustionNotices).toMatchObject([{ key: "claude:primary" }]);
   });
 });
