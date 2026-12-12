@@ -122,27 +122,34 @@ export function UsageRateCalculator({ models }: { models: readonly RecordedAccou
             <div className="space-y-2 rounded-lg border border-border/60 bg-muted/25 p-3">
               <dl className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <dt className="text-muted-foreground">Estimated API equivalent</dt>
+                  <dt className="text-muted-foreground">
+                    Estimated API equivalent for recorded tokens
+                  </dt>
                   <dd className="mt-1 text-base font-semibold tabular-nums">
-                    {formatUsageEstimate(estimate.apiEquivalent)}
+                    {formatUsageEstimate(estimate.apiEquivalent, "truncate")}
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-muted-foreground">Estimated net cache savings</dt>
+                  <dt className="text-muted-foreground">
+                    Estimated net cache savings on recorded input
+                  </dt>
                   <dd className="mt-1 text-base font-semibold tabular-nums">
                     {formatUsageEstimate(estimate.netCacheSavings)}
                   </dd>
                 </div>
               </dl>
               <p className="leading-relaxed text-muted-foreground">
-                Uses your rates for {tokenFormat.format(estimate.pricedTokens)} recorded tokens for
-                this model and role in the selected period.
+                The estimate covers {tokenFormat.format(estimate.pricedInputTokens)} recorded input
+                tokens and {tokenFormat.format(estimate.pricedOutputTokens)} recorded output tokens
+                for this model and role in the selected period. It is a lower bound at your rates.
+                {estimate.daysWithoutRecordedOutput > 0 &&
+                  ` Days with recorded input and no recorded output (${estimate.daysWithoutRecordedOutput}).`}
                 {estimate.excludedRows > 0 &&
-                  ` Days without recorded input: ${estimate.excludedRows}.`}
+                  ` Days excluded because there was no recorded input (${estimate.excludedRows}).`}
               </p>
               <p className="leading-relaxed text-muted-foreground">
-                Net cache savings compare cache read and write costs with the uncached input rate.
-                Check your provider for actual charges.
+                Net cache savings compare measured cache read and write costs with the uncached
+                input rate. Check your provider for actual charges.
               </p>
             </div>
           )}

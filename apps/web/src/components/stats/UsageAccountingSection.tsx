@@ -10,6 +10,7 @@ import { SettingsSection } from "../settings/settingsLayout";
 import {
   buildUsageAccountingView,
   formatRecordedCacheReuse,
+  formatRecordedCounter,
   formatRecordedDay,
   formatRecordedTokens,
   getRecordedTokenComposition,
@@ -52,7 +53,7 @@ function DailyUsageCharts({
       <div className="grid gap-4 sm:grid-cols-2">
         <figure className="min-w-0 space-y-2">
           <figcaption className="flex justify-between gap-2 text-xs font-medium text-foreground">
-            Daily tokens
+            Recorded daily tokens
             <span className="text-[11px] font-normal tabular-nums text-muted-foreground">
               Peak {formatRecordedTokens(peak)}
             </span>
@@ -175,7 +176,7 @@ function DailyUsageCharts({
               <div key={key}>
                 <dt className="text-muted-foreground">{label}</dt>
                 <dd className="mt-0.5 font-medium tabular-nums">
-                  {formatRecordedTokens(detail[key])}
+                  {formatRecordedCounter(key, detail[key])}
                 </dd>
               </div>
             ))}
@@ -236,7 +237,7 @@ function RecordedModelsTable({ models }: { models: readonly RecordedAccountingMo
                   </th>
                   {RECORDED_TOKEN_FIELDS.map(({ key }) => (
                     <td key={key} className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums">
-                      {formatRecordedTokens(composition[key])}
+                      {formatRecordedCounter(key, composition[key])}
                     </td>
                   ))}
                   <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums">
@@ -321,8 +322,12 @@ export const UsageAccountingSection = memo(function UsageAccountingSection({
               </label>
             </div>
             <p className="text-[11px] leading-relaxed text-muted-foreground">
-              Details cover recorded provider counters. Providers may include child work in primary
-              totals.
+              Counts can be incomplete. For example, Claude can report input before output is
+              available or after a turn resumes.
+            </p>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Primary counts can include delegated work. Child counts cover work the provider
+              reports separately.
             </p>
           </div>
           {selectedDay && models.length > 0 ? (

@@ -41,7 +41,9 @@ export function estimateRecordedUsage(
   let apiEquivalent = 0n;
   let netCacheSavings = 0n;
   let pricedRows = 0;
-  let pricedTokens = 0n;
+  let pricedInputTokens = 0n;
+  let pricedOutputTokens = 0n;
+  let daysWithoutRecordedOutput = 0;
 
   for (const row of rows) {
     // An output-only row does not establish an input denominator. Skip it
@@ -56,7 +58,9 @@ export function estimateRecordedUsage(
     apiEquivalent += inputCost + output * rates.output;
     netCacheSavings += input * rates.input - inputCost;
     pricedRows++;
-    pricedTokens += input + output;
+    pricedInputTokens += input;
+    pricedOutputTokens += output;
+    if (output === 0n) daysWithoutRecordedOutput++;
   }
 
   return {
@@ -64,18 +68,20 @@ export function estimateRecordedUsage(
     netCacheSavings,
     pricedRows,
     excludedRows: rows.length - pricedRows,
-    pricedTokens,
+    pricedInputTokens,
+    pricedOutputTokens,
+    daysWithoutRecordedOutput,
   };
 }
 
 const wholeDollars = new Intl.NumberFormat("en-US");
 
-export function formatUsageEstimate(amount: bigint) {
+export function formatUsageEstimate(amount: bigint, rounding: "nearest" | "truncate" = "nearest") {
   const sign = amount < 0n ? "−" : "";
   const magnitude = amount < 0n ? -amount : amount;
   // Preserve a nonzero amount below one microdollar in the readout.
   if (magnitude > 0n && magnitude < MICROS_PER_DOLLAR) return `${sign}<$0.000001`;
-  const rounded = magnitude + MICROS_PER_DOLLAR / 2n;
+  const rounded = magnitude + (rounding === "nearest" ? MICROS_PER_DOLLAR / 2n : 0n);
   const integer = wholeDollars.format(rounded / UNITS_PER_DOLLAR);
   const fraction = ((rounded % UNITS_PER_DOLLAR) / MICROS_PER_DOLLAR)
     .toString()

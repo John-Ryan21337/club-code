@@ -16,8 +16,8 @@ export const RECORDED_TOKEN_FIELDS = [
   { key: "uncachedInputTokens", label: "Uncached input", color: "bg-muted-foreground/45" },
   { key: "cachedInputTokens", label: "Cache reads", color: "bg-emerald-500/65" },
   { key: "cacheWriteInputTokens", label: "Cache writes", color: "bg-amber-500/65" },
-  { key: "outputTokens", label: "Output" },
-  { key: "reasoningOutputTokens", label: "Reasoning in output" },
+  { key: "outputTokens", label: "Recorded output" },
+  { key: "reasoningOutputTokens", label: "Reasoning in recorded output" },
 ] as const;
 
 export const TOKEN_COMPOSITION_FIELDS = [
@@ -42,6 +42,16 @@ const DAY_MS = 86_400_000;
 
 export function formatRecordedTokens(value: bigint) {
   return integerFormat.format(value);
+}
+
+export function formatRecordedCounter(
+  key: (typeof RECORDED_TOKEN_FIELDS)[number]["key"],
+  value: bigint,
+) {
+  if (value === 0n && (key === "outputTokens" || key === "reasoningOutputTokens")) {
+    return "None recorded";
+  }
+  return formatRecordedTokens(value);
 }
 
 export function formatRecordedDay(day: string, long = false) {

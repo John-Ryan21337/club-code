@@ -49,10 +49,31 @@ describe("usageRateEstimate", () => {
       ],
       rates,
     );
-    expect(estimate.pricedTokens).toBe(1_200_000n);
+    expect(estimate.pricedInputTokens).toBe(1_000_000n);
+    expect(estimate.pricedOutputTokens).toBe(200_000n);
+    expect(estimate.daysWithoutRecordedOutput).toBe(0);
     expect(estimate.pricedRows).toBe(1);
     expect(estimate.excludedRows).toBe(2);
     expect(formatUsageEstimate(estimate.apiEquivalent)).toBe("$3.02");
+    expect(formatUsageEstimate(estimate.netCacheSavings)).toBe("$0.98");
+  });
+
+  it("estimates the recorded input for resumed Claude work without a settled output count", () => {
+    const estimate = estimateRecordedUsage(
+      [
+        {
+          ...counted,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          outputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      ],
+      rates,
+    );
+    expect(estimate.pricedInputTokens).toBe(1_000_000n);
+    expect(estimate.pricedOutputTokens).toBe(0n);
+    expect(estimate.daysWithoutRecordedOutput).toBe(1);
+    expect(formatUsageEstimate(estimate.apiEquivalent)).toBe("$1.02");
     expect(formatUsageEstimate(estimate.netCacheSavings)).toBe("$0.98");
   });
 
@@ -63,6 +84,7 @@ describe("usageRateEstimate", () => {
     );
     expect(formatUsageEstimate(estimate.netCacheSavings)).toBe("−$0.10");
     expect(formatUsageEstimate(1n)).toBe("<$0.000001");
+    expect(formatUsageEstimate(1_999_999n, "truncate")).toBe("$0.000001");
     expect(formatUsageEstimate(0n)).toBe("$0.00");
   });
 });
