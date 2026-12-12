@@ -5485,6 +5485,59 @@ describe("ProviderRuntimeIngestion", () => {
     expect(checkpoint?.checkpointRef).toBe("provider-diff:evt-turn-diff-updated");
   });
 
+  it("separates usage accounting from turn-scoped generation samples and reroutes", async () => {
+    const harness = await createHarness();
+    const base = {
+      provider: ProviderDriverKind.make("codex"),
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-rate"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    harness.emit({
+      ...base,
+      type: "thread.usage-accounting.updated",
+      eventId: asEventId("evt-accounting"),
+      payload: {
+        scopeId: "00000000-0000-4000-8000-000000000001",
+        revision: 1,
+        models: [],
+        completeness: "partial",
+      },
+    });
+    const responseGeneration = { outputTokens: 50, durationMs: 2000 };
+    harness.emit({
+      ...base,
+      type: "thread.token-usage.updated",
+      eventId: asEventId("evt-response"),
+      payload: { usage: { usedTokens: 5000, responseGeneration } },
+    });
+    harness.emit({
+      ...base,
+      type: "model.rerouted",
+      eventId: asEventId("evt-reroute"),
+      payload: { fromModel: "before", toModel: "after", reason: "private details" },
+    });
+    const thread = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some(
+        (activity: ProviderRuntimeTestActivity) => activity.kind === "model.rerouted",
+      ),
+    );
+    const activityById = (id: string) =>
+      thread.activities.find((activity: ProviderRuntimeTestActivity) => activity.id === id);
+    expect(activityById("evt-accounting")).toBeUndefined();
+    expect(activityById("evt-response")).toMatchObject({
+      kind: "context-window.updated",
+      turnId: "turn-rate",
+      payload: { responseGeneration },
+    });
+    expect(activityById("evt-reroute")).toMatchObject({
+      kind: "model.rerouted",
+      turnId: "turn-rate",
+      payload: {},
+    });
+    expect(JSON.stringify(activityById("evt-reroute"))).not.toContain("private details");
+  });
+
   it("projects context window updates into normalized thread activities", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

@@ -110,7 +110,9 @@ function isAutoNudgeInvalidatingProviderActivityKind(kind: string): boolean {
   // they are projection/checkpoint bookkeeping rather than transcript or
   // provider-work movement. Both can legitimately land after terminalization
   // and must not suppress a settled completion-triggered send.
-  return kind !== "context-window.updated" && kind !== "checkpoint.captured";
+  return (
+    kind !== "context-window.updated" && kind !== "model.rerouted" && kind !== "checkpoint.captured"
+  );
 }
 
 function threadHasPostCompletionProviderActivity(

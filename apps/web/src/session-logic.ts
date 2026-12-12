@@ -533,7 +533,10 @@ export function deriveWorkLogEntries(
     .filter(
       (activity) => activity.kind !== "task.started" || isUserVisibleTaskStartedActivity(activity),
     )
-    .filter((activity) => activity.kind !== "context-window.updated")
+    .filter(
+      (activity) =>
+        activity.kind !== "context-window.updated" && activity.kind !== "model.rerouted",
+    )
     .filter((activity) => activity.summary !== "Checkpoint captured")
     .filter((activity) => !isPlanBoundaryToolActivity(activity))
     .filter((activity) => !isRetryableSteerDeliveryActivity(activity))

@@ -1222,7 +1222,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_thread_activities
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}
-          AND kind != 'context-window.updated'
+          AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
           AND summary != 'Checkpoint captured'
@@ -1251,7 +1251,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND turn_id = ${turnId}
-            AND kind != 'context-window.updated'
+            AND kind NOT IN ('context-window.updated', 'model.rerouted')
             AND kind != 'checkpoint.captured'
             AND kind != 'task.started'
             AND summary != 'Checkpoint captured'
@@ -1290,7 +1290,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_thread_activities
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}
-          AND kind != 'context-window.updated'
+          AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
           AND summary != 'Checkpoint captured'

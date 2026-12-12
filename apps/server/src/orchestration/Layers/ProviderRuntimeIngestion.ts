@@ -862,6 +862,25 @@ function runtimeEventToActivities(
       ];
     }
 
+    case "model.rerouted": {
+      // A decode rate must not combine samples from two models. Keep only the
+      // boundary, without the provider's explanation or model identifiers.
+      const turnId = toTurnId(event.turnId);
+      if (!turnId) return [];
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: "model.rerouted",
+          summary: "Model changed",
+          payload: {},
+          turnId,
+          ...maybeSequence,
+        },
+      ];
+    }
+
     case "thread.token-usage.updated": {
       const payload = buildContextWindowActivityPayload(event);
       if (!payload) {
@@ -2803,7 +2822,12 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      if (projectionIsNoop === undefined || !(yield* projectionIsNoop)) {
+      // UsageStatsService owns the independent accounting stream. Advance
+      // the replay cursor below without loading or modifying the chat.
+      if (
+        event.type !== "thread.usage-accounting.updated" &&
+        (projectionIsNoop === undefined || !(yield* projectionIsNoop))
+      ) {
         yield* processRuntimeEvent(event);
       }
       // Deterministic command IDs protect durable projections. This process-local
