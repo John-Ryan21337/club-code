@@ -234,8 +234,8 @@ function runNodeFs<A>(operation: () => Promise<A>): Effect.Effect<A, CodexShadow
   });
 }
 
-function isSameFile(left: { dev: number; ino: number }, right: { dev: number; ino: number }) {
-  return left.dev === right.dev && left.ino === right.ino && left.ino !== 0;
+function isSameFile(left: { dev: bigint; ino: bigint }, right: { dev: bigint; ino: bigint }) {
+  return left.dev === right.dev && left.ino === right.ino && left.ino !== 0n;
 }
 
 async function publishWindowsSharedFile(stagedFile: string, destination: string): Promise<void> {
@@ -265,7 +265,7 @@ const ensureWindowsFileLink = Effect.fn("CodexHomeLayout.ensureWindowsFileLink")
 ) {
   const path = yield* Path.Path;
   const existing = yield* runNodeFs(() =>
-    lstat(link).catch((error: NodeJS.ErrnoException) => {
+    lstat(link, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return null;
       throw error;
     }),
@@ -278,7 +278,7 @@ const ensureWindowsFileLink = Effect.fn("CodexHomeLayout.ensureWindowsFileLink")
       });
     }
 
-    const targetStat = yield* runNodeFs(() => statFile(target));
+    const targetStat = yield* runNodeFs(() => statFile(target, { bigint: true }));
     if (isSameFile(targetStat, existing)) {
       return;
     }
