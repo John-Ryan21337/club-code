@@ -37,6 +37,12 @@ import {
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cafecode/contracts";
+import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
+import {
+  ASSISTANT_COMPLETION_MAX_BYTES,
+  compactProviderRuntimeEvent,
+  isProviderAssistantCompletion,
+} from "@cafecode/shared/providerRuntimeEventCompaction";
 import { randomUUID } from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -46,12 +52,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import * as Stream from "effect/Stream";
 
+import { compactTurnDiffEventForJournal } from "../../providerDaemon/ProviderJournalEventCompaction.ts";
 import {
   increment,
   providerMetricAttributes,
@@ -102,13 +110,10 @@ const CLAUDE_REJECTED_RESUME_CURSOR_PATTERN =
   /\b(?:no conversation found with session id|no message found with message\.uuid|invalid resume|resume session .*not found|conversation .*not found)\b/i;
 const CLAUDE_PROCESS_EXITED_PATTERN = /\bClaude Code process exited with code\b/i;
 
-/**
- * Hook for tests that want to override the canonical event logger pulled
- * from `ProviderEventLoggers`. Production wiring leaves this undefined and
- * reads the logger off the tag.
- */
 export interface ProviderServiceLiveOptions {
   readonly canonicalEventLogger?: EventNdjsonLogger;
+  /** The detached daemon and supervisor have one durable journal consumer. */
+  readonly boundedJournalHandoff?: boolean;
 }
 
 const ProviderRollbackConversationInput = Schema.Struct({
@@ -365,6 +370,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const registry = yield* ProviderAdapterRegistry;
   const directory = yield* ProviderSessionDirectory;
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
+  const journalQueue = options?.boundedJournalHandoff
+    ? yield* Queue.bounded<ProviderRuntimeEvent>(
+        Math.max(
+          1,
+          Math.min(
+            PROVIDER_PIPELINE_POLICY.bridgeQueueMaxRecords,
+            Math.floor(
+              PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes / ASSISTANT_COMPLETION_MAX_BYTES,
+            ),
+          ),
+        ),
+      )
+    : undefined;
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const runtimeOwnerStartedAt = yield* nowIso;
   const runtimeOwner = {
@@ -396,6 +414,16 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   cause: Cause.pretty(cause),
                 }),
               ),
+            )
+          : Effect.void,
+      ),
+      Effect.tap((canonicalEvent) =>
+        journalQueue
+          ? Queue.offer(
+              journalQueue,
+              isProviderAssistantCompletion(canonicalEvent)
+                ? canonicalEvent
+                : compactProviderRuntimeEvent(compactTurnDiffEventForJournal(canonicalEvent)).event,
             )
           : Effect.void,
       ),
@@ -531,19 +559,26 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
     event: ProviderRuntimeEvent,
   ): Effect.Effect<void> =>
-    Effect.sync(() => correlateRuntimeEventWithInstance(source, event)).pipe(
-      Effect.flatMap((canonicalEvent) =>
-        persistRuntimeLifecycleEvent(canonicalEvent).pipe(
-          Effect.andThen(
-            increment(providerRuntimeEventsTotal, {
-              provider: canonicalEvent.provider,
-              eventType: canonicalEvent.type,
-            }),
-          ),
-          Effect.andThen(publishRuntimeEvent(canonicalEvent)),
-        ),
-      ),
-    );
+    Effect.gen(function* () {
+      const canonicalEvent = correlateRuntimeEventWithInstance(source, event);
+      yield* persistRuntimeLifecycleEvent(canonicalEvent);
+      yield* increment(providerRuntimeEventsTotal, {
+        provider: canonicalEvent.provider,
+        eventType: canonicalEvent.type,
+      });
+      const normalized = isProviderAssistantCompletion(canonicalEvent)
+        ? compactProviderRuntimeEvent(canonicalEvent).event
+        : canonicalEvent;
+      if (
+        isProviderAssistantCompletion(normalized) &&
+        normalized.payload.assistantCompletion?.textStatus === "oversized"
+      ) {
+        yield* Effect.logWarning("provider assistant completion exceeds canonical handoff limit", {
+          limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
+        });
+      }
+      yield* publishRuntimeEvent(normalized);
+    });
 
   const processRuntimeEventSafely = (
     source: {
@@ -2067,6 +2102,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     clearGoal,
     readThread,
     rollbackConversation,
+    ...(journalQueue
+      ? {
+          subscribeCanonicalEvents: () =>
+            Effect.succeed(Stream.fromEffectRepeat(Queue.take(journalQueue))),
+        }
+      : {}),
     // Each access creates a fresh PubSub subscription so that multiple
     // consumers (ProviderRuntimeIngestion, CheckpointReactor, etc.) each
     // independently receive all runtime events.

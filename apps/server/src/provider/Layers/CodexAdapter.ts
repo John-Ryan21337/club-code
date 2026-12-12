@@ -37,6 +37,7 @@ import {
   UsageAccountingSnapshot,
 } from "@cafecode/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -86,6 +87,10 @@ import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import { codexSafetyBlockMessage, readCodexSafetyBlock } from "../CodexSafetyBlock.ts";
 import { CODEX_USAGE_ACCOUNTING_METHOD } from "../codexChildUsageAccounting.ts";
 import { makeResponseGenerationSample } from "../responseGenerationClock.ts";
+import {
+  makeProviderCommandOutputSampler,
+  ProviderJournalCommandOutputSampling,
+} from "../providerRuntimeOutputSampling.ts";
 import {
   CodexResumeCursorSchema,
   CodexSessionRuntimeThreadIdMissingError,
@@ -2711,6 +2716,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const managedNativeEventLogger =
     options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+  const samplingEnabled = yield* ProviderJournalCommandOutputSampling;
+  const sampleCommandOutput = samplingEnabled ? makeProviderCommandOutputSampler() : undefined;
+  let sampledOutputCount = 0;
+  let nextSamplingWarningAt = Number.NEGATIVE_INFINITY;
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
   type SessionLifecycleLockEntry = {
     readonly semaphore: Semaphore.Semaphore;
@@ -3070,17 +3079,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (event.kind === "notification" && isCodexPrivateAccountNotification(event.method)) {
               return;
             }
-            yield* writeNativeEvent(event).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
-                  ...bridgeEventLogContext(event, {
-                    stage: "native-log",
-                    cause: Cause.pretty(cause),
-                  }),
-                }),
-              ),
-            );
-
             const runtimeEvents = yield* Effect.sync(() =>
               mapToRuntimeEvents(event, event.threadId, sessionAutoCompactTokenLimit),
             ).pipe(
@@ -3091,6 +3089,38 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     cause: Cause.pretty(cause),
                   }),
                 }).pipe(Effect.as([] as ReadonlyArray<ProviderRuntimeEvent>)),
+              ),
+            );
+
+            const mapped = runtimeEvents[0];
+            if (
+              sampleCommandOutput &&
+              event.kind === "notification" &&
+              event.method === "item/commandExecution/outputDelta" &&
+              mapped !== undefined &&
+              runtimeEvents.length === 1
+            ) {
+              const now = yield* Clock.currentTimeMillis;
+              if (!sampleCommandOutput({ ...mapped, providerInstanceId: boundInstanceId }, now)) {
+                sampledOutputCount += 1;
+                if (now >= nextSamplingWarningAt) {
+                  yield* Effect.logWarning("provider daemon sampled sustained command output", {
+                    sampledOutputCount,
+                  });
+                  nextSamplingWarningAt = now + 30_000;
+                  sampledOutputCount = 0;
+                }
+                return;
+              }
+            }
+            yield* writeNativeEvent(event).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
+                  ...bridgeEventLogContext(event, {
+                    stage: "native-log",
+                    cause: Cause.pretty(cause),
+                  }),
+                }),
               ),
             );
 

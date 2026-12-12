@@ -24,6 +24,7 @@ import {
   type ProviderRuntimeEvent as ProviderRuntimeEventValue,
   type ProviderRuntimeProcessMode,
 } from "@cafecode/contracts";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import {
   addProviderDaemonStreamDiagnostics,
@@ -36,6 +37,7 @@ import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -51,6 +53,7 @@ import { SQLITE_BUSY_TIMEOUT_MS } from "../persistence/Layers/Sqlite.ts";
 import { ProviderSupervisorRegistry } from "../providerSupervisor/ProviderSupervisorRegistry.ts";
 import {
   makePersistentProviderDaemonEventJournal,
+  ProviderDaemonJournalInvalidEvent,
   type ProviderDaemonPersistentEventJournal,
 } from "./EventJournal.ts";
 import {
@@ -77,7 +80,13 @@ const PROVIDER_DAEMON_HEALTH_SNAPSHOT_BACKFILL_EVENT_LIMIT = 20;
 const PROVIDER_DAEMON_HEALTH_RUNTIME_DIAGNOSTIC_EVENT_LIMIT = 20;
 const PROVIDER_DAEMON_RECENT_RPC_FAILURE_LIMIT = 20;
 const PROVIDER_DAEMON_PROCESS_DIAGNOSTIC_LIMIT = 50;
-const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_PERSIST_INTERVAL = 100;
+const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH = 32;
+const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_FLUSH_MS = 500;
+const JOURNAL_RETRY_INITIAL_MS = 250;
+const JOURNAL_RETRY_MAX_MS = 4_000;
+const JOURNAL_DIAGNOSTIC_INTERVAL_MS = 30_000;
+const JOURNAL_PRESSURE_WARNING_FRACTION = 0.8;
+const JOURNAL_ACKNOWLEDGMENT_LAG_WARNING_MS = 60_000;
 
 const decodeRpcRequest = Schema.decodeUnknownEffect(ProviderDaemonRpcRequest);
 const decodeLeaseRequest = Schema.decodeUnknownEffect(ProviderDaemonLeaseRequest);
@@ -1261,6 +1270,43 @@ export const runProviderDaemonServer = (
       capacity: PROVIDER_DAEMON_EVENT_JOURNAL_CAPACITY,
       ownerKey: mode,
     });
+    const readJournalRetention =
+      journal.retentionSnapshot?.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(undefined),
+        ),
+      ) ?? Effect.succeed(undefined);
+    if (journal.retentionSnapshot) {
+      yield* Effect.sleep(Duration.millis(JOURNAL_DIAGNOSTIC_INTERVAL_MS)).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const retention = yield* readJournalRetention;
+            if (!retention) return;
+            const now = DateTime.toEpochMillis(yield* DateTime.now);
+            const oldestUnacknowledgedAgeMs = retention.oldestUnacknowledgedAt
+              ? Math.max(0, now - Date.parse(retention.oldestUnacknowledgedAt))
+              : 0;
+            if (
+              retention.protectedEventCount >=
+                retention.rowLimit * JOURNAL_PRESSURE_WARNING_FRACTION ||
+              retention.retainedBytes >= retention.byteLimit * JOURNAL_PRESSURE_WARNING_FRACTION ||
+              oldestUnacknowledgedAgeMs >= JOURNAL_ACKNOWLEDGMENT_LAG_WARNING_MS
+            ) {
+              yield* Effect.logWarning("provider daemon journal retention is under pressure", {
+                protectedEventCount: retention.protectedEventCount,
+                retainedBytes: retention.retainedBytes,
+                rowLimit: retention.rowLimit,
+                byteLimit: retention.byteLimit,
+                pendingPublishCount: retention.pendingPublishCount,
+                oldestUnacknowledgedAgeMs,
+              });
+            }
+          }),
+        ),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
     const commandLedger = yield* makeProviderDaemonCommandLedger({ ownerKey: mode });
     const leases = new Map<string, ProviderDaemonLease>();
     const rpcMetrics = initialRpcMetrics();
@@ -1268,7 +1314,9 @@ export const runProviderDaemonServer = (
     let nextActiveRpcId = 0;
     const shouldPersistSupervisorBridgeCursor =
       mode === "provider-daemon" && options.supervisorProcess !== undefined;
+    const supervisorBridgeWrite = Semaphore.makeUnsafe(1);
     let lastPersistedSupervisorBridgeCursor = 0;
+    let pendingSupervisorBridgeRecords = 0;
     let pendingSupervisorBridgeCursor = 0;
     let activeStreamCount = 0;
 
@@ -1279,11 +1327,8 @@ export const runProviderDaemonServer = (
         WHERE projector = ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
         LIMIT 1
       `.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("provider supervisor bridge cursor read failed", {
-            projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-            cause: Cause.pretty(cause),
-          }).pipe(Effect.as([])),
+        Effect.catch(() =>
+          Effect.logWarning("provider supervisor bridge cursor read failed").pipe(Effect.as([])),
         ),
       )) as unknown as ReadonlyArray<{ readonly lastAppliedSequence: number }>;
       const lastAppliedSequence = supervisorBridgeCursorRows[0]?.lastAppliedSequence;
@@ -1293,67 +1338,72 @@ export const runProviderDaemonServer = (
       }
     }
 
-    const persistSupervisorBridgeCursor = (
-      cursor: number,
-      options?: { readonly force?: boolean },
-    ): Effect.Effect<void> =>
+    const retryJournalWrite = <A, E>(
+      write: Effect.Effect<A, E>,
+      stage: "append" | "supervisor-checkpoint",
+      discardMalformed = false,
+    ): Effect.Effect<A | undefined, E> =>
       Effect.gen(function* () {
-        if (!shouldPersistSupervisorBridgeCursor) {
-          return;
+        let delayMs = JOURNAL_RETRY_INITIAL_MS;
+        let nextWarningAt = 0;
+        for (;;) {
+          const result = yield* Effect.exit(write);
+          if (Exit.isSuccess(result)) return result.value;
+          const { cause } = result;
+          if (Cause.hasInterruptsOnly(cause)) return yield* Effect.failCause(cause);
+          if (
+            discardMalformed &&
+            cause.reasons.every(
+              (reason) =>
+                Cause.isDieReason(reason) && reason.defect instanceof ProviderDaemonJournalInvalidEvent,
+            )
+          ) {
+            yield* Effect.logWarning("provider daemon rejected an invalid runtime event");
+            return undefined;
+          }
+          const now = performance.now();
+          if (now >= nextWarningAt) {
+            nextWarningAt = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
+            yield* Effect.logWarning("provider daemon journal write delayed; retrying in order", {
+              stage,
+              retryDelayMs: delayMs,
+            });
+          }
+          yield* Effect.sleep(Duration.millis(delayMs));
+          delayMs = Math.min(delayMs * 2, JOURNAL_RETRY_MAX_MS);
         }
+      });
 
-        const normalizedCursor = Number.isFinite(cursor) ? Math.max(0, Math.trunc(cursor)) : 0;
-        if (normalizedCursor <= lastPersistedSupervisorBridgeCursor) {
-          return;
-        }
-
-        pendingSupervisorBridgeCursor = Math.max(pendingSupervisorBridgeCursor, normalizedCursor);
-        const shouldPersist =
-          options?.force === true ||
-          pendingSupervisorBridgeCursor - lastPersistedSupervisorBridgeCursor >=
-            PROVIDER_SUPERVISOR_BRIDGE_CURSOR_PERSIST_INTERVAL;
-        if (!shouldPersist) {
-          return;
-        }
-
-        const cursorToPersist = pendingSupervisorBridgeCursor;
-        const updatedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`
-          INSERT INTO projection_state (
-            projector,
-            last_applied_sequence,
-            updated_at
-          )
-          VALUES (
-            ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR},
-            ${cursorToPersist},
-            ${updatedAt}
-          )
+    // The same gate owns cursor updates from incoming rows and the idle flush.
+    // A failed checkpoint must hold the publisher until that exact boundary is
+    // durable. Rows below the pending boundary have already been journaled.
+    const persistSupervisorBridgeCursor = Effect.gen(function* () {
+      const cursor = pendingSupervisorBridgeCursor;
+      if (cursor <= lastPersistedSupervisorBridgeCursor) return;
+      const updatedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* retryJournalWrite(
+        sql`
+          INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}, ${cursor}, ${updatedAt})
           ON CONFLICT (projector)
           DO UPDATE SET
             last_applied_sequence = excluded.last_applied_sequence,
             updated_at = excluded.updated_at
-        `.pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              lastPersistedSupervisorBridgeCursor = cursorToPersist;
-            }),
-          ),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("provider supervisor bridge cursor persist failed", {
-              projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-              cursor: cursorToPersist,
-              cause: Cause.pretty(cause),
-            }),
-          ),
-        );
-      });
-    // Do not force-persist this cursor from a Scope finalizer. During desktop
-    // teardown the SQLite service can finalize before server finalizers run,
-    // which turns a harmless shutdown into a noisy warning. The normal
-    // 100-event persistence interval is smaller than the 1000-event replay
-    // overlap, so a clean or abrupt restart still replays enough supervisor
-    // events for the daemon journal to fill any tail gap idempotently.
+          WHERE projection_state.last_applied_sequence < excluded.last_applied_sequence
+        `,
+        "supervisor-checkpoint",
+      );
+      lastPersistedSupervisorBridgeCursor = cursor;
+      pendingSupervisorBridgeRecords = 0;
+    }).pipe(Effect.orDie);
+
+    if (shouldPersistSupervisorBridgeCursor) {
+      yield* Effect.sleep(Duration.millis(PROVIDER_SUPERVISOR_BRIDGE_CURSOR_FLUSH_MS)).pipe(
+        Effect.andThen(supervisorBridgeWrite.withPermit(persistSupervisorBridgeCursor)),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
 
     const appendRecentRpcFailure = (failure: ProviderDaemonRecentRpcFailure): void => {
       rpcMetrics.recentFailures.push(failure);
@@ -1385,59 +1435,49 @@ export const runProviderDaemonServer = (
     );
 
     const publishRuntimeEventsToJournal = Effect.gen(function* () {
-      // The provider daemon journal is the durable handoff between long-lived
-      // provider runtime processes and the backend/UI projections. A single bad
-      // event, transient SQLite failure, or broken client listener must not kill
-      // this bridge: provider adapters can continue producing events for hours,
-      // and losing the journal consumer makes turns appear stuck even though the
-      // provider completed. Keep per-event failures local, and restart the
-      // subscription if the stream itself terminates unexpectedly.
+      // Keep the current event at the head of the subscription until its
+      // durable write (and any due checkpoint) succeeds. Retry the subscription
+      // only if the stream itself terminates.
       while (true) {
-        // A retry owns a fresh subscription. Release the previous one before
-        // retrying, or its abandoned bounded queue can block every publisher.
         yield* Effect.gen(function* () {
           const canonicalEvents = providerService.subscribeCanonicalEvents
             ? yield* providerService.subscribeCanonicalEvents()
             : providerService.streamEvents;
-          yield* Stream.runForEach(canonicalEvents, (event) =>
-            journal.publish(event).pipe(
-              Effect.tap(() => {
-                const supervisorCursor = readProviderDaemonRuntimeEventCursor(event);
-                return supervisorCursor === undefined
-                  ? Effect.void
-                  : persistSupervisorBridgeCursor(supervisorCursor);
-              }),
-              Effect.tap(() =>
-                Effect.sync(() => options.onRuntimeEventJournaled?.(event)).pipe(
-                  Effect.ignoreCause,
-                ),
-              ),
-              Effect.catchCause((cause) => {
-                if (Cause.hasInterruptsOnly(cause)) {
-                  return Effect.failCause(cause);
+          yield* Stream.runForEach(canonicalEvents, (event) => {
+            const supervisorCursor = readProviderDaemonRuntimeEventCursor(event);
+            const publish = Effect.gen(function* () {
+              const appended = yield* retryJournalWrite(
+                journal.publish(event),
+                "append",
+                supervisorCursor === undefined,
+              );
+              if (appended === undefined) return;
+              if (
+                shouldPersistSupervisorBridgeCursor &&
+                supervisorCursor !== undefined &&
+                supervisorCursor > pendingSupervisorBridgeCursor
+              ) {
+                pendingSupervisorBridgeCursor = supervisorCursor;
+                pendingSupervisorBridgeRecords += 1;
+                if (pendingSupervisorBridgeRecords >= PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH) {
+                  yield* persistSupervisorBridgeCursor;
                 }
-                return Effect.logWarning("provider daemon runtime event journal publish failed", {
-                  provider: event.provider,
-                  providerInstanceId: event.providerInstanceId,
-                  threadId: event.threadId,
-                  turnId: event.turnId,
-                  eventId: event.eventId,
-                  eventType: event.type,
-                  cause: Cause.pretty(cause),
-                });
-              }),
-              Effect.asVoid,
-            ),
-          );
+              }
+              yield* Effect.sync(() => options.onRuntimeEventJournaled?.(event)).pipe(
+                Effect.ignoreCause,
+              );
+            });
+            return shouldPersistSupervisorBridgeCursor
+              ? supervisorBridgeWrite.withPermit(publish)
+              : publish;
+          });
         }).pipe(
           Effect.scoped,
           Effect.catchCause((cause) => {
             if (Cause.hasInterruptsOnly(cause)) {
               return Effect.failCause(cause);
             }
-            return Effect.logWarning("provider daemon runtime event stream stopped", {
-              cause: Cause.pretty(cause),
-            });
+            return Effect.logWarning("provider daemon runtime event stream stopped; resubscribing");
           }),
         );
         yield* Effect.sleep(Duration.millis(500));
@@ -1519,6 +1559,7 @@ export const runProviderDaemonServer = (
                 runtimeInventory.snapshot,
               ]);
               const journalSnapshot = yield* journal.snapshot;
+              const journalRetention = yield* readJournalRetention;
               const recentEventRecords = yield* journal.replayAfter(
                 Math.max(
                   0,
@@ -1548,6 +1589,7 @@ export const runProviderDaemonServer = (
                 transport,
                 activeStreamCount,
                 retainedEventCount: journalSnapshot.retainedEventCount,
+                ...(journalRetention ? { journalRetention } : {}),
                 oldestEventCursor: journalSnapshot.oldestCursor,
                 newestEventCursor: journalSnapshot.newestCursor,
                 leaseCount: leases.size,

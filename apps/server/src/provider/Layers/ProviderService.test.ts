@@ -872,6 +872,66 @@ it.effect("ProviderServiceLive writes canonical events to the emitting thread se
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("bounds the daemon journal handoff independently of ancillary subscribers", () =>
+  Effect.gen(function* () {
+    const codex = makeFakeCodexAdapter();
+    const logged: ProviderRuntimeEvent[] = [];
+    const registry = makeAdapterRegistryMock({
+      [ProviderDriverKind.make("codex")]: codex.adapter,
+    });
+    const directoryLayer = ProviderSessionDirectoryLive.pipe(
+      Layer.provide(
+        ProviderSessionRuntimeRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
+      ),
+    );
+    const providerLayer = makeProviderServiceLive({
+      boundedJournalHandoff: true,
+      canonicalEventLogger: {
+        filePath: "memory://daemon-journal-handoff",
+        write: (event) =>
+          Effect.sync(() => {
+            logged.push(event as ProviderRuntimeEvent);
+          }),
+        close: () => Effect.void,
+      },
+    }).pipe(
+      Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+      Layer.provide(directoryLayer),
+      Layer.provide(defaultServerSettingsLayer),
+      Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+    );
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      yield* Stream.runForEach(provider.streamEvents, () => Effect.never).pipe(Effect.forkChild);
+      yield* advanceTestClock(10);
+      const events = Array.from(
+        { length: 7 },
+        (_, index) =>
+          ({
+            eventId: asEventId(`evt-bounded-handoff-${index}`),
+            provider: ProviderDriverKind.make("codex"),
+            threadId: asThreadId("thread-bounded-handoff"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            type: "turn.completed",
+            payload: { state: "completed" },
+          }) satisfies ProviderRuntimeEvent,
+      );
+      for (const event of events) codex.emit(event);
+      yield* advanceTestClock(20);
+      assert.equal(logged.length, 5);
+
+      assert.ok(provider.subscribeCanonicalEvents);
+      const canonicalEvents = yield* provider.subscribeCanonicalEvents();
+      const delivered = yield* canonicalEvents.pipe(Stream.take(events.length), Stream.runCollect);
+      assert.deepEqual(
+        delivered.map((event) => event.eventId),
+        events.map((event) => event.eventId),
+      );
+    }).pipe(Effect.provide(providerLayer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-provider-service-"));

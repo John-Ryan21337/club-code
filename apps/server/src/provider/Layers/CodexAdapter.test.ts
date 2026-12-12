@@ -44,6 +44,7 @@ import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import type { CodexAdapterShape } from "../Services/CodexAdapter.ts";
+import { ProviderJournalCommandOutputSampling } from "../providerRuntimeOutputSampling.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 import {
   type CodexSessionRuntimeOptions,
@@ -316,6 +317,66 @@ const validationLayer = it.layer(
     Layer.provideMerge(ServerSettingsService.layerTest()),
     Layer.provideMerge(providerSessionDirectoryTestLayer),
     Layer.provideMerge(NodeServices.layer),
+  ),
+);
+
+it.effect("samples native command output before the detached journal handoff", () =>
+  Effect.gen(function* () {
+    const runtimeFactory = makeRuntimeFactory();
+    const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
+      makeRuntime: runtimeFactory.factory,
+    }).pipe(Effect.provideService(ProviderJournalCommandOutputSampling, true));
+    const threadId = asThreadId("thread-sampled");
+    const turnId = asTurnId("turn-sampled");
+    const itemId = asItemId("command");
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("codex"),
+      threadId,
+      runtimeMode: "approval-required",
+    });
+    const runtime = runtimeFactory.lastRuntime;
+    assert.ok(runtime);
+    const output: ProviderEvent = {
+      id: asEventId("output-template"),
+      kind: "notification",
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      method: "item/commandExecution/outputDelta",
+      threadId,
+      turnId,
+      itemId,
+      payload: { threadId: "native-root", turnId, itemId, delta: "output" },
+    };
+    for (let index = 0; index < 12; index += 1) {
+      yield* runtime.emit({ ...output, id: asEventId(`output-${index}`) });
+    }
+    yield* runtime.emit({
+      ...output,
+      id: asEventId("child-output"),
+      payload: { threadId: "native-child", turnId: "native-child-turn", itemId, delta: "child" },
+    });
+    const assistantId = asEventId("first-assistant-after-output");
+    yield* runtime.emit({
+      ...output,
+      id: assistantId,
+      itemId: asItemId("assistant"),
+      method: "item/agentMessage/delta",
+      payload: { threadId: "native-root", turnId, itemId: "assistant", delta: "assistant" },
+    });
+    const retained = yield* adapter.streamEvents.pipe(
+      Stream.takeUntil((event) => event.eventId === assistantId),
+      Stream.runCollect,
+    );
+    assert.deepEqual(retained.map((event) => event.eventId), [
+      ...Array.from({ length: 8 }, (_, index) => asEventId(`output-${index}`)),
+      asEventId("child-output"),
+      assistantId,
+    ]);
+  }).pipe(
+    Effect.provide(ServerConfig.layerTest(process.cwd(), process.cwd())),
+    Effect.provide(providerSessionDirectoryTestLayer),
+    Effect.provide(ServerSettingsService.layerTest()),
+    Effect.provide(NodeServices.layer),
   ),
 );
 
