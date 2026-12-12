@@ -57,7 +57,11 @@ import {
 } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
 import { makeProviderReplayRecovery } from "../providerReplayRecovery.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
-import { makeBufferedReplayBarrier, retryProjectionSql } from "../providerProjectionDelivery.ts";
+import {
+  makeBufferedReplayBarrier,
+  preserveFailedProjection,
+  retryProjectionSql,
+} from "../providerProjectionDelivery.ts";
 import {
   recordProviderRuntimeIngestionCursor,
   recordProviderRuntimeIngestionGapSuspected,
@@ -3085,7 +3089,7 @@ const make = Effect.gen(function* () {
         return command === null
           ? Effect.void
           : dispatchProjection(command).pipe(
-              Effect.catchCause((cause) =>
+              Effect.tapErrorCause((cause) =>
                 Effect.logWarning(
                   "provider runtime ingestion failed to write the terminal turn session",
                   {
@@ -3097,6 +3101,7 @@ const make = Effect.gen(function* () {
                   },
                 ),
               ),
+              Effect.orDie,
             );
       });
       return processRuntimeEventInto(event, deferredCompletedTurnSessionSet).pipe(
@@ -3233,8 +3238,22 @@ const make = Effect.gen(function* () {
               if (input.source === "runtime") {
                 const cursor = readProviderDaemonRuntimeEventCursor(input.event);
                 if (cursor !== undefined) {
-                  replayBarrier.block(cursor);
-                  recordProviderRuntimeIngestionGapSuspected();
+                  const event = input.event;
+                  return Effect.gen(function* () {
+                    recordProviderRuntimeIngestionGapSuspected();
+                    yield* Effect.logWarning("provider projection isolated for recovery", {
+                      cursor,
+                      eventType: event.type,
+                    });
+                    yield* preserveFailedProjection(sql, cursor, event);
+                    replayGap = true;
+                    yield* Cache.set(
+                      processedRuntimeEventIds,
+                      providerRuntimeEventKey(event),
+                      true,
+                    );
+                    yield* observeProviderDaemonCursor(cursor);
+                  });
                 }
               }
               return Effect.logWarning("provider runtime ingestion failed to process event", {

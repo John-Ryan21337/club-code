@@ -1,5 +1,8 @@
+import type { ProviderRuntimeEvent } from "@cafecode/contracts";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import { recordProviderRuntimeIngestionRetry } from "../providerDaemon/ProviderRuntimeIngestionProgress.ts";
 
 // Retry the exact SQL-backed read or idempotent command, not the event handler.
@@ -13,7 +16,7 @@ export function retryProjectionSql<A, E extends { readonly _tag: string }, R>(
     while (true) {
       const result = yield* Effect.result(operation);
       if (Result.isSuccess(result)) return result.success;
-      if (result.failure._tag !== "PersistenceSqlError") {
+      if (result.failure._tag !== "PersistenceSqlError" || attempts >= 6) {
         return yield* Effect.fail(result.failure);
       }
       recordProviderRuntimeIngestionRetry();
@@ -25,6 +28,51 @@ export function retryProjectionSql<A, E extends { readonly _tag: string }, R>(
       yield* Effect.sleep(Math.min(2_000, 25 * 2 ** Math.min(attempts++, 7)));
     }
   });
+}
+
+// Store a failure before acknowledging its cursor. This is history for quiet
+// reconciliation only. Re-running a partially applied handler could append text
+// twice or revive an expired approval. Preserve the original JSON where present
+// so evidence from both owners can still be compared byte for byte.
+export function preserveFailedProjection(
+  sql: SqlClient.SqlClient,
+  cursor: number,
+  event: ProviderRuntimeEvent,
+) {
+  const encoded = JSON.stringify(event);
+  return sql
+    .withTransaction(
+      Effect.gen(function* () {
+        yield* sql`INSERT INTO provider_projection_failures(cursor, owner_key, event_json)
+      VALUES (${cursor}, 'provider-projection-failure', COALESCE((
+        SELECT event_json FROM provider_daemon_events
+        WHERE owner_key='provider-daemon' AND cursor=${cursor}
+          AND json_valid(event_json) AND json_extract(event_json, '$.eventId')=${event.eventId}
+      ), ${encoded}))
+      ON CONFLICT(cursor) DO NOTHING`;
+        const removed = yield* sql`DELETE FROM provider_projection_failures WHERE cursor IN (
+      SELECT cursor FROM (
+        SELECT cursor, row_number() OVER (ORDER BY cursor DESC) AS position,
+          SUM(octet_length(event_json)) OVER (ORDER BY cursor DESC) AS bytes
+        FROM provider_projection_failures
+      ) WHERE position > 128 OR bytes > 16777216
+    ) RETURNING cursor`;
+        if (removed.length) {
+          yield* Effect.logWarning(
+            "provider projection failure history reached its retention limit",
+            {
+              evicted: removed.length,
+            },
+          );
+        }
+      }),
+    )
+    .pipe(
+      // Storage itself may be unavailable. Keep the original journal protected
+      // and apply backpressure only while we cannot commit even a failure record.
+      Effect.retry({ schedule: Schedule.spaced("2 seconds") }),
+      Effect.orDie,
+    );
 }
 
 // The ingestion worker owns these entries. A cursor can cover a buffered
@@ -55,9 +103,6 @@ export function makeBufferedReplayBarrier() {
   return {
     hold,
     release,
-    block(cursor: number) {
-      unresolved = Math.min(unresolved, cursor);
-    },
     firstPending: () => Math.min(oldest, unresolved),
   };
 }

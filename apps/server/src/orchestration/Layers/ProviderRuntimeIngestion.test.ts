@@ -6078,6 +6078,47 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([]);
   });
 
+  it("isolates a rejected event durably without pinning the next projection", async () => {
+    const harness = await createHarness({
+      serverSettings: { enableAssistantStreaming: true },
+      failDispatch: (command) =>
+        command.type === "thread.message.assistant.delta" && command.delta === "bad",
+    });
+    for (const [cursor, delta] of [
+      [2001, "bad"],
+      [4001, "healthy"],
+    ] as const) {
+      harness.emit(
+        attachProviderDaemonRuntimeEventCursor(
+          {
+            provider: ProviderDriverKind.make("codex"),
+            createdAt: "2026-01-01T12:00:00.000Z",
+            threadId: asThreadId("thread-1"),
+            turnId: asTurnId("turn-isolated"),
+            itemId: RuntimeItemId.make(`reply-${cursor}`),
+            eventId: asEventId(`delta-${cursor}`),
+            type: "content.delta",
+            payload: { streamKind: "assistant_text", delta },
+          },
+          cursor,
+        ),
+      );
+    }
+    await vi.waitFor(async () => expect(await harness.run(readAccountingCursor)).toBe(4001), {
+      timeout: 3500,
+    });
+    expect(
+      await harness.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql`SELECT cursor, json_extract(event_json,'$.eventId') AS id FROM provider_projection_failures`;
+        }),
+      ),
+    ).toMatchObject([{ cursor: 2001, id: "delta-2001" }]);
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === "thread-1");
+    expect(thread?.messages.map((message) => message.text)).toContain("healthy");
+  });
+
   it("keeps buffered assistant bytes replayable until a failed projection can commit", async () => {
     const harness = await createHarness({ serverSettings: { enableAssistantStreaming: false } });
     const base = {

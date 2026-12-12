@@ -233,7 +233,8 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
         (origin?.oldest ?? 0) > 1 ||
         !!(yield* sql`
       SELECT 1 FROM provider_daemon_events
-      WHERE owner_key='provider-supervisor' LIMIT 1
+      WHERE owner_key='provider-supervisor'
+      UNION ALL SELECT 1 FROM provider_projection_failures LIMIT 1
     `).length;
       const boundary = origin?.newest ?? 0;
       let nextTry = 0;

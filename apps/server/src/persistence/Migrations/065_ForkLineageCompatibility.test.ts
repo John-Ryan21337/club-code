@@ -151,6 +151,9 @@ describe("065_ForkLineageCompatibility", () => {
           [69, "MigrateAutoNudgeBuiltInPrompts"],
           [70, "CollaborationEvents"],
           [71, "UsageAccounting"],
+          [72, "RecoveredTurnMarker"],
+          [73, "ProviderPendingPlans"],
+          [74, "ProviderProjectionFailures"],
         ],
       );
 
@@ -487,14 +490,14 @@ describe("065_ForkLineageCompatibility", () => {
         INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, checkpoint_files_json)
         VALUES ('existing-thread', 'existing-turn', 'running', '2026-07-28T00:00:00.000Z', '[]')
       `;
-      const upgrade = yield* runMigrations({ toMigrationInclusive: 73 });
-      assert.deepStrictEqual(upgrade.at(-1), [73, "ProviderPendingPlans"]);
+      const upgrade = yield* runMigrations({ toMigrationInclusive: 74 });
+      assert.deepStrictEqual(upgrade.at(-1), [74, "ProviderProjectionFailures"]);
       const beforeRepair = yield* sql<{ readonly state: string; readonly recovered: number }>`
         SELECT state, terminal_reconciled AS recovered FROM projection_turns
         WHERE thread_id = 'existing-thread' AND turn_id = 'existing-turn'
       `;
       assert.deepStrictEqual(beforeRepair, [{ state: "running", recovered: 0 }]);
-      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 73 }), []);
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 74 }), []);
     }).pipe(Effect.provide(TestSqliteClient.layerMemory())),
   );
 

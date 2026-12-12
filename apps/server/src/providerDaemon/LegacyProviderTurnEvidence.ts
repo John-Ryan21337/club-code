@@ -19,7 +19,11 @@ export interface LegacyProviderTurnTarget {
   readonly providerInstanceId: ProviderInstanceId;
 }
 
-const JOURNAL_OWNERS = ["provider-daemon", "provider-supervisor"] as const;
+const JOURNAL_OWNERS = [
+  "provider-daemon",
+  "provider-supervisor",
+  "provider-projection-failure",
+] as const;
 type JournalOwner = (typeof JOURNAL_OWNERS)[number];
 
 export interface LegacyProviderJournalEvidence<T extends ProviderRuntimeEvent> {
@@ -75,10 +79,15 @@ function readJournalPage(
   limit: number,
   keys: string,
 ) {
+  const source = sql(
+    owner === "provider-projection-failure"
+      ? "provider_projection_failures"
+      : "provider_daemon_events",
+  );
   return sql<JournalPageRow>`
     WITH page AS MATERIALIZED (
       SELECT cursor
-      FROM provider_daemon_events
+      FROM ${source}
       WHERE owner_key = ${owner} AND cursor < ${beforeCursor}
       ORDER BY cursor DESC
       LIMIT ${limit}
@@ -104,7 +113,7 @@ function readJournalPage(
           END
         END AS "targetKey"
       FROM page
-      JOIN provider_daemon_events journal ON journal.cursor = page.cursor AND journal.owner_key = ${owner}
+      JOIN ${source} journal ON journal.cursor = page.cursor AND journal.owner_key = ${owner}
     ),
     ordered_matches AS MATERIALIZED (
       SELECT cursor, "targetKey", "encodedBytes",
@@ -129,7 +138,7 @@ function readJournalPage(
     SELECT matches.cursor, journal.event_json AS "eventJson",
       "encodedBytes", "targetKey", NULL AS visited, NULL AS remaining
     FROM matches
-    JOIN provider_daemon_events journal ON journal.cursor = matches.cursor AND journal.owner_key = ${owner}
+    JOIN ${source} journal ON journal.cursor = matches.cursor AND journal.owner_key = ${owner}
     UNION ALL
     SELECT cursor, NULL, 0, NULL,
       (SELECT COUNT(*) FROM page WHERE page.cursor >= boundary.cursor),
