@@ -128,7 +128,6 @@ const TURN_MESSAGE_IDS_BY_TURN_TTL = Duration.minutes(120);
 const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY = 20_000;
 const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_TTL = Duration.minutes(120);
 const BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY = 10_000;
-const BUFFERED_PROPOSED_PLAN_BY_ID_TTL = Duration.minutes(120);
 const PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY = 100_000;
 const PROCESSED_RUNTIME_EVENT_IDS_TTL = Duration.minutes(120);
 const PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL = 1_000;
@@ -1081,10 +1080,16 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const requestActivities = pendingRequestActivities(sql, orchestrationEngine);
   // This map holds only identifiers, never the raw notification.
+  const providerCoverage = (event: ProviderRuntimeEvent) => {
+    const providerCursor = readProviderDaemonRuntimeEventCursor(event);
+    return providerCursor === undefined ? {} : { providerCursor };
+  };
+  let replayCoverageThrough = 0;
   const pendingChunks = new Map<
     MessageId,
     {
       first: number;
+      last: number;
       commandId: CommandId;
       threadId: ThreadId;
       messageId: MessageId;
@@ -1192,7 +1197,11 @@ const make = Effect.gen(function* () {
           Effect.tap(() =>
             Effect.sync(() => {
               lastPersistedProviderDaemonCursor = cursorToPersist;
-            }),
+            }).pipe(
+              Effect.andThen(
+                sql`DELETE FROM provider_assistant_projection_cursors WHERE through_cursor<=${cursorToPersist}`,
+              ),
+            ),
           ),
           Effect.catchCause((cause) =>
             Effect.logWarning("provider runtime ingestion cursor persist failed", {
@@ -1391,7 +1400,8 @@ const make = Effect.gen(function* () {
 
   const bufferedProposedPlanById = yield* Cache.make<string, { text: string; createdAt: string }>({
     capacity: BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY,
-    timeToLive: BUFFERED_PROPOSED_PLAN_BY_ID_TTL,
+    // Uncommitted deltas may wait on an approval indefinitely. A spill
+    // evicts text explicitly after it becomes durable.
     lookup: () => Effect.succeed({ text: "", createdAt: "" }),
   });
   const processedRuntimeEventIds = yield* Cache.make<string, true>({
@@ -1732,10 +1742,24 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const takeBufferedProposedPlan = (planId: string) =>
+    Effect.gen(function* () {
+      const cached = Option.getOrUndefined(
+        yield* Cache.getOption(bufferedProposedPlanById, planId),
+      );
+      if (cached || !stagedPlans.has(planId)) return cached;
+      const [stored] = yield* sql<{ text: string; createdAt: string }>`
+        SELECT markdown AS text, created_at AS createdAt FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
+        Effect.mapError(toPersistenceSqlError("provider.pendingPlan:read")),
+        retryProjectionSql,
+        Effect.orDie,
+      );
+      return stored;
+    });
+
   const appendBufferedProposedPlan = (planId: string, delta: string, createdAt: string) =>
-    Cache.getOption(bufferedProposedPlanById, planId).pipe(
-      Effect.flatMap((existingEntry) => {
-        const existing = Option.getOrUndefined(existingEntry);
+    takeBufferedProposedPlan(planId).pipe(
+      Effect.flatMap((existing) => {
         return Cache.set(bufferedProposedPlanById, planId, {
           text: `${existing?.text ?? ""}${delta}`,
           createdAt:
@@ -1743,9 +1767,6 @@ const make = Effect.gen(function* () {
         });
       }),
     );
-
-  const takeBufferedProposedPlan = (planId: string) =>
-    Cache.getOption(bufferedProposedPlanById, planId).pipe(Effect.map(Option.getOrUndefined));
 
   const clearBufferedProposedPlan = (planId: string) =>
     Effect.gen(function* () {
@@ -1775,6 +1796,7 @@ const make = Effect.gen(function* () {
           yield* dispatchProjection({
             type: "thread.message.assistant.delta",
             commandId: chunk.commandId,
+            providerCursor: chunk.last,
             threadId: chunk.threadId,
             messageId: chunk.messageId,
             ...(chunk.turnId ? { turnId: chunk.turnId } : {}),
@@ -1797,6 +1819,7 @@ const make = Effect.gen(function* () {
           retryProjectionSql,
         );
         stagedPlans.set(id, range.last);
+        yield* Cache.invalidate(bufferedProposedPlanById, id);
         pendingPlans.delete(id);
         replayBarrier.release("plan:" + id);
       }
@@ -1832,6 +1855,7 @@ const make = Effect.gen(function* () {
       yield* dispatchProjection({
         type: "thread.message.assistant.delta",
         commandId: providerCommandId(input.event, input.commandTag, input.messageId),
+        ...providerCoverage(input.event),
         threadId: input.threadId,
         messageId: input.messageId,
         delta: bufferedText,
@@ -1970,6 +1994,7 @@ const make = Effect.gen(function* () {
         yield* dispatchProjection({
           type: "thread.message.assistant.delta",
           commandId: providerCommandId(input.event, input.finalDeltaCommandTag, input.messageId),
+          ...providerCoverage(input.event),
           threadId: input.threadId,
           messageId: input.messageId,
           delta: text,
@@ -1984,6 +2009,7 @@ const make = Effect.gen(function* () {
         yield* dispatchProjection({
           type: "thread.message.assistant.complete",
           commandId: providerCommandId(input.event, input.commandTag, input.messageId),
+          ...providerCoverage(input.event),
           threadId: input.threadId,
           messageId: input.messageId,
           ...(canonicalFinalText !== undefined ? { finalText: canonicalFinalText } : {}),
@@ -2703,6 +2729,15 @@ const make = Effect.gen(function* () {
         }
 
         const bufferKey = streamKey(thread.id, assistantMessageId);
+        const delivery = readProviderDaemonRuntimeEventCursor(event);
+        if (delivery !== undefined && delivery <= replayCoverageThrough) {
+          const covered = yield* sql`SELECT 1 FROM provider_assistant_projection_cursors
+            WHERE thread_id=${thread.id} AND message_id=${assistantMessageId} AND through_cursor>=${delivery}`.pipe(
+            Effect.mapError(toPersistenceSqlError("provider.assistantCoverage:read")),
+            retryProjectionSql,
+          );
+          if (covered.length) return;
+        }
         const assistantDeliveryMode: AssistantDeliveryMode = yield* Effect.map(
           serverSettingsService.getSettings,
           (settings) => (settings.enableAssistantStreaming ? "streaming" : "buffered"),
@@ -2717,6 +2752,7 @@ const make = Effect.gen(function* () {
                 "assistant-delta-buffer-spill",
                 assistantMessageId,
               ),
+              ...providerCoverage(event),
               threadId: thread.id,
               messageId: assistantMessageId,
               delta: spillChunk,
@@ -2730,6 +2766,7 @@ const make = Effect.gen(function* () {
             yield* dispatchProjection({
               type: "thread.message.assistant.delta",
               commandId: providerCommandId(event, "assistant-delta", assistantMessageId),
+              ...providerCoverage(event),
               threadId: thread.id,
               messageId: assistantMessageId,
               delta: streamingChunk,
@@ -2744,6 +2781,7 @@ const make = Effect.gen(function* () {
             replayBarrier.hold(bufferKey, cursor);
             pendingChunks.set(bufferKey, {
               first: pendingChunks.get(bufferKey)?.first ?? cursor,
+              last: cursor,
               commandId: providerCommandId(event, "assistant-pressure-spill", assistantMessageId),
               threadId: thread.id,
               messageId: assistantMessageId,
@@ -3428,14 +3466,20 @@ const make = Effect.gen(function* () {
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
+      const [coverage] = yield* sql<{
+        through: number;
+      }>`SELECT COALESCE(MAX(through_cursor),0) AS through FROM provider_assistant_projection_cursors`.pipe(
+        Effect.mapError(toPersistenceSqlError("provider.assistantCoverage:hydrate")),
+        retryProjectionSql,
+        Effect.orDie,
+      );
+      replayCoverageThrough = coverage?.through ?? 0;
       yield* Effect.forkScoped(requestActivities.monitor);
       const pending = yield* sql<{
         planId: string;
         cursor: number;
-        text: string;
-        createdAt: string;
       }>`
-        SELECT plan_id AS "planId", through_cursor AS "cursor",markdown AS "text", created_at AS "createdAt"
+        SELECT plan_id AS "planId", through_cursor AS "cursor"
         FROM provider_pending_plans LIMIT 256`.pipe(
         Effect.mapError(toPersistenceSqlError("provider.pendingPlan:hydrate")),
         retryProjectionSql,
@@ -3443,10 +3487,6 @@ const make = Effect.gen(function* () {
       );
       for (const plan of pending) {
         stagedPlans.set(plan.planId, plan.cursor);
-        yield* Cache.set(bufferedProposedPlanById, plan.planId, {
-          text: plan.text,
-          createdAt: plan.createdAt,
-        });
       }
       // Rehydrate the bounded process-local continuation index from the
       // message-free command read model. Loading thread detail on every token

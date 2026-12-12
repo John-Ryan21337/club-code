@@ -1270,6 +1270,8 @@ const ThreadManualFollowUpDeferCommand = Schema.Struct({
 
 const ThreadMessageAssistantDeltaCommand = Schema.Struct({
   type: Schema.Literal("thread.message.assistant.delta"),
+  // Internal projection metadata, never part of the canonical chat event.
+  providerCursor: Schema.optional(Schema.Number),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
@@ -1280,6 +1282,8 @@ const ThreadMessageAssistantDeltaCommand = Schema.Struct({
 
 const ThreadMessageAssistantCompleteCommand = Schema.Struct({
   type: Schema.Literal("thread.message.assistant.complete"),
+  // Internal projection metadata, never part of the canonical chat event.
+  providerCursor: Schema.optional(Schema.Number),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,

@@ -274,6 +274,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 });
               }
 
+              // A replay after a crash can regroup fine-grained deltas under
+              // *different* command IDs. Record coverage atomically with the
+              // actual append so command receipts cannot miss a partial overlap.
+              const applied = envelope.command;
+              if (
+                (applied.type === "thread.message.assistant.delta" ||
+                  applied.type === "thread.message.assistant.complete") &&
+                applied.providerCursor !== undefined
+              ) {
+                yield* sql`INSERT INTO provider_assistant_projection_cursors(thread_id,message_id,through_cursor)
+                  VALUES (${applied.threadId},${applied.messageId},${applied.providerCursor})
+                  ON CONFLICT(thread_id,message_id) DO UPDATE SET through_cursor=MAX(through_cursor, excluded.through_cursor)`;
+              }
+
               yield* commandReceiptRepository.upsert({
                 commandId: envelope.command.commandId,
                 aggregateKind: lastSavedEvent.aggregateKind,

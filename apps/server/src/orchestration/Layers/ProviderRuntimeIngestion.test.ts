@@ -6056,6 +6056,17 @@ describe("ProviderRuntimeIngestion", () => {
     expect(quiet.messages[0]?.text).toBe("quiet");
     expect(quiet.proposedPlans).toEqual([]);
     expect(quiet.session?.status).toBe("running");
+    // Spilling explicitly evicts memory, exercising the same cold read as a
+    // long wait for input without needing to change the wall clock.
+    emit(
+      {
+        ...first,
+        type: "turn.proposed.delta",
+        eventId: asEventId("plan-continuation"),
+        payload: { delta: " after idle" },
+      },
+      50101,
+    );
     emit(
       {
         ...first,
@@ -6067,7 +6078,9 @@ describe("ProviderRuntimeIngestion", () => {
     );
     const done = await waitForThread(harness.readModel, (t) => t.session?.status === "ready");
     expect(done.messages.map((m) => m.text)).toEqual(["quiet"]);
-    expect(done.proposedPlans.map((plan) => plan.planMarkdown)).toEqual(["private draft"]);
+    expect(done.proposedPlans.map((plan) => plan.planMarkdown)).toEqual([
+      "private draft after idle",
+    ]);
     expect(
       await harness.run(
         Effect.gen(function* () {
@@ -6076,6 +6089,62 @@ describe("ProviderRuntimeIngestion", () => {
         }),
       ),
     ).toEqual([]);
+  });
+
+  it("does not append committed B twice when replay regroups a chunk after a crash", async () => {
+    const scope = await Effect.runPromise(Scope.make("sequential"));
+    onTestFinished(async () => {
+      await stopHarness();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    });
+    const persistence = Layer.succeedContext(
+      await Effect.runPromise(Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(scope))),
+    );
+    const options = { persistence, serverSettings: { enableAssistantStreaming: true } };
+    const base = {
+      threadId: asThreadId("thread-1"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T12:00:01.000Z",
+      turnId: asTurnId("turn-regroup"),
+    };
+    const delta = (cursor: number, text: string) =>
+      attachProviderDaemonRuntimeEventCursor(
+        {
+          ...base,
+          type: "content.delta",
+          itemId: RuntimeItemId.make("regroup"),
+          eventId: asEventId("piece-" + cursor),
+          payload: { streamKind: "assistant_text", delta: text },
+        },
+        cursor,
+      );
+    const pin = attachProviderDaemonRuntimeEventCursor(
+      {
+        ...base,
+        type: "turn.proposed.delta",
+        eventId: asEventId("uncommitted-plan"),
+        payload: { delta: "private" },
+      },
+      2002,
+    );
+    const first = await createHarness(options);
+    first.emit(delta(2001, "A"));
+    first.emit(pin);
+    first.emit(delta(2003, "B"));
+    first.emit(delta(2004, "C\n"));
+    await waitForThread(first.readModel, (t) => t.messages[0]?.text === "ABC\n");
+    await stopHarness();
+    const next = await createHarness(options);
+    expect(await next.run(readAccountingCursor)).toBe(2001);
+    next.emit(pin);
+    next.emit(delta(2003, "B"));
+    next.emit(delta(2004, "C\n"));
+    next.emit(delta(2005, "D\n"));
+    const done = await waitForThread(
+      next.readModel,
+      (t) => t.messages[0]?.text.endsWith("D\n") === true,
+    );
+    expect(done.messages.map((m) => m.text)).toEqual(["ABC\nD\n"]);
   });
 
   it("retries request display and resolution in order after a prolonged projection outage", async () => {
