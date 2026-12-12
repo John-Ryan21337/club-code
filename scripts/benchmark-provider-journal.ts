@@ -43,9 +43,16 @@ interface JournalSnapshot {
   readonly newestCursor: number | null;
 }
 
+interface RetentionSnapshot {
+  readonly pendingPublishCount: number;
+  readonly durableAcknowledgedThrough: number;
+  readonly disposablePrunedCount: number;
+}
+
 interface Journal {
   readonly startupMaintenance: Effect.Effect<void>;
   readonly snapshot: Effect.Effect<JournalSnapshot>;
+  readonly retentionSnapshot?: Effect.Effect<RetentionSnapshot>;
   readonly publish: (event: ProviderRuntimeEvent) => Effect.Effect<JournalRecord>;
   readonly replayPageThrough: (
     after: number,
@@ -158,6 +165,29 @@ function distribution(samples: ReadonlyArray<number>) {
   };
 }
 
+function matchesTarget(record: JournalRecord): boolean {
+  const expected = makeEvent(record.cursor);
+  const { event } = record;
+  const payload: Readonly<Record<string, unknown>> = event.payload;
+  return (
+    event.eventId === expected.eventId &&
+    event.type === expected.type &&
+    event.threadId === expected.threadId &&
+    event.turnId === expected.turnId &&
+    event.itemId === expected.itemId &&
+    Object.entries(expected.payload).every(([key, value]) => payload[key] === value)
+  );
+}
+
+const waitForPressure = (snapshot: Effect.Effect<RetentionSnapshot>) =>
+  Effect.gen(function* () {
+    while (true) {
+      yield* Effect.sleep("500 millis");
+      const retention = yield* snapshot;
+      if (retention.pendingPublishCount > 0) return retention;
+    }
+  });
+
 async function monitor() {
   const server = createServer((_request, response) => response.end("ready"));
   server.listen(0, "127.0.0.1");
@@ -227,11 +257,9 @@ function probeOversizedSearch(database: DatabaseSync, maximumBytes: number, olde
     FROM provider_daemon_events
     WHERE owner_key = ? AND cursor > ? AND length(event_json) > ? ORDER BY cursor LIMIT 1`;
   const literalSql = sql.replace("length(event_json) > ?", `length(event_json) > ${maximumBytes}`);
-  const sample = (query: string, hasBoundThreshold: boolean) => {
+  const sample = (query: string, params: (after: number) => ReadonlyArray<string | number>) => {
     const explain = database.prepare(`EXPLAIN QUERY PLAN ${query}`);
     const queryStatement = database.prepare(query);
-    const params = (after: number) =>
-      hasBoundThreshold ? [ownerKey, after, maximumBytes] : [ownerKey, after];
     const cursor = Math.max(0, oldest - 1);
     const plan = explain.all(...params(cursor));
     const timings: number[] = [];
@@ -242,21 +270,49 @@ function probeOversizedSearch(database: DatabaseSync, maximumBytes: number, olde
     }
     return { plan, duration: distribution(timings) };
   };
-  const withoutBenchmarkIndex = sample(sql, true);
+  const params = (after: number) => [ownerKey, after, maximumBytes];
+  const withoutBenchmarkIndex = sample(sql, params);
   const startedAt = performance.now();
   database.exec(`CREATE INDEX benchmark_oversized_only ON provider_daemon_events(owner_key, cursor)
     WHERE length(event_json) > ${maximumBytes}`);
   const indexBuildMs = performance.now() - startedAt;
+  let legacyIndexed;
   try {
-    return {
-      withoutBenchmarkIndex,
-      indexBuildMs,
-      withBoundThreshold: sample(sql, true),
-      withLiteralThreshold: sample(literalSql, false),
+    legacyIndexed = {
+      withBoundThreshold: sample(sql, params),
+      withLiteralThreshold: sample(literalSql, (after) => [ownerKey, after]),
     };
   } finally {
     database.exec("DROP INDEX benchmark_oversized_only");
   }
+  const hasMetadata =
+    database
+      .prepare("SELECT 1 FROM sqlite_master WHERE name = 'provider_daemon_journal_records'")
+      .get() !== undefined;
+  const maxCursor = database
+    .prepare("SELECT MAX(cursor) AS cursor FROM provider_daemon_events WHERE owner_key = ?")
+    .get(ownerKey)?.cursor;
+  const metadataSql = `SELECT events.cursor, events.emitted_at AS "emittedAt", events.event_json AS "eventJson"
+    FROM provider_daemon_journal_records AS metadata
+    JOIN provider_daemon_events AS events ON events.cursor = metadata.cursor
+    WHERE metadata.owner_key = ? AND metadata.cursor > ? AND metadata.cursor <= ?
+      AND metadata.encoded_bytes > ${maximumBytes}
+    ORDER BY metadata.cursor LIMIT 1`;
+  const metadataParams = (after: number) => [ownerKey, after, Number(maxCursor)];
+  return {
+    withoutBenchmarkIndex,
+    indexBuildMs,
+    ...legacyIndexed,
+    currentMetadata: hasMetadata
+      ? {
+          normal: sample(metadataSql, metadataParams),
+          forcedScan: sample(
+            metadataSql.replace("AS metadata", "AS metadata NOT INDEXED"),
+            metadataParams,
+          ),
+        }
+      : null,
+  };
 }
 
 async function main() {
@@ -271,11 +327,13 @@ async function main() {
   ]);
   const tmpRoot = join(checkout, ".task-tmp");
   await mkdir(tmpRoot, { recursive: true });
-  const scratch = await mkdtemp(join(tmpRoot, "provider-journal-pressure-"));
-  const dbPath = join(scratch, "journal.sqlite");
+  const observer = await monitor();
+  let scratch: string | undefined;
+  let reported = false;
   try {
-    const observer = await monitor();
-    const summary = await Effect.runPromise(
+    scratch = await mkdtemp(join(tmpRoot, "provider-journal-pressure-"));
+    const dbPath = join(scratch, "journal.sqlite");
+    await Effect.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const journal = yield* journalModule.makePersistentProviderDaemonEventJournal({
@@ -284,97 +342,162 @@ async function main() {
           startupPruneDelayMs: 0,
         });
         yield* journal.startupMaintenance;
-        observer.phase("publish");
-        const publishStarted = performance.now();
-        const publishSamples: number[] = [];
-        for (let n = 1; n <= total; n++) {
-          const started = performance.now();
-          const record = yield* journal.publish(makeEvent(n));
-          if (record.cursor !== n) throw new Error("Synthetic journal cursor sequence changed.");
-          if (n % 100 === 0) publishSamples.push(performance.now() - started);
-          // Both clients get the same periodic opportunity to serve timers and HTTP.
-          if (n % 32 === 0)
-            yield* Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
+
+        // A separate fixture receipt records observed progress in the same transaction
+        // as the production projection cursor that the retention policy reads.
+        if (journal.retentionSnapshot) {
+          yield* sql`CREATE TABLE benchmark_replay_receipts (
+            cursor INTEGER PRIMARY KEY,
+            delivered_record_count INTEGER NOT NULL
+          )`;
         }
-        const publishElapsedMs = performance.now() - publishStarted;
-        const snapshot = yield* journal.snapshot;
-        observer.phase("replay");
-        const replayStarted = performance.now();
+        const acknowledge = (cursor: number, delivered: number) =>
+          sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO benchmark_replay_receipts VALUES (${cursor}, ${delivered})`;
+              yield* sql`INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+                VALUES ('provider-daemon-runtime-ingestion', ${cursor}, '2026-12-12T00:00:00.000Z')
+                ON CONFLICT(projector) DO UPDATE SET
+                  last_applied_sequence = excluded.last_applied_sequence,
+                  updated_at = excluded.updated_at`;
+            }),
+          );
+
+        let published = 0;
+        let publishElapsedMs = 0;
+        const publishSamples: number[] = [];
+        const publishRemaining = Effect.gen(function* () {
+          for (let n = published + 1; n <= total; n++) {
+            const started = performance.now();
+            const record = yield* journal.publish(makeEvent(n));
+            if (record.cursor !== n) throw new Error("Synthetic journal cursor sequence changed.");
+            if (n === 1 && journal.retentionSnapshot) yield* acknowledge(1, 1);
+            published = n;
+            if (n % 100 === 0) publishSamples.push(performance.now() - started);
+            // Both clients get the same periodic opportunity to serve timers and HTTP.
+            if (n % 32 === 0)
+              yield* Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
+          }
+          return null;
+        });
         let cursor = 1;
         let records = 0;
         let skipped = 0;
+        let elapsedReplayMs = 0;
+        let initialLag: number | null = null;
         let firstCursor: number | null = null;
         let errorTag: string | null = null;
+        let snapshot = yield* journal.snapshot;
+        let pausedForPressure = false;
         const recoveredLifecycle: number[] = [];
         const pageSamples: number[] = [];
-        while (
-          cursor < snapshot.eventCursor &&
-          performance.now() - replayStarted < replayBudgetMs
-        ) {
-          const started = performance.now();
-          const page = yield* Effect.exit(journal.replayPageThrough(cursor, snapshot.eventCursor));
-          pageSamples.push(performance.now() - started);
-          if (Exit.isFailure(page)) {
-            const error = Option.getOrUndefined(Cause.findErrorOption(page.cause));
-            errorTag = error?._tag ?? "ReplayFailure";
+        const pressureEpisodes: Array<{
+          readonly admitted: number;
+          readonly snapshot: JournalSnapshot;
+          readonly retention: RetentionSnapshot;
+        }> = [];
+        do {
+          observer.phase("publish");
+          const publishStarted = performance.now();
+          const retention = journal.retentionSnapshot
+            ? yield* Effect.raceFirst(publishRemaining, waitForPressure(journal.retentionSnapshot))
+            : yield* publishRemaining;
+          publishElapsedMs += performance.now() - publishStarted;
+          snapshot = yield* journal.snapshot;
+          pausedForPressure = retention !== null;
+          if (retention) pressureEpisodes.push({ admitted: published, snapshot, retention });
+          initialLag ??= snapshot.eventCursor - cursor;
+
+          observer.phase("replay");
+          const previousCursor = cursor;
+          const replayStarted = performance.now();
+          while (
+            cursor < snapshot.eventCursor &&
+            elapsedReplayMs + performance.now() - replayStarted < replayBudgetMs
+          ) {
+            const started = performance.now();
+            const page = yield* Effect.exit(
+              journal.replayPageThrough(cursor, snapshot.eventCursor),
+            );
+            pageSamples.push(performance.now() - started);
+            if (Exit.isFailure(page)) {
+              const error = Option.getOrUndefined(Cause.findErrorOption(page.cause));
+              errorTag = error?._tag ?? "ReplayFailure";
+              break;
+            }
+            if (page.value.length === 0) break;
+            for (const record of page.value) {
+              firstCursor ??= record.cursor;
+              if (record.cursor <= cursor) throw new Error("Replay cursor stalled or regressed.");
+              skipped += record.cursor - cursor - 1;
+              if (watchCursors.has(record.cursor)) {
+                if (!matchesTarget(record)) throw new Error("Watched replay event changed.");
+                recoveredLifecycle.push(record.cursor);
+              }
+              cursor = record.cursor;
+              records += 1;
+            }
+            yield* Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
+          }
+          elapsedReplayMs += performance.now() - replayStarted;
+          if (journal.retentionSnapshot && cursor > previousCursor && errorTag === null) {
+            yield* acknowledge(cursor, records + 1);
+          }
+          if (errorTag !== null || cursor === previousCursor || elapsedReplayMs >= replayBudgetMs) {
             break;
           }
-          if (page.value.length === 0) break;
-          for (const record of page.value) {
-            firstCursor ??= record.cursor;
-            if (record.cursor <= cursor) throw new Error("Replay cursor stalled or regressed.");
-            skipped += record.cursor - cursor - 1;
-            if (
-              watchCursors.has(record.cursor) &&
-              record.event.eventId === EventId.make(`pressure-${record.cursor}`)
-            )
-              recoveredLifecycle.push(record.cursor);
-            cursor = record.cursor;
-            records += 1;
-          }
-          yield* Effect.promise(() => new Promise<void>((done) => setImmediate(done)));
-        }
-        const replayElapsedMs = performance.now() - replayStarted;
+        } while (pausedForPressure);
 
-        observer.phase("contention");
-        yield* sql`PRAGMA busy_timeout = 150`;
-        const locker = new DatabaseSync(dbPath);
-        locker.exec("BEGIN IMMEDIATE");
-        let released = false;
-        const release = () => {
-          if (released) return;
-          released = true;
-          locker.exec("ROLLBACK");
-        };
-        const timer = setTimeout(release, 60);
-        const lockStarted = performance.now();
-        const lockingWrite = yield* Effect.exit(journal.publish(makeEvent(total + 1))).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              clearTimeout(timer);
-              release();
-              locker.close();
-            }),
-          ),
-        );
-        const contention = {
-          elapsedMs: performance.now() - lockStarted,
-          writeSucceeded: Exit.isSuccess(lockingWrite),
-        };
+        const retention = journal.retentionSnapshot ? yield* journal.retentionSnapshot : null;
+        let contention: { readonly elapsedMs: number; readonly writeSucceeded: boolean } | null =
+          null;
+        if (published === total && (retention === null || cursor === snapshot.eventCursor)) {
+          observer.phase("contention");
+          yield* sql`PRAGMA busy_timeout = 150`;
+          const locker = new DatabaseSync(dbPath);
+          try {
+            locker.exec("BEGIN IMMEDIATE");
+            let released = false;
+            const release = () => {
+              if (released) return;
+              released = true;
+              locker.exec("ROLLBACK");
+            };
+            const timer = setTimeout(release, 60);
+            const lockStarted = performance.now();
+            const lockingWrite = yield* Effect.exit(journal.publish(makeEvent(total + 1))).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  clearTimeout(timer);
+                  release();
+                }),
+              ),
+            );
+            contention = {
+              elapsedMs: performance.now() - lockStarted,
+              writeSucceeded: Exit.isSuccess(lockingWrite),
+            };
+          } finally {
+            locker.close();
+          }
+        }
         observer.phase("indexProbe");
         const probe = new DatabaseSync(dbPath);
         try {
           return {
             publish: {
               elapsedMs: publishElapsedMs,
-              eventsPerSecond: (total * 1000) / publishElapsedMs,
+              admitted: published,
+              eventsPerSecond: (published * 1000) / publishElapsedMs,
               sampledWrites: distribution(publishSamples),
             },
             snapshot,
+            retention,
+            pressureEpisodes,
             replay: {
-              elapsedMs: replayElapsedMs,
+              elapsedMs: elapsedReplayMs,
               replayBudgetMs,
-              initialLag: snapshot.eventCursor - 1,
+              initialLag,
               firstCursor,
               finalCursor: cursor,
               remainingLag: snapshot.eventCursor - cursor,
@@ -397,33 +520,36 @@ async function main() {
           probe.close();
         }
       }).pipe(
+        Effect.tap((summary) =>
+          Effect.promise(async () => {
+            const responsiveness = await observer.finish();
+            console.log(
+              JSON.stringify({
+                label: args.label,
+                node: process.versions.node,
+                deno: process.versions.deno ?? null,
+                platform: process.platform,
+                events: total,
+                capacity,
+                ...summary,
+                responsiveness,
+              }),
+            );
+            reported = true;
+          }),
+        ),
         Effect.provide(
           persistenceModule
             .makeSqlitePersistenceLive(dbPath)
             .pipe(Layer.provide(NodeServices.layer)),
         ),
-        Effect.provideService(References.MinimumLogLevel, "Warn"),
+        Effect.provideService(References.MinimumLogLevel, "Error"),
         Effect.scoped,
       ),
-    ).then(
-      async (result) => ({ ...result, responsiveness: await observer.finish() }),
-      async (error) => {
-        await observer.finish();
-        throw error;
-      },
-    );
-    console.log(
-      JSON.stringify({
-        label: args.label,
-        node: process.versions.node,
-        platform: process.platform,
-        events: total,
-        capacity,
-        ...summary,
-      }),
     );
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    if (!reported) await observer.finish();
+    if (scratch) await rm(scratch, { recursive: true, force: true });
   }
 }
 

@@ -6,7 +6,9 @@ Run this opt-in benchmark from a disposable Club Code checkout with its usual de
 node scripts/benchmark-provider-journal.ts --label checkout
 ```
 
-Use one benchmark process at a time. The default publishes 120,000 events, retains a nominal 50,000 rows, and gives each revision 20 seconds to replay from cursor 1 through the post-write snapshot. The caller finishes any in-progress page before checking the deadline again. Use `--events 128 --capacity 32 --replay-ms 500` for a smoke run. The benchmark sets its own journal capacity and SQLite contention deadline independently of release settings.
+Use one benchmark process at a time. The default requests 120,000 publishes with a journal capacity of 50,000 rows and an aggregate 20-second replay budget from cursor 1. The caller finishes any in-progress page before checking the deadline again. Use `--events 128 --capacity 32 --replay-ms 500` for a smoke run. The benchmark sets its own journal capacity and SQLite contention deadline independently of release settings.
+
+The producer attempts the full workload with the fixture consumer disconnected. When a revision exposes retention statistics and reports a pending publish, the runner pauses the producer and spends its replay budget through the current snapshot. It writes the cursor actually delivered in a fixture receipt and the production ingestion checkpoint in one SQLite transaction, then resumes submitting the same inputs. The runner shares the original replay budget across these pressure episodes and the final catch-up. The result includes admitted event count, each observed pressure snapshot, and remaining lag. Publish timing includes the brief wait to observe pressure and excludes replay and its checkpoint writes.
 
 ## Compare revisions
 
@@ -35,12 +37,14 @@ On macOS and Linux, create symlinks for the same two workspace packages inside t
 ## Read the result
 
 - **Publish** measures sequential calls to the production persistent journal, including encoding and the revision's normal write and prune operations. The runner yields every 32 writes so both SQLite implementations have the same explicit opportunity to serve timers.
-- **Replay** tracks the oldest retained row, initial and remaining lag, measured pages, cursor jumps, and three records for one exact thread and turn. The expected records are an early assistant delta, an assistant item completion, and a genuine turn completion. At the default size the latter two arrive at cursors 59,994 and 59,995. Reaching the boundary can coexist with skipped records.
+- **Replay** tracks the oldest retained row, initial and remaining lag, measured pages, cursor jumps, and three records for one exact thread and turn. The expected records are an early assistant delta, an assistant item completion, and a genuine turn completion. At the default size the latter two arrive at cursors 59,994 and 59,995. It verifies the type, source IDs, and payload values when those records are delivered. Reaching the boundary can coexist with explicitly counted disposable records or earlier unreported gaps.
 - **Responsiveness** samples timer overshoot, loopback HTTP round-trip time, and process RSS at 50 ms intervals. It includes the database worker where the revision owns one. HTTP round-trip timing starts when the heartbeat callback runs, so read it alongside timer overshoot.
 - **Contention** takes a second SQLite connection's write lock for a scheduled 60 ms, then runs one production journal publish with a 150 ms SQLite busy timeout. A blocked main event loop can delay the timer that releases the lock. This measures contention separately from the steady-state publish sample.
-- **Index probe** times the historical oversized-row query for 12 cursors using a bound threshold, adds a matching partial index to the same disposable database, then repeats the bound and literal threshold variants. It reports the query plans and one index build time. The synthetic payloads fit within the canonical size ceiling, so these samples measure searching a retained journal without a matching oversized row.
+- **Index probe** times the historical oversized-row query for 12 cursors using a bound threshold, adds a matching partial index to the same disposable database, then repeats the bound and literal threshold variants. Revisions with journal metadata also report their production oversized lookup and the same lookup with metadata indexes disabled for the sample. It reports the query plans and one index build time. The synthetic payloads fit within the canonical size ceiling, so these samples measure searching a retained journal without a matching oversized row.
 
 The workload exercises the persistent journal and SQLite client in one process. Provider history availability, projection correctness, and renderer behavior need separate end-to-end checks. The bounded replay reports the events delivered within its fixed budget.
+
+The runner writes its measurement JSON after the workload and before the SQLite scope closes. Use Node for production-runtime measurements. Deno 2.9.9 can run the isolated workload but fails to close the worker's parent message port after native SQLite close. Its worker runs exit with an error after printing the JSON and provide no evidence of a successful production shutdown. The output identifies the host runtime through the `deno` field.
 
 ## Baseline measurement
 
