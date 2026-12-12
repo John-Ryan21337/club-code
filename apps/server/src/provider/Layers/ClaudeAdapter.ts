@@ -65,6 +65,7 @@ import {
   resolvePromptInjectedEffort,
 } from "@cafecode/shared/model";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -84,6 +85,17 @@ import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
 import { composeNativeCustomInstructions } from "../NativeCustomInstructions.ts";
 import { getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { makeClaudeEnvironment } from "../Drivers/ClaudeHome.ts";
+import { observeClaudeResponseGeneration } from "../claudeResponseGeneration.ts";
+import {
+  configureClaudeUsageVersion,
+  makeClaudeUsageAccounting,
+  observeClaudeAssistantUsage,
+  observeClaudeResultUsage,
+  type ClaudeUsageAccounting,
+  type ClaudeUsageBaseline,
+} from "../claudeUsageAccounting.ts";
+import { readClaudeUsageBaseline } from "../claudeUsageBaseline.ts";
+import { ResponseGenerationClock } from "../responseGenerationClock.ts";
 import { spawnProviderProcessAtLowerPriority } from "../ProviderProcessPriority.ts";
 import { applyStderrWarningBudget, makeStderrWarningBudgetState } from "../stderrWarningBudget.ts";
 import {
@@ -418,6 +430,11 @@ interface ClaudeSessionContext {
   lastFastModeNoticeKey: string | undefined;
   lastKnownContextWindow: number | undefined;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
+  readonly responseGenerationClock: ResponseGenerationClock;
+  usageAccounting: ClaudeUsageAccounting;
+  readonly usageAccountingResetIds: Set<string>;
+  usageAccountingConversationId: string | undefined;
+  usageAccountingResetOverflow: boolean;
   lastAssistantUuid: string | undefined;
   lastThreadStartedId: string | undefined;
   hasSubmittedUserPrompt: boolean;
@@ -463,6 +480,19 @@ export interface ClaudeAdapterLiveOptions {
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function matchesClaudeAccountingConversation(
+  context: ClaudeSessionContext,
+  sessionId: unknown,
+): boolean {
+  // A late frame from a previous conversation cannot settle the new epoch.
+  // Claude uses the new conversation ID as session_id after a reset.
+  const expected = context.usageAccountingConversationId;
+  return (
+    expected === undefined ||
+    (typeof sessionId === "string" && isUuid(sessionId) && sessionId.toLowerCase() === expected)
+  );
 }
 
 function isSyntheticClaudeThreadId(value: string): boolean {
@@ -2348,11 +2378,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     usage: ThreadTokenUsageSnapshot,
   ) {
-    if (sameThreadTokenUsageSnapshot(context.lastKnownTokenUsage, usage)) {
+    // Timing belongs to this emission only. A terminal context snapshot
+    // spreads the remembered usage and must not replay the sample.
+    const { responseGeneration, ...rememberedUsage } = usage;
+    if (
+      responseGeneration === undefined &&
+      sameThreadTokenUsageSnapshot(context.lastKnownTokenUsage, usage)
+    ) {
       return;
     }
 
-    context.lastKnownTokenUsage = usage;
+    context.lastKnownTokenUsage = rememberedUsage;
     const usageStamp = yield* makeEventStamp();
     yield* offerRuntimeEvent({
       type: "thread.token-usage.updated",
@@ -3006,12 +3042,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.lastKnownContextWindow = effectiveContextWindow;
     }
 
-    // The SDK result.usage contains *accumulated* totals across all API calls
-    // (input_tokens, cache_read_input_tokens, etc. summed over every request).
-    // This does NOT necessarily represent the current context window size.
-    // Prefer the last message-level usage snapshot from message_start/message_delta
-    // as the current-window estimate, and attach the accumulated result total as
-    // totalProcessedTokens for cost/throughput diagnostics.
+    // The SDK's result.usage aggregates main-loop requests within one turn.
+    // Keep message-level usage as the context-window estimate and retain the
+    // existing turn aggregates for diagnostics. Broader cumulative modelUsage
+    // goes through the separate accounting event, including intermediate results.
     const accumulatedSnapshot = normalizeClaudeTokenUsage(
       result?.usage,
       effectiveContextWindow,
@@ -3159,12 +3193,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // the context-window meter drop to the child's size and flap for the rest
     // of the turn.
     if (parentToolUseId === undefined) {
+      const responseGeneration = matchesClaudeAccountingConversation(context, message.session_id)
+        ? observeClaudeResponseGeneration(
+            context.responseGenerationClock,
+            event,
+            yield* Clock.currentTimeMillis,
+          )
+        : undefined;
       const normalizedUsage = normalizeClaudeMessageTokenUsage(
         claudeStreamEventUsagePayload(message),
         context.selectedContextWindowTokens ?? context.lastKnownContextWindow,
       );
       if (normalizedUsage) {
-        yield* emitThreadTokenUsageUpdate(context, normalizedUsage);
+        yield* emitThreadTokenUsageUpdate(
+          context,
+          responseGeneration ? { ...normalizedUsage, responseGeneration } : normalizedUsage,
+        );
       }
     }
 
@@ -4279,6 +4323,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       case "init":
+        configureClaudeUsageVersion(context.usageAccounting, message.claude_code_version);
         context.capabilities.clear();
         for (const capability of message.capabilities ?? []) {
           if (typeof capability === "string" && capability.length > 0) {
@@ -4889,6 +4934,45 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* recordTurnSdkMessage(context, message);
 
     const rawMessageType = sdkMessageType(message);
+    if (rawMessageType === "conversation_reset") {
+      const reset = recordValue(message);
+      const id = reset?.new_conversation_id;
+      const conversationId = typeof id === "string" && isUuid(id) ? id.toLowerCase() : undefined;
+      if (conversationId && !context.usageAccountingResetIds.has(conversationId)) {
+        if (context.usageAccountingResetIds.size >= 16_384) {
+          // A bounded identity set prevents replay from creating an old epoch.
+          context.usageAccountingResetOverflow = true;
+        } else {
+          context.usageAccountingResetIds.add(conversationId);
+          context.usageAccountingConversationId = conversationId;
+          context.usageAccounting = makeClaudeUsageAccounting(crypto.randomUUID());
+          context.responseGenerationClock.reset();
+        }
+      }
+    } else if (
+      (message.type === "assistant" || message.type === "result") &&
+      matchesClaudeAccountingConversation(context, message.session_id)
+    ) {
+      if (message.type === "result") context.responseGenerationClock.reset();
+      if (!context.usageAccountingResetOverflow) {
+        const accounting =
+          message.type === "assistant"
+            ? observeClaudeAssistantUsage(context.usageAccounting, message)
+            : observeClaudeResultUsage(context.usageAccounting, message);
+        if (accounting) {
+          const stamp = yield* makeEventStamp();
+          yield* offerRuntimeEvent({
+            ...stamp,
+            type: "thread.usage-accounting.updated",
+            provider: PROVIDER,
+            threadId: context.session.threadId,
+            ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+            payload: accounting,
+            providerRefs: {},
+          });
+        }
+      }
+    }
     if (rawMessageType === "command_lifecycle") {
       const lifecycleMessage = readClaudeCommandLifecycleMessage(message);
       if (lifecycleMessage) {
@@ -5629,6 +5713,37 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
       const existingResumeSessionId = durableResumeState?.resume;
       const resumeBaseTurnCount = durableResumeState?.turnCount ?? 0;
+      // Capture the exact numeric offset before query() can restore history.
+      // An unsafe or unavailable offset degrades only accounting enrichment.
+      const { cwd } = input;
+      const launchArgsMayRestoreHistory = [
+        "continue",
+        "resume",
+        "resume-session-at",
+        "session-id",
+        "fork-session",
+        "from-pr",
+      ].some((flag) => Object.hasOwn(extraArgs, flag));
+      let resumeUsageBaseline: ClaudeUsageBaseline | undefined;
+      if (existingResumeSessionId && cwd && !launchArgsMayRestoreHistory) {
+        resumeUsageBaseline = yield* Effect.promise((signal) =>
+          readClaudeUsageBaseline({
+            configDirectory: resolveClaudeConfigDirectory(path, claudeEnvironment),
+            projectKey:
+              claudeEnvironment.CLAUDE_CODE_PROJECT_DIR_NAME?.trim() ||
+              claudeProjectDirectoryName(path, cwd),
+            sessionId: existingResumeSessionId,
+            signal,
+          }),
+        ).pipe(
+          Effect.timeoutOrElse({
+            duration: 1_000,
+            orElse: () => Effect.succeed<ClaudeUsageBaseline>({ status: "unavailable" }),
+          }),
+        );
+      } else if (existingResumeSessionId || launchArgsMayRestoreHistory) {
+        resumeUsageBaseline = { status: "unavailable" };
+      }
 
       const agentBrowserMcp = yield* Effect.promise(() =>
         getAgentBrowserBridge().mcpConfig({
@@ -5902,6 +6017,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         lastFastModeNoticeKey: undefined,
         lastKnownContextWindow: selectedContextWindowTokens,
         lastKnownTokenUsage: undefined,
+        responseGenerationClock: new ResponseGenerationClock(),
+        usageAccounting: makeClaudeUsageAccounting(crypto.randomUUID(), resumeUsageBaseline),
+        usageAccountingResetIds: new Set(),
+        usageAccountingConversationId:
+          resumeUsageBaseline?.status === "known"
+            ? existingResumeSessionId?.toLowerCase()
+            : undefined,
+        usageAccountingResetOverflow: false,
         lastAssistantUuid: undefined,
         lastThreadStartedId: undefined,
         hasSubmittedUserPrompt: false,
