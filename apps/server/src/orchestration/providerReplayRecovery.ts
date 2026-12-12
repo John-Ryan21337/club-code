@@ -4,6 +4,8 @@ import {
   MessageId,
   ProviderDriverKind,
   type OrchestrationThreadShell,
+  type ProviderSession,
+  type ThreadId,
 } from "@cafecode/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -11,6 +13,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import {
+  LEGACY_PROVIDER_EVIDENCE_FALLBACK_BATCH_SIZE,
   readLegacyProviderTurnEvidence,
   type LegacyProviderTurnTarget,
 } from "../providerDaemon/LegacyProviderTurnEvidence.ts";
@@ -22,6 +25,11 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { selectHistoricalAssistantFinalText } from "./providerAssistantFinalTextReconciliation.ts";
 import { buildTerminalSessionReconciliationCommand } from "./terminalSessionReconciliation.ts";
+
+const RECOVERY_BATCH_SIZE = 128;
+const RECOVERY_TICK_MS = 2_000;
+// Journal startup maintenance waits 5 seconds before normalizing historical rows.
+const NORMALIZATION_RECHECK_TICK = 3;
 
 function candidate(thread: OrchestrationThreadShell): LegacyProviderTurnTarget | undefined {
   const session = thread.session;
@@ -48,6 +56,28 @@ function candidate(thread: OrchestrationThreadShell): LegacyProviderTurnTarget |
   };
 }
 
+function inventoryState(
+  target: LegacyProviderTurnTarget,
+  sessions: ReadonlyArray<ProviderSession>,
+) {
+  let active = false;
+  for (const session of sessions) {
+    if (session.threadId !== target.threadId) continue;
+    if (
+      session.provider !== target.provider ||
+      session.providerInstanceId !== target.providerInstanceId
+    )
+      return "changed";
+    if (
+      session.status === "running" ||
+      session.status === "connecting" ||
+      session.activeTurnId != null
+    )
+      active = true;
+  }
+  return active ? "active" : "idle";
+}
+
 // Legacy retention had no owner-specific tombstones. A numeric jump is merely
 // a reason to look for corroboration, never proof that an event was lost.
 // This reader cannot open a session, issue a prompt or call a provider tool.
@@ -58,22 +88,29 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const provider = yield* ProviderService;
 
-  const sweep = Effect.gen(function* () {
+  const collectTargets = Effect.gen(function* () {
     const snapshot = yield* snapshots.getShellSnapshot();
-    const targets = snapshot.threads
-      .filter((thread) => candidate(thread) !== undefined)
-      .sort(
-        (a, b) =>
-          Number(b.session?.status === "running") - Number(a.session?.status === "running") ||
-          b.updatedAt.localeCompare(a.updatedAt),
-      )
-      .slice(0, 128)
-      .map((thread) => candidate(thread)!);
-    if (targets.length === 0) return true;
+    const running: LegacyProviderTurnTarget[] = [];
+    const completed: LegacyProviderTurnTarget[] = [];
+    for (const thread of snapshot.threads) {
+      const target = candidate(thread);
+      if (target) (thread.session?.status === "running" ? running : completed).push(target);
+    }
+    return running.concat(completed);
+  });
+
+  const repairTargets = Effect.fnUntraced(function* (
+    targets: ReadonlyArray<LegacyProviderTurnTarget>,
+    startup: boolean,
+  ) {
     const evidence = yield* readLegacyProviderTurnEvidence(sql, targets);
-    let retryInventory = false;
+    const retry: LegacyProviderTurnTarget[] = [];
+    const overBudget: LegacyProviderTurnTarget[] = [];
+    const earlyUnproven: LegacyProviderTurnTarget[] = [];
+    let inventoryUnavailable = false;
     for (const row of evidence) {
       const { target, turnCompletion } = row;
+      let retryTarget = false;
       const readTarget = Effect.gen(function* () {
         const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(target.threadId));
         const verified = current && candidate(current);
@@ -91,38 +128,40 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
       const checkIdle = Effect.gen(function* () {
         const current = yield* readTarget;
         if (!current) return;
-        const inventory = yield* provider.listSessionsInventory();
-        if (!inventory.available) {
-          retryInventory = true;
+        if (inventoryUnavailable) {
+          retryTarget = true;
           return;
         }
+        const inventory = yield* provider.listSessionsInventory();
+        inventoryUnavailable = !inventory.available;
         // An absent process alone is never terminal evidence. Any active,
         // connecting or differently bound successor vetoes the old record.
-        if (
-          inventory.sessions.some(
-            (session) =>
-              session.threadId === target.threadId &&
-              (session.status === "running" ||
-                session.status === "connecting" ||
-                session.activeTurnId != null ||
-                session.provider !== target.provider ||
-                session.providerInstanceId !== target.providerInstanceId),
-          )
-        )
-          return;
-        return current;
+        const state = inventoryState(target, inventory.sessions);
+        retryTarget = inventoryUnavailable || state === "active";
+        if (!retryTarget && state === "idle") return current;
       });
       if (row.inconclusive) {
+        if (row.batchBudgetExhausted) {
+          overBudget.push(target);
+          continue;
+        }
+        if (startup) earlyUnproven.push(target);
         recordProviderRuntimeIngestionRecovery("inconclusive");
         continue;
       }
-      if (!turnCompletion && row.itemCompletions.length === 0) continue;
+      if (!turnCompletion && row.itemCompletions.length === 0) {
+        if (startup) earlyUnproven.push(target);
+        continue;
+      }
       let attempted = false;
       const applied = yield* Effect.gen(function* () {
         let repaired = false;
         const current = yield* readTarget;
         if (!current?.session || !current.latestTurn) return false;
-        if (current.latestTurn.state === "running" && !turnCompletion) return false;
+        if (current.latestTurn.state === "running" && !turnCompletion) {
+          if (startup) earlyUnproven.push(target);
+          return false;
+        }
         const cutoff = Date.parse(current.latestTurn.startedAt ?? current.latestTurn.requestedAt);
         const finals = row.itemCompletions.filter(
           ({ event }) =>
@@ -205,15 +244,15 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
         return repaired;
       }).pipe(
         Effect.catch((error) => {
-          if (error._tag !== "OrchestrationCommandInvariantError") retryInventory = true;
+          if (error._tag !== "OrchestrationCommandInvariantError") retryTarget = true;
           return Effect.succeed(false);
         }),
       );
       if (applied) recordProviderRuntimeIngestionRecovery("succeeded");
-      else if (attempted && !retryInventory) recordProviderRuntimeIngestionRecovery("inconclusive");
-      if (retryInventory) break;
+      else if (attempted) recordProviderRuntimeIngestionRecovery("inconclusive");
+      if (retryTarget) retry.push(target);
     }
-    return !retryInventory;
+    return { retry, overBudget, earlyUnproven };
   });
   const monitor = (readProgress: () => number, takeGap: () => boolean) =>
     Effect.gen(function* () {
@@ -237,25 +276,111 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
       UNION ALL SELECT 1 FROM provider_projection_failures LIMIT 1
     `).length;
       const boundary = origin?.newest ?? 0;
-      let nextTry = 0;
-      let failures = 0;
+      // Hold only identities across ticks. Refresh the shell once for a new
+      // gap, and let exact provider inventory wake blocked targets separately.
+      let targets: ReadonlyArray<LegacyProviderTurnTarget> = [];
+      let offset = 0;
+      let tick = 0;
+      let retryAt = 0;
+      let unavailable = 0;
+      let startupGap = (origin?.oldest ?? 0) > ack + 1;
+      let retryAfterPage = false;
+      let preferInventory = true;
+      const blocked = new Map<ThreadId, LegacyProviderTurnTarget>();
+      const budgetDeferred = new Map<ThreadId, LegacyProviderTurnTarget>();
+      const normalizationDeferred = new Map<ThreadId, LegacyProviderTurnTarget>();
+      const repairPage = Effect.fnUntraced(function* (
+        page: ReadonlyArray<LegacyProviderTurnTarget>,
+        startup = false,
+      ) {
+        for (const target of page) blocked.delete(target.threadId);
+        const result = yield* repairTargets(page, startup).pipe(
+          Effect.catch(() => {
+            recordProviderRuntimeIngestionRecovery("inconclusive");
+            return Effect.succeed({ retry: page, overBudget: [], earlyUnproven: [] });
+          }),
+        );
+        for (const target of result.retry) blocked.set(target.threadId, target);
+        for (const target of result.overBudget) budgetDeferred.set(target.threadId, target);
+        for (const target of result.earlyUnproven)
+          normalizationDeferred.set(target.threadId, target);
+      });
+
       while (true) {
-        yield* Effect.sleep(2_000);
+        yield* Effect.sleep(RECOVERY_TICK_MS);
+        tick++;
         pending = takeGap() || pending;
-        if (!pending || Math.max(ack, readProgress()) < boundary) continue;
-        if (nextTry-- > 0) continue;
-        if ((origin?.oldest ?? 0) > ack + 1 && failures === 0)
-          recordProviderRuntimeIngestionGapSuspected();
-        const done = yield* sweep.pipe(Effect.catch(() => Effect.succeed(false)));
-        pending = !done;
-        if (!done) {
-          failures++;
-          nextTry = Math.min(150, 2 ** Math.min(failures, 8));
-          recordProviderRuntimeIngestionRecovery("inconclusive");
-        } else {
-          failures = 0;
+        if (Math.max(ack, readProgress()) < boundary) continue;
+
+        const retryTurn = retryAfterPage || (!pending && offset === targets.length);
+        const canRetryInventory = blocked.size > 0 && tick >= retryAt;
+        const evidenceRetry =
+          budgetDeferred.size > 0
+            ? budgetDeferred
+            : tick >= NORMALIZATION_RECHECK_TICK && normalizationDeferred.size > 0
+              ? normalizationDeferred
+              : undefined;
+        if (retryTurn && evidenceRetry && (!canRetryInventory || !preferInventory)) {
+          retryAfterPage = false;
+          preferInventory = true;
+          const pageSize =
+            evidenceRetry === budgetDeferred
+              ? LEGACY_PROVIDER_EVIDENCE_FALLBACK_BATCH_SIZE
+              : RECOVERY_BATCH_SIZE;
+          const page = Array.from(evidenceRetry.values().take(pageSize));
+          for (const target of page) evidenceRetry.delete(target.threadId);
+          yield* repairPage(page);
+          continue;
+        }
+
+        if (retryTurn && canRetryInventory) {
+          retryAfterPage = false;
+          preferInventory = false;
+          const inventory = yield* provider.listSessionsInventory();
+          if (!inventory.available) {
+            unavailable++;
+            retryAt = tick + Math.min(150, 2 ** Math.min(unavailable, 8));
+            recordProviderRuntimeIngestionRecovery("inconclusive");
+            continue;
+          }
+          unavailable = 0;
+          retryAt = tick + 2;
+          const page = Array.from(blocked.values().take(RECOVERY_BATCH_SIZE));
+          const ready: LegacyProviderTurnTarget[] = [];
+          for (const target of page) {
+            blocked.delete(target.threadId);
+            const state = inventoryState(target, inventory.sessions);
+            if (state === "active") blocked.set(target.threadId, target);
+            if (state === "idle") ready.push(target);
+          }
+          if (ready.length > 0) yield* repairPage(ready);
+          continue;
+        }
+
+        if (offset === targets.length && pending) {
+          const collected = yield* collectTargets.pipe(Effect.option);
+          if (Option.isNone(collected)) {
+            recordProviderRuntimeIngestionRecovery("inconclusive");
+            continue;
+          }
+          if (startupGap) recordProviderRuntimeIngestionGapSuspected();
+          startupGap = false;
+          pending = false;
+          targets = collected.value;
+          offset = 0;
+        }
+        if (offset === targets.length) continue;
+        yield* repairPage(
+          targets.slice(offset, offset + RECOVERY_BATCH_SIZE),
+          tick < NORMALIZATION_RECHECK_TICK,
+        );
+        offset = Math.min(targets.length, offset + RECOVERY_BATCH_SIZE);
+        retryAfterPage = true;
+        if (offset === targets.length) {
+          targets = [];
+          offset = 0;
         }
       }
     });
-  return { sweep, monitor };
+  return { monitor };
 });

@@ -40,6 +40,7 @@ export interface LegacyProviderTurnEvidence {
   readonly itemCompletions: ReadonlyArray<LegacyProviderJournalEvidence<AssistantItemCompletion>>;
   readonly turnCompletion: LegacyProviderJournalEvidence<TurnCompletion> | undefined;
   readonly inconclusive: boolean;
+  readonly batchBudgetExhausted?: true;
 }
 
 const MAX_TARGETS = 128;
@@ -51,6 +52,9 @@ const MAX_TURN_COMPLETION_BYTES = PROVIDER_PIPELINE_POLICY.canonicalEventMaxByte
 const PAGE_MATCHES = Math.floor(PAGE_BYTES / MAX_TURN_COMPLETION_BYTES);
 const MAX_TURN_BYTES = 2 * ASSISTANT_COMPLETION_MAX_BYTES;
 const MAX_BATCH_BYTES = 4 * MAX_TURN_BYTES;
+export const LEGACY_PROVIDER_EVIDENCE_FALLBACK_BATCH_SIZE = Math.floor(
+  MAX_BATCH_BYTES / MAX_TURN_BYTES,
+);
 const MAX_ITEMS_PER_TURN = 64;
 
 const decodeEvent = Schema.decodeUnknownExit(Schema.fromJsonString(ProviderRuntimeEvent));
@@ -152,10 +156,17 @@ interface CollectedEvidence {
   turnCompletion: LegacyProviderJournalEvidence<TurnCompletion> | undefined;
   bytes: number;
   inconclusive: boolean;
+  batchBudgetExhausted: boolean;
 }
 
 function makeCollector(): CollectedEvidence {
-  return { itemCompletions: new Map(), turnCompletion: undefined, bytes: 0, inconclusive: false };
+  return {
+    itemCompletions: new Map(),
+    turnCompletion: undefined,
+    bytes: 0,
+    inconclusive: false,
+    batchBudgetExhausted: false,
+  };
 }
 
 /**
@@ -202,7 +213,7 @@ export function readLegacyProviderTurnEvidence(
         for (const row of rows) {
           if (row.eventJson === null || row.cursor === null || row.targetKey === null) continue;
           const result = byKey.get(row.targetKey);
-          if (result === undefined || result.inconclusive) continue;
+          if (result === undefined || result.inconclusive || result.batchBudgetExhausted) continue;
           const decoded = decodeEvent(row.eventJson);
           if (Exit.isFailure(decoded)) {
             result.inconclusive = true;
@@ -226,11 +237,12 @@ export function readLegacyProviderTurnEvidence(
             }
             continue;
           }
-          if (
-            result.bytes + row.encodedBytes > MAX_TURN_BYTES ||
-            retainedBytes + row.encodedBytes > MAX_BATCH_BYTES
-          ) {
+          if (result.bytes + row.encodedBytes > MAX_TURN_BYTES) {
             result.inconclusive = true;
+            continue;
+          }
+          if (retainedBytes + row.encodedBytes > MAX_BATCH_BYTES) {
+            result.batchBudgetExhausted = true;
             continue;
           }
           if (event.type === "turn.completed" && result.turnCompletion === undefined) {
@@ -265,6 +277,15 @@ export function readLegacyProviderTurnEvidence(
       const result = byKey.get(keyForTarget(target));
       if (result === undefined || result.inconclusive) {
         return { target, itemCompletions: [], turnCompletion: undefined, inconclusive: true };
+      }
+      if (result.batchBudgetExhausted) {
+        return {
+          target,
+          itemCompletions: [],
+          turnCompletion: undefined,
+          inconclusive: true,
+          batchBudgetExhausted: true,
+        };
       }
       return {
         target,
