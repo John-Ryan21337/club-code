@@ -2,9 +2,12 @@ import type { EnvironmentId, ThreadId } from "@cafecode/contracts";
 
 import { resolvePrimaryEnvironmentHttpUrl } from "~/environments/primary";
 import { readEnvironmentConnection, subscribeEnvironmentConnections } from "~/environments/runtime";
+import { isProjectHiddenForMeeting } from "~/meetingPrivacy";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { getWsConnectionStatus, wsConnectionStatusAtom } from "~/rpc/wsConnectionState";
-import { selectSidebarThreadSummaryByRef, useStore } from "~/store";
+import { selectEnvironmentState, useStore } from "~/store";
+import type { Project } from "~/types";
+import { useUiStateStore } from "~/uiStateStore";
 
 import type { PilotActivity, PilotAuthorization } from "./session";
 
@@ -48,10 +51,21 @@ async function checkAuthorization(
 export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: ThreadId) {
   const connection = readEnvironmentConnection(environmentId);
   const url = resolvePrimaryEnvironmentHttpUrl("/api/auth/session");
-  const readThread = () =>
-    threadId === undefined
-      ? undefined
-      : selectSidebarThreadSummaryByRef(useStore.getState(), { environmentId, threadId });
+  function readThread() {
+    if (threadId === undefined) return undefined;
+    const environment = selectEnvironmentState(useStore.getState(), environmentId);
+    const thread = environment.sidebarThreadSummaryById[threadId];
+    if (thread?.archivedAt !== null) return undefined;
+    const privacy = useUiStateStore.getState();
+    const project = environment.projectById[thread.projectId];
+    return isPilotProjectShareable(
+      project,
+      privacy.meetingPrivacyEnabled,
+      new Set(privacy.meetingPrivacyHiddenProjectKeys),
+    )
+      ? thread
+      : undefined;
+  }
 
   function isScopeAvailable() {
     if (
@@ -61,7 +75,7 @@ export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: Thre
       !navigator.onLine
     )
       return false;
-    return threadId === undefined || readThread()?.archivedAt === null;
+    return threadId === undefined || readThread() !== undefined;
   }
 
   function readActivity(): PilotActivity {
@@ -90,22 +104,54 @@ export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: Thre
       const unsubscribeConnections = subscribeEnvironmentConnections(listener);
       const unsubscribeWs = appAtomRegistry.subscribe(wsConnectionStatusAtom, listener);
       let lastThread = readThread();
+      function observeThread() {
+        const next = readThread();
+        if (next === lastThread) return;
+        lastThread = next;
+        listener();
+      }
       const unsubscribeThread =
         threadId === undefined
           ? undefined
-          : useStore.subscribe(() => {
-              const next = readThread();
-              if (next === lastThread) return;
-              lastThread = next;
-              listener();
+          : useStore.subscribe((state, previous) => {
+              const environment = selectEnvironmentState(state, environmentId);
+              const lastEnvironment = selectEnvironmentState(previous, environmentId);
+              if (
+                environment.sidebarThreadSummaryById[threadId] !==
+                  lastEnvironment.sidebarThreadSummaryById[threadId] ||
+                environment.projectById !== lastEnvironment.projectById
+              )
+                observeThread();
+            });
+      const unsubscribePrivacy =
+        threadId === undefined
+          ? undefined
+          : useUiStateStore.subscribe((state, previous) => {
+              if (
+                state.meetingPrivacyEnabled !== previous.meetingPrivacyEnabled ||
+                state.meetingPrivacyHiddenProjectKeys !== previous.meetingPrivacyHiddenProjectKeys
+              )
+                observeThread();
             });
       window.addEventListener("offline", listener);
       return () => {
         unsubscribeConnections();
         unsubscribeWs();
         unsubscribeThread?.();
+        unsubscribePrivacy?.();
         window.removeEventListener("offline", listener);
       };
     },
   };
+}
+
+export function isPilotProjectShareable(
+  project: Project | undefined,
+  privacyEnabled: boolean,
+  hiddenProjectKeys: ReadonlySet<string>,
+): project is Project {
+  return (
+    project !== undefined &&
+    !isProjectHiddenForMeeting({ project, enabled: privacyEnabled, hiddenProjectKeys })
+  );
 }

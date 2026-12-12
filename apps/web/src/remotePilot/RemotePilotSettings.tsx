@@ -8,8 +8,9 @@ import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { isLoopbackHostname, usePrimaryEnvironmentId } from "~/environments/primary";
 import { selectEnvironmentState, useStore } from "~/store";
+import { useUiStateStore } from "~/uiStateStore";
 
-import { bindClubPilotScope } from "./clubScope";
+import { bindClubPilotScope, isPilotProjectShareable } from "./clubScope";
 import { REMOTE_PILOT_SIGNAL_LIMIT } from "./relay";
 import { createRemotePilotSession, INITIAL_PILOT_VIEW, type PilotView } from "./session";
 
@@ -75,14 +76,27 @@ function PilotPanel({
     (state) => selectEnvironmentState(state, environmentId).threadShellById,
   );
   const projects = useStore((state) => selectEnvironmentState(state, environmentId).projectById);
-  const threads = useMemo(
-    () =>
-      threadIds.flatMap((id) => {
-        const thread = threadShells[id];
-        return thread?.archivedAt === null ? [thread] : [];
-      }),
-    [threadIds, threadShells],
-  );
+  const privacyEnabled = useUiStateStore((state) => state.meetingPrivacyEnabled);
+  const hiddenProjectKeys = useUiStateStore((state) => state.meetingPrivacyHiddenProjectKeys);
+  const conversations = useMemo(() => {
+    const hiddenKeys = new Set(hiddenProjectKeys);
+    const visibleProjects = new Map(
+      Object.values(projects)
+        .filter((project) => isPilotProjectShareable(project, privacyEnabled, hiddenKeys))
+        .map((project) => [project.id, project]),
+    );
+    return threadIds.flatMap((id) => {
+      const thread = threadShells[id];
+      const project =
+        thread?.archivedAt === null ? visibleProjects.get(thread.projectId) : undefined;
+      return thread && project
+        ? [{ id: thread.id, title: thread.title, projectName: project.name }]
+        : [];
+    });
+  }, [projects, privacyEnabled, hiddenProjectKeys, threadIds, threadShells]);
+  const selectedConversation = conversations.find((conversation) => conversation.id === threadId);
+  // Clear revoked selections before rendering so unhide always requires a new selection.
+  if (threadId && !selectedConversation) setThreadId("");
 
   useEffect(() => {
     const onPageHide = () => controller.current?.close();
@@ -97,14 +111,10 @@ function PilotPanel({
 
   function begin() {
     if (controller.current) return;
-    const selectedThreadId = mode === "host" ? threadId : "";
-    if (
-      mode === "host" &&
-      (!canHost || !selectedThreadId || threadShells[selectedThreadId]?.archivedAt !== null)
-    )
-      return;
+    const selectedThreadId = mode === "host" ? selectedConversation?.id : undefined;
+    if (mode === "host" && (!canHost || !selectedThreadId)) return;
     try {
-      const binding = bindClubPilotScope(environmentId, selectedThreadId || undefined);
+      const binding = bindClubPilotScope(environmentId, selectedThreadId);
       const session = createRemotePilotSession(
         selectedThreadId
           ? {
@@ -145,7 +155,6 @@ function PilotPanel({
     setView(null);
   }
 
-  const selectedThreadTitle = threadId ? threadShells[threadId]?.title : undefined;
   return (
     <div className="grid gap-3 border-t border-border/60 px-4 py-4 text-sm sm:px-5">
       {!view ? (
@@ -176,28 +185,24 @@ function PilotPanel({
               <select
                 id={inputId}
                 className="min-h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-ring/60"
-                value={threadId}
+                value={selectedConversation?.id ?? ""}
                 onChange={(event) =>
                   setThreadId(
-                    threads.find((thread) => thread.id === event.currentTarget.value)?.id ?? "",
+                    conversations.find(
+                      (conversation) => conversation.id === event.currentTarget.value,
+                    )?.id ?? "",
                   )
                 }
               >
                 <option value="">Select a conversation</option>
-                {threads.map((thread) => (
-                  <option key={thread.id} value={thread.id}>
-                    {projects[thread.projectId]?.name
-                      ? `${projects[thread.projectId]?.name} / `
-                      : ""}
-                    {thread.title}
+                {conversations.map((conversation) => (
+                  <option key={conversation.id} value={conversation.id}>
+                    {conversation.projectName} / {conversation.title}
                   </option>
                 ))}
               </select>
               <div>
-                <Button
-                  disabled={!threadId || threadShells[threadId]?.archivedAt !== null}
-                  onClick={begin}
-                >
+                <Button disabled={!selectedConversation} onClick={begin}>
                   Create offer
                 </Button>
               </div>
@@ -232,7 +237,7 @@ function PilotPanel({
           mode={mode}
           view={view}
           session={activeSession}
-          conversationTitle={selectedThreadTitle}
+          conversationTitle={selectedConversation?.title}
         />
       ) : null}
       {view?.message ? (
