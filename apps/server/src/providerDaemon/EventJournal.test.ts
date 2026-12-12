@@ -9,6 +9,7 @@ import {
 } from "@cafecode/contracts";
 import { PROVIDER_PIPELINE_POLICY, utf8ByteLength } from "@cafecode/shared/providerPipelinePolicy";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect, it } from "vitest";
@@ -19,6 +20,10 @@ import {
   makePersistentProviderDaemonEventJournal,
   TURN_DIFF_JOURNAL_COMPACT_THRESHOLD_CHARS,
 } from "./EventJournal.ts";
+import {
+  PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
+  PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
+} from "./ProviderDaemonRuntimeCursor.ts";
 
 const encodeProviderRuntimeEventJsonForTest = Schema.encodeSync(
   Schema.fromJsonString(ProviderRuntimeEventSchema),
@@ -88,6 +93,34 @@ function makeCommandEvent(id: string, output: string): ProviderRuntimeEvent {
       payload: { item: { result: { stdout: output } } },
     },
   };
+}
+
+function makeDelta(id: string, streamKind: "command_output" | "assistant_text", delta: string) {
+  return {
+    ...makeRuntimeEvent(id),
+    type: "content.delta",
+    payload: { streamKind, delta },
+  } satisfies ProviderRuntimeEvent;
+}
+
+function makeAssistantCompletion(id: string, detail: string) {
+  return {
+    ...makeRuntimeEvent(id),
+    type: "item.completed",
+    payload: { itemType: "assistant_message", status: "completed", detail },
+  } satisfies ProviderRuntimeEvent;
+}
+
+function waitForJournalPressure(journal: Effect.Success<ReturnType<typeof makePersistentProviderDaemonEventJournal>>) {
+  return Effect.gen(function* () {
+    const snapshot = journal.retentionSnapshot;
+    if (snapshot === undefined) return yield* Effect.die("retention diagnostics missing");
+    for (;;) {
+      const retention = yield* snapshot;
+      if (retention.pendingPublishCount > 0) return retention;
+      yield* Effect.sleep("5 millis");
+    }
+  }).pipe(Effect.timeout("5 seconds"));
 }
 
 describe("ProviderDaemonEventJournal", () => {
@@ -294,6 +327,7 @@ describe("ProviderDaemonEventJournal", () => {
   it("prunes the persistent journal to its configured owner capacity", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
         const daemonJournal = yield* makePersistentProviderDaemonEventJournal({
           capacity: 2,
           ownerKey: "provider-daemon",
@@ -305,6 +339,10 @@ describe("ProviderDaemonEventJournal", () => {
 
         const first = yield* daemonJournal.publish(makeRuntimeEvent("event-daemon-1"));
         const second = yield* daemonJournal.publish(makeRuntimeEvent("event-daemon-2"));
+        yield* sql`
+          INSERT INTO projection_state(projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR}, ${first.cursor}, ${first.emittedAt})
+        `;
         const third = yield* daemonJournal.publish(makeRuntimeEvent("event-daemon-3"));
         yield* supervisorJournal.publish(makeRuntimeEvent("event-supervisor-1"));
 
@@ -327,6 +365,109 @@ describe("ProviderDaemonEventJournal", () => {
           newestCursor: 3,
         });
         expect(supervisorSnapshot.retainedEventCount).toBe(1);
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("keeps unacknowledged rows and resumes admission only on the exact owner's durable cursor", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 1 });
+        const supervisor = yield* makePersistentProviderDaemonEventJournal({
+          capacity: 1,
+          ownerKey: "provider-supervisor",
+        });
+        const first = yield* journal.publish(makeRuntimeEvent("daemon-uncovered"));
+        const other = yield* supervisor.publish(makeRuntimeEvent("supervisor-covered"));
+        yield* sql`
+          INSERT INTO projection_state(projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}, ${other.cursor}, ${other.emittedAt})
+        `;
+        const waiting = yield* journal.publish(makeRuntimeEvent("daemon-next")).pipe(Effect.forkScoped);
+        const pressure = yield* waitForJournalPressure(journal);
+
+        expect(pressure).toMatchObject({
+          durableAcknowledgedThrough: 0,
+          protectedEventCount: 1,
+          protectedOldestCursor: first.cursor,
+          oldestUnacknowledgedAt: first.emittedAt,
+          pendingPublishCount: 1,
+          disposablePrunedCount: 0,
+        });
+        expect(yield* journal.replayPageAfter(0)).toEqual([first]);
+        expect(yield* journal.latestCursor).toBe(first.cursor);
+        // Replaying the retained ID is admitted even while full.
+        expect(yield* journal.publish(first.event)).toEqual(first);
+
+        yield* sql`
+          INSERT INTO projection_state(projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR}, ${first.cursor}, ${first.emittedAt})
+        `;
+        const next = yield* Fiber.join(waiting).pipe(Effect.timeout("5 seconds"));
+        expect(next.cursor).toBeGreaterThan(other.cursor);
+        expect(yield* journal.replayPageAfter(0)).toEqual([next]);
+        expect(yield* supervisor.replayPageAfter(0)).toEqual([other]);
+        expect(yield* journal.publish(first.event)).toEqual(first);
+        expect(yield* journal.retentionSnapshot!).toMatchObject({
+          acknowledgedPrunedThrough: first.cursor,
+          acknowledgedPrunedCount: 1,
+          protectedOldestCursor: next.cursor,
+          pendingPublishCount: 0,
+        });
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("makes only command-output fragments disposable under pressure", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 3 });
+        const begin = yield* journal.publish(makeRuntimeEvent("session-started"));
+        const delta = yield* journal.publish(makeDelta("assistant-delta", "assistant_text", "text "));
+        const output = yield* journal.publish(makeDelta("command-output", "command_output", "x".repeat(8_192)));
+        const completion = yield* journal.publish(makeAssistantCompletion("assistant-completion", "text 🙂"));
+        const replay = yield* journal.replayPageAfter(0);
+
+        expect(replay).toEqual([begin, delta, completion]);
+        expect(yield* journal.latestCursor).toBe(completion.cursor);
+        expect(yield* journal.retentionSnapshot!).toMatchObject({
+          disposablePrunedCount: 1,
+          disposablePrunedThrough: output.cursor,
+          acknowledgedPrunedCount: 0,
+          protectedEventCount: 3,
+        });
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("bounds retained UTF-8 bytes and retains supported exact assistant completions", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const journal = yield* makePersistentProviderDaemonEventJournal({
+          capacity: 10,
+          byteCapacity: 1_048_576,
+          startupPruneDelayMs: 0,
+        });
+        const text = "🙂".repeat(150_000);
+        const first = yield* journal.publish(makeAssistantCompletion("answer-1", text));
+        const next = yield* journal.publish(makeAssistantCompletion("answer-2", text)).pipe(Effect.forkScoped);
+        const pressure = yield* waitForJournalPressure(journal);
+        expect(pressure.retainedBytes).toBeGreaterThanOrEqual(600_000);
+        expect(pressure.retainedBytes).toBeLessThan(pressure.byteLimit);
+        expect(yield* journal.replayPageAfter(0)).toEqual([first]);
+        expect(first.event).toMatchObject({ payload: { detail: text } });
+        expect(yield* journal.retentionSnapshot!).toMatchObject({ historicallyCompactedCount: 0 });
+
+        yield* sql`
+          INSERT INTO projection_state(projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR}, ${first.cursor}, ${first.emittedAt})
+        `;
+        const last = yield* Fiber.join(next).pipe(Effect.timeout("5 seconds"));
+        expect(yield* journal.replayPageAfter(0)).toEqual([last]);
+        expect(last.event).toMatchObject({ payload: { detail: text } });
+        expect((yield* journal.retentionSnapshot!).retainedBytes).toBeLessThan(pressure.byteLimit);
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
     );
   });
@@ -474,6 +615,12 @@ describe("ProviderDaemonEventJournal", () => {
           ownerKey: "provider-daemon",
           startupPruneDelayMs: 60_000,
         });
+        expect((yield* journal.replayPageThrough(0, 1, 1)).map(({ event }) => event.eventId))
+          .toEqual([before.eventId]);
+        const [unvisited] = yield* sql<{ readonly bytes: number }>`
+          SELECT octet_length(event_json) AS bytes FROM provider_daemon_events WHERE cursor = 2
+        `;
+        expect(unvisited?.bytes).toBeGreaterThan(PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes);
         const replayed = yield* journal.replayAfter(0);
         const compacted = replayed[1]?.event;
 
@@ -578,7 +725,7 @@ describe("ProviderDaemonEventJournal", () => {
     );
   });
 
-  it("prunes oversized persistent owner history when a journal is adopted", async () => {
+  it("keeps uncovered owner history beyond the configured capacity when a journal is adopted", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const firstJournal = yield* makePersistentProviderDaemonEventJournal({
@@ -596,15 +743,17 @@ describe("ProviderDaemonEventJournal", () => {
         });
         yield* adoptedJournal.startupMaintenance;
         const snapshot = yield* adoptedJournal.snapshot;
-        const replayed = yield* adoptedJournal.replayAfter(0);
+        const replayed = yield* adoptedJournal.replayPageAfter(0, 10);
 
         expect(replayed.map((record) => record.event.eventId)).toEqual([
+          EventId.make("event-daemon-1"),
+          EventId.make("event-daemon-2"),
           EventId.make("event-daemon-3"),
         ]);
         expect(snapshot).toMatchObject({
           eventCursor: 3,
-          retainedEventCount: 1,
-          oldestCursor: 3,
+          retainedEventCount: 3,
+          oldestCursor: 1,
           newestCursor: 3,
         });
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
