@@ -1333,12 +1333,14 @@ describe("ProviderCommandReactor", () => {
   });
 
   it.each([true, false])(
-    "uses only an exact completed checkpoint during restart recovery (match: %s)",
+    "preserves a running turn when startup only finds a ready checkpoint (match: %s)",
     async (matches) => {
       const harness = await createHarness({ startReactor: false });
       const threadId = ThreadId.make("thread-1");
-      const turnId = asTurnId("finished-before-restart");
-      const now = "2026-01-01T00:00:01.000Z";
+      const turnId = asTurnId("running-before-restart");
+      const checkpointTurnId = matches ? turnId : asTurnId("older-turn");
+      const checkpointAt = "2026-01-01T00:00:01.000Z";
+      const sessionAt = "2026-01-01T00:00:02.000Z";
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.session.set",
@@ -1352,52 +1354,46 @@ describe("ProviderCommandReactor", () => {
             runtimeMode: "approval-required",
             activeTurnId: turnId,
             lastError: null,
-            updatedAt: now,
+            updatedAt: sessionAt,
           },
-          createdAt: now,
+          createdAt: sessionAt,
         }),
       );
-      // Model an inherited split-consumer state: the checkpoint consumer saved
-      // completion while the chat consumer missed the terminal session event.
-      const original = harness.snapshotQuery.getThreadDetailById;
-      const detailSpy = vi
-        .spyOn(harness.snapshotQuery, "getThreadDetailById")
-        .mockImplementation((id) =>
-          original(id).pipe(
-            Effect.map(
-              Option.map((thread) => ({
-                ...thread,
-                checkpoints: [
-                  {
-                    turnId: matches ? turnId : asTurnId("older-completed-turn"),
-                    checkpointTurnCount: 1,
-                    checkpointRef: CheckpointRef.make("refs/cafe/test"),
-                    status: "ready" as const,
-                    files: [],
-                    assistantMessageId: null,
-                    completedAt: now,
-                  },
-                ],
-              })),
-            ),
-          ),
-        );
-      try {
-        await harness.startReactor();
-        await harness.drain();
-        if (matches) {
-          expect(harness.sendTurn).not.toHaveBeenCalled();
-          const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
-          expect(thread?.session?.status).toBe("ready");
-          expect(thread?.session?.activeTurnId).toBeNull();
-        } else {
-          expect(harness.sendTurn).not.toHaveBeenCalled();
-          const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
-          expect(thread?.session).toMatchObject({ status: "running", activeTurnId: turnId });
-        }
-      } finally {
-        detailSpy.mockRestore();
-      }
+      // The async Git capture can finish after newer provider activity was projected.
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("cmd-inherited-ready-checkpoint"),
+          threadId,
+          turnId: checkpointTurnId,
+          checkpointTurnCount: 1,
+          checkpointRef: CheckpointRef.make("refs/cafe/test"),
+          status: "ready",
+          files: [],
+          completedAt: checkpointAt,
+          createdAt: sessionAt,
+        }),
+      );
+      const before = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(before?.checkpoints).toEqual([
+        expect.objectContaining({ turnId: checkpointTurnId, status: "ready" }),
+      ]);
+      expect(before?.latestTurn).toMatchObject({ turnId, state: "running" });
+      expect(before?.session).toMatchObject({
+        status: "running",
+        activeTurnId: turnId,
+        updatedAt: sessionAt,
+      });
+
+      await harness.startReactor();
+      await harness.drain();
+
+      const after = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(after?.session).toEqual(before?.session);
+      expect(after?.latestTurn).toEqual(before?.latestTurn);
+      expect(after?.checkpoints).toEqual(before?.checkpoints);
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
     },
   );
 

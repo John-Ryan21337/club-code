@@ -993,13 +993,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const reconcileProjectedRunningTurnsOnStartup = Effect.fn(
-    "reconcileProjectedRunningTurnsOnStartup",
+  const reportUnresolvedRunningTurnsOnStartup = Effect.fn(
+    "reportUnresolvedRunningTurnsOnStartup",
   )(
     function* () {
-      // The ingestion worker starts in parallel with these repairs. A provider
-      // may already have finished while the projection waits for its terminal
-      // event. An absent owner cannot establish the turn's outcome.
+      // A ready Git checkpoint can come from a turn diff. Leave settlement to
+      // canonical provider delivery or guarded reconciliation of exact evidence.
       const inventory = yield* resolveProviderSessionInventory();
       if (!inventory.inventoryAvailable) {
         yield* Effect.logWarning("provider.restart-recovery.inventory-unavailable", {
@@ -1081,43 +1080,7 @@ const make = Effect.gen(function* () {
               });
               return;
             }
-            const thread = yield* resolveThread(shellThread.id);
-            if (
-              thread === undefined ||
-              thread.goal?.status === "active" ||
-              thread.session === null ||
-              thread.session.status !== "running" ||
-              thread.latestTurn?.state !== "running" ||
-              thread.session.activeTurnId !== thread.latestTurn.turnId ||
-              thread.latestTurn.turnId !== shellThread.latestTurn?.turnId
-            ) {
-              return;
-            }
-            const activeTurnId = thread.latestTurn.turnId;
-            // The independent checkpoint consumer can persist completion ahead
-            // of the chat lifecycle consumer. An older checkpoint cannot settle
-            // the active turn.
-            if (
-              !thread.checkpoints.some(
-                (checkpoint) => checkpoint.turnId === activeTurnId && checkpoint.status === "ready",
-              )
-            ) {
-              unresolvedCount += 1;
-              return;
-            }
-
-            const recoveredAt = DateTime.formatIso(yield* DateTime.now);
-            yield* setThreadSession({
-              threadId: thread.id,
-              session: {
-                ...thread.session,
-                status: "ready",
-                activeTurnId: null,
-                lastError: null,
-                updatedAt: recoveredAt,
-              },
-              createdAt: recoveredAt,
-            });
+            unresolvedCount += 1;
           }),
         { concurrency: 1, discard: true },
       );
@@ -3550,9 +3513,9 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    yield* reconcileProjectedRunningTurnsOnStartup().pipe(
+    yield* reportUnresolvedRunningTurnsOnStartup().pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("provider command reactor failed to reconcile projected running turns", {
+        Effect.logWarning("provider command reactor failed to inspect projected running turns", {
           cause: Cause.pretty(cause),
         }),
       ),
@@ -3578,10 +3541,10 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-          yield* reconcileProjectedRunningTurnsOnStartup().pipe(
+          yield* reportUnresolvedRunningTurnsOnStartup().pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning(
-                "provider command reactor failed to reconcile projected running turns on retry",
+                "provider command reactor failed to inspect projected running turns on retry",
                 {
                   attempt,
                   cause: Cause.pretty(cause),
