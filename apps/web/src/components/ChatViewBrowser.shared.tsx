@@ -36,7 +36,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
@@ -2870,12 +2870,7 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
         );
         const composer = page.elementLocator(composerForm);
         const editor = composer.getByTestId("composer-editor");
-        const traits = page.elementLocator(
-          await waitForElement(
-            () => composerForm.querySelector('[data-chat-provider-traits="true"]'),
-            "Missing reasoning traits",
-          ),
-        );
+        const traits = composer.getByRole("button", { name: /^(High|Persistent)$/ });
         const persistent = composer.getByRole("button", {
           name: "Persistent reasoning",
           exact: true,
@@ -2901,16 +2896,13 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
         await expect.element(editor).toHaveTextContent(prompt);
         await expect.element(standard).toHaveTextContent("Standard");
 
-        await persistent.click();
+        await traits.click();
+        const high = page.getByRole("menuitemradio", { name: "High (default)", exact: true });
+        await high.click();
+        await userEvent.keyboard("{Escape}");
         await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
         await expect.element(traits).toHaveTextContent("High");
-
-        await traits.click();
-        await page.getByRole("menuitemradio", { name: "Persistent", exact: true }).click();
-        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
-        await traits.click();
-        await page.getByRole("menuitemradio", { name: "High (default)", exact: true }).click();
-        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+        await expect.element(high).not.toBeInTheDocument();
         await persistent.click();
         await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
         await waitForComposerText(prompt);
