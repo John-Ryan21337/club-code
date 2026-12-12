@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import * as Schema from "effect/Schema";
 import { describe, it } from "vitest";
 import { ProviderInstanceId, ProviderItemId, ThreadId, TurnId } from "@cafecode/contracts";
@@ -36,6 +41,7 @@ import {
   isCodexPrivateAccountNotification,
   isCodexUserMessageItemType,
   isTerminalCodexChildThreadReadError,
+  makeCodexSessionRuntime,
   openCodexThread,
   readCodexExpectedActiveTurnMismatchActualTurnId,
   readCodexNotificationEmittedAtIso,
@@ -989,6 +995,136 @@ function makeThreadOpenResponse(
     },
   } as unknown as CodexRpc.ClientRequestResponsesByMethod["thread/start"];
 }
+
+it("drains bounded chat stdout before retiring a child whose stderr already closed", async () => {
+  const threadId = ThreadId.make("club-test-thread");
+  const providerThreadId = "native-test-thread";
+  const deltas = Array.from({ length: 24 }, (_, index) => `part-${index} `);
+  const finalText = deltas.join("");
+  const fixtureBinary = "codex-test-peer";
+  const thread = makeThreadOpenResponse(providerThreadId);
+  const fixture = `
+    const fs = require("node:fs");
+    const input = require("node:readline").createInterface({ input: process.stdin });
+    const write = (value) => new Promise((resolve) =>
+      process.stdout.write(JSON.stringify(value) + "\\n", resolve)
+    );
+
+    input.on("line", async (line) => {
+      const request = JSON.parse(line);
+      if (request.id === undefined) return;
+      const respond = (result) => write({ id: request.id, result });
+      if (request.method === "initialize") {
+        await respond({
+          userAgent: "codex-test-peer",
+          codexHome: process.cwd(),
+          platformFamily: process.platform === "win32" ? "windows" : "unix",
+          platformOs: process.platform,
+        });
+      } else if (request.method === "thread/start") {
+        await respond(${JSON.stringify(thread)});
+      } else if (request.method === "memory/status") {
+        await respond({ v2ConsolidatedThreads: 0, v2Ready: false });
+        fs.closeSync(2);
+        const threadId = ${JSON.stringify(providerThreadId)};
+        const turn = { id: "turn-1", status: "inProgress", items: [], error: null };
+        const notify = (method, params) => write({ method, params: { threadId, ...params } });
+        await notify("turn/started", { turn });
+        await notify("thread/realtime/sdp", { sdp: "private-fixture-sdp" });
+        for (const delta of ${JSON.stringify(deltas)}) {
+          await notify("item/agentMessage/delta", { turnId: turn.id, itemId: "assistant-1", delta });
+        }
+        const item = { type: "agentMessage", id: "assistant-1", text: ${JSON.stringify(finalText)} };
+        await notify("item/completed", { turnId: turn.id, item });
+        await notify("turn/completed", { turn: { ...turn, status: "completed", items: [item] } });
+        process.exit(0);
+      }
+    });
+  `;
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const stderrClosed = yield* Deferred.make<void>();
+      const nativeExited = yield* Deferred.make<void>();
+      const childSpawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command) || command.command !== fixtureBinary) {
+          return native.spawn(command);
+        }
+        return native
+          .spawn(
+            ChildProcess.make(process.execPath, ["-e", fixture], {
+              cwd: tmpdir(),
+              shell: false,
+            }),
+          )
+          .pipe(
+            Effect.map((child) => ({
+              ...child,
+              exitCode: child.exitCode.pipe(
+                Effect.tap(() => Deferred.succeed(nativeExited, undefined)),
+              ),
+              stderr: child.stderr.pipe(Stream.ensuring(Deferred.succeed(stderrClosed, undefined))),
+            })),
+          );
+      });
+      const runtime = yield* makeCodexSessionRuntime({
+        boundedHandoff: true,
+        binaryPath: fixtureBinary,
+        appServerCwd: tmpdir(),
+        cwd: tmpdir(),
+        threadId,
+        runtimeMode: "full-access",
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+
+      const waitingForJournal = yield* Deferred.make<void>();
+      const releaseJournal = yield* Deferred.make<void>();
+      const seenExit = yield* Deferred.make<void>();
+      const seenMethods: string[] = [];
+      const seenText: string[] = [];
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            if (event.kind === "notification" && event.method === "item/agentMessage/delta") {
+              yield* Deferred.succeed(waitingForJournal, undefined);
+              yield* Deferred.await(releaseJournal);
+              seenText.push(event.textDelta ?? "");
+            }
+            seenMethods.push(event.method);
+            if (event.method === "session/exited") yield* Deferred.succeed(seenExit, undefined);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+
+      yield* runtime.start();
+      const experimental = runtime.codexExperimental;
+      if (!experimental) return yield* Effect.die(new Error("Fixture has no Codex controls"));
+      yield* experimental({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        action: { kind: "memoryStatus" },
+      });
+      yield* Deferred.await(waitingForJournal);
+      yield* Deferred.await(stderrClosed);
+      yield* Deferred.await(nativeExited);
+      yield* Effect.sleep("25 millis");
+      assert.equal((yield* runtime.getSession).status, "running");
+
+      yield* Deferred.succeed(releaseJournal, undefined);
+      yield* Deferred.await(seenExit);
+      assert.deepEqual(seenText, deltas);
+      assert.deepEqual(seenMethods.slice(-3), [
+        "item/completed",
+        "turn/completed",
+        "session/exited",
+      ]);
+      assert.ok(seenMethods.every((method) => !method.startsWith("thread/realtime/")));
+      assert.equal((yield* runtime.getSession).status, "closed");
+      yield* runtime.close;
+    }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+  );
+});
 
 describe("buildTurnStartParams", () => {
   it("includes plan collaboration mode when requested", () => {

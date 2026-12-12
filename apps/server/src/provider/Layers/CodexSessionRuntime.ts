@@ -4992,7 +4992,7 @@ export const makeCodexSessionRuntime = (
       Effect.fail(CodexErrors.CodexAppServerRequestError.methodNotFound(method)),
     );
 
-    const chatNotificationsDrained = yield* Deferred.make<void>();
+    const chatNotificationsFinished = yield* Deferred.make<void>();
     yield* client.raw.notifications.pipe(
       // Voice signaling, lease keys, transcripts, audio, and provider errors
       // stay transient. Errors and arbitrary realtime items can contain SDP.
@@ -5018,7 +5018,7 @@ export const makeCodexSessionRuntime = (
           cause: Cause.pretty(cause),
         }),
       ),
-      Effect.tap(() => (options.boundedHandoff ? Queue.end(serverNotifications) : Effect.void)),
+      Effect.ensuring(options.boundedHandoff ? Queue.end(serverNotifications) : Effect.void),
       Effect.forkIn(runtimeScope),
     );
 
@@ -5051,6 +5051,7 @@ export const makeCodexSessionRuntime = (
           ),
         ),
       ),
+      Effect.ensuring(Deferred.succeed(chatNotificationsFinished, undefined)),
       Effect.forkIn(runtimeScope),
     );
 
@@ -5115,7 +5116,6 @@ export const makeCodexSessionRuntime = (
           );
         }),
       ),
-      Effect.tap(() => Deferred.succeed(chatNotificationsDrained, undefined)),
       Effect.forkIn(runtimeScope),
     );
 
@@ -5123,7 +5123,7 @@ export const makeCodexSessionRuntime = (
       Effect.flatMap((exitCode) =>
         // Native exit can arrive before buffered stdout. Retiring the session
         // first would interrupt the reader and discard its protected tail.
-        (options.boundedHandoff ? Deferred.await(chatNotificationsDrained) : Effect.void).pipe(
+        (options.boundedHandoff ? Deferred.await(chatNotificationsFinished) : Effect.void).pipe(
           Effect.andThen(Ref.get(closedRef)),
           Effect.flatMap((closed) => {
             if (closed) {
