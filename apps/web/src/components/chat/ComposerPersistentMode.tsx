@@ -17,8 +17,8 @@ import { getProviderModelCapabilities } from "../../providerModels";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { withComposerReasoningEffort } from "./TraitsPicker";
 
-const EFFORT_OPTION_ID = "reasoningEffort";
 const PERSISTENT_EFFORT = "persistent";
 
 export function useComposerPersistentMode({
@@ -32,17 +32,17 @@ export function useComposerPersistentMode({
   provider: ProviderDriverKind;
   providerInstanceId: ProviderInstanceId;
   model: string;
-  models: ReadonlyArray<ServerProviderModel>;
+  models: ReadonlyArray<ServerProviderModel> | null;
   modelOptions: ReadonlyArray<ProviderOptionSelection> | undefined;
   threadTarget: ScopedThreadRef | DraftId;
 }) {
   const setProviderModelOptions = useComposerDraftStore((store) => store.setProviderModelOptions);
   const descriptor = useMemo(() => {
-    if (provider !== "codex") return undefined;
+    if (provider !== "codex" || !models) return undefined;
     const effort = getProviderOptionDescriptors({
       caps: getProviderModelCapabilities(models, model, provider),
       selections: modelOptions,
-    }).find((option) => option.id === EFFORT_OPTION_ID);
+    }).find((option) => option.id === "reasoningEffort");
     return effort?.type === "select" ? effort : undefined;
   }, [model, modelOptions, models, provider]);
   const supported = descriptor?.options.some((option) => option.id === PERSISTENT_EFFORT);
@@ -86,10 +86,7 @@ export function useComposerPersistentMode({
       setProviderModelOptions(
         threadTarget,
         provider,
-        [
-          ...(modelOptions?.filter((option) => option.id !== EFFORT_OPTION_ID) ?? []),
-          { id: EFFORT_OPTION_ID, value: nextEffort },
-        ],
+        withComposerReasoningEffort(modelOptions, nextEffort),
         { instanceId: providerInstanceId, model, persistSticky: true },
       );
     },

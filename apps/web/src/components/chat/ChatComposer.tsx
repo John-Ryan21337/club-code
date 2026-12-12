@@ -1688,7 +1688,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     provider: selectedProvider,
     providerInstanceId: selectedInstanceId,
     model: selectedModel,
-    models: selectedProviderModels,
+    models: selectedProviderStatus?.driver === selectedProvider ? selectedProviderModels : null,
     modelOptions: selectedComposerModelOptions,
     threadTarget: composerDraftTarget,
   });
