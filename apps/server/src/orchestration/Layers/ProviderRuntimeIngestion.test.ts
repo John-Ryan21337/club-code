@@ -130,6 +130,11 @@ function createProviderServiceHarness(
 ) {
   const runtimeEventPubSub = Effect.runSync(PubSub.unbounded<ProviderRuntimeEvent>());
   const runtimeSessions: ProviderSession[] = [];
+  let sessionInventoryReads = 0;
+  const readSessions = Effect.sync(() => {
+    sessionInventoryReads += 1;
+    return [...runtimeSessions];
+  });
 
   const unsupported = () => Effect.die(new Error("Unsupported provider call in test")) as never;
   const service: ProviderServiceShape = {
@@ -141,9 +146,9 @@ function createProviderServiceHarness(
     respondToUserInput: () => unsupported(),
     stopSession: () => unsupported(),
     restartProviderRuntime: () => unsupported(),
-    listSessions: () => Effect.succeed([...runtimeSessions]),
+    listSessions: () => readSessions,
     listSessionsInventory: () =>
-      Effect.succeed({ available: true, sessions: [...runtimeSessions] }),
+      readSessions.pipe(Effect.map((sessions) => ({ available: true, sessions }))),
     getCapabilities: () =>
       Effect.succeed({ sessionModelSwitch: "in-session", liveSteer: "unsupported" }),
     getInstanceInfo: (instanceId) => {
@@ -200,6 +205,7 @@ function createProviderServiceHarness(
     service,
     emit,
     setSession,
+    countSessionInventoryReads: () => sessionInventoryReads,
   };
 }
 
@@ -419,6 +425,7 @@ describe("ProviderRuntimeIngestion", () => {
         Effect.runPromise(snapshotQuery.getThreadAgentConversations(input)),
       emit: provider.emit,
       setProviderSession: provider.setSession,
+      countSessionInventoryReads: provider.countSessionInventoryReads,
       receiptBus,
       run: <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient | ServerSettingsService>) =>
         harnessRuntime.runPromise(effect),
@@ -3302,6 +3309,7 @@ describe("ProviderRuntimeIngestion", () => {
     ).toMatchObject({
       implementationThreadId: "thread-implement",
     });
+    expect(harness.countSessionInventoryReads()).toBe(1);
   });
 
   it("does not mark the source proposed plan implemented for a rejected turn.started event", async () => {
@@ -5153,6 +5161,24 @@ describe("ProviderRuntimeIngestion", () => {
     expect(running.latestTurn?.startedAt).toBe(startedAt);
   });
 
+  it("projects an ordinary turn start without reading the live session inventory", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-ordinary");
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-ordinary-provider-turn-started"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      threadId: asThreadId("thread-1"),
+      turnId,
+      payload: {},
+    });
+
+    await waitForThread(harness.readModel, (entry) => entry.session?.activeTurnId === turnId);
+    expect(harness.countSessionInventoryReads()).toBe(0);
+  });
+
   it("lets Codex turn.started repair a provisional ACK active turn id", async () => {
     const harness = await createHarness();
     const provisionalTurnId = asTurnId("turn-provisional-ack");
@@ -5184,15 +5210,39 @@ describe("ProviderRuntimeIngestion", () => {
         entry.session?.status === "running" && entry.session.activeTurnId === provisionalTurnId,
     );
 
-    harness.setProviderSession({
+    const runtimeSession = {
       provider: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
       status: "running",
       runtimeMode: "approval-required",
       threadId: asThreadId("thread-1"),
       createdAt: sessionAt,
       updatedAt: startedAt,
       activeTurnId: concreteTurnId,
+    } as const;
+    harness.setProviderSession({
+      ...runtimeSession,
+      providerInstanceId: ProviderInstanceId.make("other-codex-instance"),
+    });
+    const unrelatedActivity = asEventId("evt-unrelated-provider-work");
+    harness.emit({
+      type: "item.started",
+      eventId: unrelatedActivity,
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      createdAt: startedAt,
+      threadId: asThreadId("thread-1"),
+      turnId: concreteTurnId,
+      payload: { itemType: "command_execution", status: "in_progress", title: "Command run" },
+    });
+    const stillProvisional = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some((activity) => activity.id === unrelatedActivity),
+    );
+    expect(stillProvisional.session?.activeTurnId).toBe(provisionalTurnId);
+    expect(harness.countSessionInventoryReads()).toBe(1);
+
+    harness.setProviderSession({
+      ...runtimeSession,
+      providerInstanceId: ProviderInstanceId.make("codex"),
     });
 
     harness.emit({
@@ -5215,6 +5265,7 @@ describe("ProviderRuntimeIngestion", () => {
     );
 
     expect(repaired.latestTurn?.startedAt).toBe(startedAt);
+    expect(harness.countSessionInventoryReads()).toBe(2);
   });
 
   it("repairs a stale projected Codex active turn from provider-owned active work", async () => {

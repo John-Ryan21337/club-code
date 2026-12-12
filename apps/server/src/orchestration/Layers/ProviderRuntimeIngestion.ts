@@ -3,6 +3,7 @@ import {
   ApprovalRequestId,
   type AssistantDeliveryMode,
   CommandId,
+  defaultInstanceIdForDriver,
   EventId,
   MessageId,
   type OrchestrationEvent,
@@ -2021,27 +2022,44 @@ const make = Effect.gen(function* () {
     } as const;
   });
 
-  const getExpectedProviderTurnIdForThread = Effect.fn("getExpectedProviderTurnIdForThread")(
-    function* (threadId: ThreadId) {
-      const sessions = yield* providerService.listSessions();
-      const session = sessions.find((entry) => entry.threadId === threadId);
-      return session?.activeTurnId;
-    },
-  );
-
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (threadId: ThreadId, eventTurnId: TurnId | undefined) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(threadId);
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
+  const runtimeOwnsEventTurn = Effect.fn("runtimeOwnsEventTurn")(function* (
+    event: ProviderRuntimeEvent,
+    eventTurnId: TurnId | undefined,
+    projectedSession: OrchestrationThread["session"],
+  ) {
+    if (eventTurnId === undefined) return false;
+    const defaultInstanceId = defaultInstanceIdForDriver(event.provider);
+    const instanceId =
+      event.providerInstanceId ??
+      (projectedSession?.providerName === event.provider
+        ? projectedSession.providerInstanceId
+        : undefined) ??
+      defaultInstanceId;
+    return yield* providerService.listSessionsInventory().pipe(
+      Effect.map(
+        ({ available, sessions }) =>
+          available &&
+          sessions.some(
+            (session) =>
+              session.threadId === event.threadId &&
+              session.provider === event.provider &&
+              (session.providerInstanceId ?? defaultInstanceId) === instanceId &&
+              sameId(session.activeTurnId, eventTurnId),
+          ),
+      ),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.logWarning("provider runtime ingestion could not verify live turn ownership", {
+              eventId: event.eventId,
+              eventType: event.type,
+              threadId: event.threadId,
+              projectedActiveTurnId: projectedSession?.activeTurnId ?? null,
+              eventTurnId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(false)),
+      ),
+    );
   });
 
   const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
@@ -2182,27 +2200,12 @@ const make = Effect.gen(function* () {
         conflictsWithActiveTurn &&
         eventTurnId !== undefined &&
         (event.type === "turn.started" || runtimeEventCarriesActiveTurnWork(event));
-      const providerRuntimeActiveTurnIdForConflict = conflictingEventCanRepairActiveTurn
-        ? yield* getExpectedProviderTurnIdForThread(thread.id).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider runtime ingestion could not read runtime active turn for conflicting provider event",
-                {
-                  eventId: event.eventId,
-                  eventType: event.type,
-                  threadId: thread.id,
-                  projectedActiveTurnId: activeTurnId,
-                  eventTurnId,
-                  cause: Cause.pretty(cause),
-                },
-              ).pipe(Effect.as(undefined)),
-            ),
-          )
-        : undefined;
-      const providerRuntimeOwnsConflictingTurn = sameId(
-        providerRuntimeActiveTurnIdForConflict,
-        eventTurnId,
-      );
+      // Use a fresh exact-turn check only where the live runtime needs to prove
+      // ownership. A conflict check can also authorize plan attribution for
+      // this event. Later events must establish ownership again.
+      const providerRuntimeOwnsConflictingTurn = conflictingEventCanRepairActiveTurn
+        ? yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session)
+        : false;
 
       const shouldApplyThreadLifecycle = (() => {
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
@@ -2255,9 +2258,16 @@ const make = Effect.gen(function* () {
         // history, not fresh user intent.
         interruptedGoalThreadIds.delete(thread.id);
       }
+      const pendingSourcePlan =
+        event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId !== undefined
+          ? yield* getSourceProposedPlanReferenceForPendingTurnStart(thread.id)
+          : null;
       const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" && shouldApplyThreadLifecycle
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(thread.id, eventTurnId)
+        pendingSourcePlan !== null &&
+        (conflictingEventCanRepairActiveTurn
+          ? providerRuntimeOwnsConflictingTurn
+          : yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session))
+          ? pendingSourcePlan
           : null;
       const sessionRelevantThreadState =
         event.type === "thread.state.changed" &&
