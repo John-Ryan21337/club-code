@@ -185,6 +185,7 @@ function codexEffortOverride(
     catalog,
     "high",
   );
+  if (explicit === null) return null;
   if (explicit && !isCodexCliDefaultReasoningEffort(explicit)) {
     return explicit;
   }
@@ -3435,7 +3436,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ...(input.modelSelection?.instanceId === boundInstanceId
           ? { model: input.modelSelection.model }
           : {}),
-        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(reasoningEffort !== undefined ? { effort: reasoningEffort } : {}),
         serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),

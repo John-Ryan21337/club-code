@@ -435,6 +435,9 @@ export function buildCodexAppServerArgs(
   ];
 }
 
+// Null explicitly leaves reasoning effort to the native provider.
+type CodexReasoningEffortOverride = EffectCodexSchema.V2TurnStartParams__ReasoningEffort | null;
+
 export interface CodexSessionRuntimeOptions {
   readonly boundedHandoff?: boolean;
   readonly customInstructions?: string | undefined;
@@ -452,7 +455,7 @@ export interface CodexSessionRuntimeOptions {
   readonly codexSubagentThreadLimit?: number | undefined;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly resumeCursor?: CodexResumeCursor;
   // Per-provider-instance override for `model_auto_compact_token_limit`.
@@ -473,7 +476,7 @@ export interface CodexSessionRuntimeSendTurnInput {
   }>;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly interactionMode?: ProviderInteractionMode;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
 }
@@ -1025,7 +1028,7 @@ function buildThreadStartParams(input: {
   readonly runtimeMode: RuntimeMode;
   readonly model: string | undefined;
   readonly serviceTier: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly modelContextWindow?: number | undefined;
   readonly autoCompactTokenLimit?: number | undefined;
@@ -1121,7 +1124,7 @@ function runtimeModeToTurnSandboxPolicy(
 function buildCodexCollaborationMode(input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly effort: CodexReasoningEffortOverride | undefined;
 }): EffectCodexSchema.V2TurnStartParams__CollaborationMode | undefined {
   if (input.interactionMode === undefined) {
     return undefined;
@@ -1137,7 +1140,7 @@ function buildCodexCollaborationMode(input: {
     mode,
     settings: {
       model,
-      reasoning_effort: input.effort ?? "medium",
+      reasoning_effort: input.effort === undefined ? "medium" : input.effort,
       developer_instructions:
         mode === "plan"
           ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
@@ -1157,7 +1160,7 @@ export function buildTurnStartParams(input: {
   }>;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly interactionMode?: ProviderInteractionMode;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
 }): Effect.Effect<
@@ -1179,7 +1182,7 @@ export function buildTurnStartParams(input: {
   const collaborationMode = buildCodexCollaborationMode({
     ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
     ...(input.model ? { model: input.model } : {}),
-    ...(input.effort ? { effort: input.effort } : {}),
+    effort: input.effort,
   });
   const runtimeWorkspaceRoots = input.cwd
     ? buildRuntimeWorkspaceRoots({
@@ -1842,7 +1845,7 @@ export const openCodexThread = (input: {
   readonly cwd: string;
   readonly requestedModel: string | undefined;
   readonly serviceTier: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly resumeThreadId: string | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly modelContextWindow?: number | undefined;
@@ -5339,7 +5342,7 @@ export const makeCodexSessionRuntime = (
             ...(input.attachments ? { attachments: input.attachments } : {}),
             ...(normalizedModel ? { model: normalizedModel } : {}),
             ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-            ...(input.effort ? { effort: input.effort } : {}),
+            effort: input.effort,
             ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
             additionalDirectories: effectiveAdditionalDirectories,
           });
@@ -5364,7 +5367,7 @@ export const makeCodexSessionRuntime = (
             promptByteLength: Buffer.byteLength(input.input ?? "", "utf8"),
             attachmentCount: input.attachments?.length ?? 0,
             model: normalizedModel,
-            effort: input.effort,
+            effort: input.effort ?? undefined,
             interactionMode: input.interactionMode,
             serviceTier: input.serviceTier,
             additionalDirectoryCount: effectiveAdditionalDirectories.length,

@@ -23,11 +23,12 @@ it("uses only supported concrete fallbacks for a rejected Persistent selection",
     { choices: [low, { ...medium, isDefault: true }], currentValue: "low", expected: "medium" },
     { choices: [cliDefault, low, medium], currentValue: "medium", expected: "medium" },
     { choices: [cliDefault, low, medium], currentValue: "xhigh", expected: "low" },
-    { choices: [cliDefault], currentValue: "cliDefault", expected: undefined },
+    { choices: [cliDefault], currentValue: "cliDefault", expected: null },
+    { choices: [], currentValue: "cliDefault", expected: undefined },
   ] satisfies Array<{
     choices: ProviderOptionChoice[];
     currentValue: string;
-    expected: string | undefined;
+    expected: string | null | undefined;
   }>) {
     const model = "gpt-6.3-astra";
     const catalog = {

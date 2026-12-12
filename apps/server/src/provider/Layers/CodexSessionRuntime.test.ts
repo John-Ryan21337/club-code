@@ -2787,3 +2787,56 @@ describe("Codex private account notifications", () => {
     );
   });
 });
+
+it("leaves reasoning effort to the native default in thread and turn requests", async () => {
+  const providerThreadId = "native-default-effort-thread";
+  const fixtureBinary = "codex-default-effort-peer";
+  const fixture = `
+    const input = require("node:readline").createInterface({ input: process.stdin });
+    input.on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) return;
+      const write = (message) => process.stdout.write(JSON.stringify({ id, ...message }) + "\\n");
+      const reject = (message) => write({ error: { code: -32602, message } });
+      if (method === "initialize") {
+        write({ result: { userAgent: "fixture", codexHome: process.cwd(),
+          platformFamily: process.platform === "win32" ? "windows" : "unix", platformOs: process.platform } });
+      } else if (method === "thread/start") {
+        if (Object.hasOwn(params.config, "model_reasoning_effort")) return reject("unexpected thread effort");
+        write({ result: ${JSON.stringify(makeThreadOpenResponse(providerThreadId))} });
+      } else if (method === "turn/start") {
+        if (Object.hasOwn(params, "effort") || params.collaborationMode?.settings.reasoning_effort !== null) {
+          return reject("unexpected turn effort");
+        }
+        write({ result: { turn: { id: "native-default-effort-turn", status: "inProgress", items: [], error: null } } });
+      }
+    });
+  `;
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const childSpawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && command.command === fixtureBinary
+          ? native.spawn(ChildProcess.make(process.execPath, ["-e", fixture], { shell: false }))
+          : native.spawn(command),
+      );
+      const runtime = yield* makeCodexSessionRuntime({
+        binaryPath: fixtureBinary,
+        appServerCwd: tmpdir(),
+        cwd: tmpdir(),
+        threadId: ThreadId.make("native-default-effort"),
+        runtimeMode: "full-access",
+        effort: null,
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+      yield* runtime.start();
+      const result = yield* runtime.sendTurn({
+        input: "Use native reasoning defaults.",
+        effort: null,
+        interactionMode: "default",
+      });
+      assert.equal(result.turnId, "native-default-effort-turn");
+      yield* runtime.close;
+    }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+  );
+});

@@ -274,6 +274,13 @@ function makeCodexHandle(input: { stderr?: string; exitCode?: number }) {
   });
 }
 
+const nativeAstraEffortChoices = {
+  supported: { id: "persistent", label: "Persistent" },
+  custom: { id: "persistent", label: "Persistent" },
+  "high-only": { id: "high", label: "High" },
+  "default-only": { id: "cliDefault", label: "CLI Default" },
+};
+
 function withFakeCodexSpawner<A, E, R>(
   input: {
     output: string;
@@ -292,7 +299,7 @@ function withFakeCodexSpawner<A, E, R>(
     stdinMustNotContain?: string;
     allowPaidUsage?: boolean;
     nativeFast?: boolean;
-    nativePersistent?: "supported" | "custom" | "high-only";
+    nativePersistent?: keyof typeof nativeAstraEffortChoices;
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -405,10 +412,7 @@ function withFakeCodexSpawner<A, E, R>(
                           id: "reasoningEffort",
                           type: "select",
                           label: "Reasoning",
-                          options:
-                            input.nativePersistent === "high-only"
-                              ? [{ id: "high", label: "High" }]
-                              : [{ id: "persistent", label: "Persistent" }],
+                          options: [nativeAstraEffortChoices[input.nativePersistent]],
                         },
                       ],
                     }),
@@ -588,7 +592,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
     },
     { model: "gpt-5.4", instance: "codex", native: "supported", ossMode: false, effort: "low" },
     {
-      model: "gpt-6.3-astra",
+      model: "gpt-5.4",
       instance: "codex-other",
       native: "supported",
       ossMode: false,
@@ -605,6 +609,13 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
     {
       model: "gpt-6.3-astra",
       instance: "codex",
+      native: "default-only",
+      ossMode: false,
+      effort: null,
+    },
+    {
+      model: "gpt-6.3-astra",
+      instance: "codex",
       native: "supported",
       ossMode: true,
       effort: "low",
@@ -617,8 +628,12 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           output: JSON.stringify({ subject: "Generate commit message", body: "" }),
           nativePersistent: native,
           ossMode,
+          allowPaidUsage: instance !== "codex",
+          nativeFast: true,
           forbidFastServiceTier: true,
-          requireReasoningEffort: effort,
+          ...(effort === null
+            ? { forbidReasoningEffort: true }
+            : { requireReasoningEffort: effort }),
         },
         (textGeneration) =>
           textGeneration.generateCommitMessage({

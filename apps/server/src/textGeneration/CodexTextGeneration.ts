@@ -203,7 +203,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     const outputPath = yield* writeTempFile(operation, "codex-output", "");
 
     const runCodexCommand = Effect.fn("runCodexJson.runCodexCommand")(function* () {
-      const requestedTier = codexRequestedServiceTier(modelSelection);
+      const requestedTier = codexRequestedServiceTier(modelSelection, instanceId);
       const requestedEffort = codexRequestedReasoningEffort(modelSelection, instanceId);
       const needsPersistentCatalog = !codexConfig.ossMode && requestedEffort === "persistent";
       const nativeCatalog =
@@ -217,14 +217,13 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const effortCatalog =
         nativeCatalog ??
         (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
-      const reasoningEffort =
-        resolveCodexReasoningEffort(
-          requestedEffort,
-          modelSelection.model,
-          codexConfig,
-          effortCatalog,
-          CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT,
-        ) ?? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT;
+      const reasoningEffort = resolveCodexReasoningEffort(
+        requestedEffort,
+        modelSelection.model,
+        codexConfig,
+        effortCatalog,
+        CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT,
+      );
       const command = ChildProcess.make(
         codexConfig.binaryPath || "codex",
         [
@@ -241,8 +240,12 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "read-only",
           "--model",
           modelSelection.model,
-          "--config",
-          `model_reasoning_effort="${reasoningEffort}"`,
+          ...(reasoningEffort === null
+            ? []
+            : [
+                "--config",
+                `model_reasoning_effort="${reasoningEffort ?? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT}"`,
+              ]),
           // Codex Fast (`service_tier="fast"`) is a paid route; honor the
           // selection only when the instance's `allowPaidUsage` setting is on.
           ...(useFastMode ? ["--config", `service_tier="fast"`] : []),
