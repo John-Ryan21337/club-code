@@ -64,6 +64,7 @@ import { makeProviderServiceLive } from "./ProviderService.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { reconcileStoppedRuntimeSessions } from "../../persistence/RuntimeSessionReconciliation.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
 import type { ProviderSessionRuntimeRepositoryError } from "../../persistence/Errors.ts";
 import { ProviderSessionRuntimeRepository } from "../../persistence/Services/ProviderSessionRuntime.ts";
@@ -350,7 +351,7 @@ function makeProviderServiceLayer() {
       Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
     ),
     directoryLayer,
-
+    SqlitePersistenceMemory,
     runtimeRepositoryLayer,
     NodeServices.layer,
   ).pipe(
@@ -2577,6 +2578,65 @@ const fanout = makeProviderServiceLayer();
 fanout.layer("ProviderServiceLive fanout", (it) => {
   beforeEach(fanout.reset);
 
+  it.effect("keeps a pending successor through an old bare exit and a reaper sweep", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const sql = yield* SqlClient.SqlClient;
+      const repository = yield* ProviderSessionRuntimeRepository;
+      const threadId = asThreadId("successor-awaiting-native-id");
+      const requestedAt = "2026-01-01T00:00:00.000Z";
+      yield* provider.startSession(threadId, {
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "approval-required",
+      });
+      yield* sql`INSERT INTO projection_thread_sessions(thread_id, status, provider_name, updated_at)
+        VALUES (${threadId}, 'starting', 'codex', ${requestedAt})`;
+      yield* sql`INSERT INTO projection_turns(thread_id, state, pending_message_id, requested_at, checkpoint_files_json)
+        VALUES (${threadId}, 'pending', 'pending-successor', ${requestedAt}, '[]')`;
+      const started = yield* Deferred.make<void>();
+      const ack = yield* Deferred.make<void>();
+      const turnId = asTurnId("new-turn");
+      fanout.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(ack)),
+          Effect.as({ threadId, turnId }),
+        ),
+      );
+      const sending = yield* provider.sendTurn({ threadId, input: "new" }).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const consumer = yield* provider.streamEvents.pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* advanceTestClock(50);
+      fanout.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("old-bare-exit"),
+        provider: CODEX_DRIVER,
+        createdAt: "2026-01-01T00:00:10.000Z",
+        threadId,
+        payload: {},
+      });
+      yield* Fiber.join(consumer);
+      yield* reconcileStoppedRuntimeSessions;
+      const [session] =
+        yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id = ${threadId}`;
+      const [pending] =
+        yield* sql`SELECT state FROM projection_turns WHERE thread_id = ${threadId}`;
+      assert.equal(session?.status, "starting");
+      assert.equal(pending?.state, "pending");
+      assert.notEqual(
+        Option.getOrThrow(yield* repository.getByThreadId({ threadId })).status,
+        "stopped",
+      );
+      yield* Deferred.succeed(ack, undefined);
+      assert.equal((yield* Fiber.join(sending)).turnId, turnId);
+    }),
+  );
+
   it.effect("persists stopped runtime state when the active adapter turn exits", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
@@ -2642,7 +2702,10 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
           },
           { name: "missing-binding", missing: true },
           { name: "legacy-owner", instance: null, applied: true },
-          { name: "untagged-idle", idle: true, applied: true },
+          { name: "untagged-idle", idle: true, applied: eventType !== "session.exited" },
+          ...(eventType === "session.exited"
+            ? [{ name: "stale-during-start", idle: true, eventTurnId: staleTurnId }]
+            : []),
         ];
         const consumer = yield* provider.streamEvents.pipe(
           Stream.take(fixtures.length),
@@ -2680,7 +2743,7 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
               provider: CODEX_DRIVER,
               createdAt: eventTime,
               threadId,
-              ...(fixture.name === "untagged-active" || fixture.idle
+              ...(fixture.name === "untagged-active" || fixture.name === "untagged-idle"
                 ? {}
                 : { turnId: fixture.eventTurnId ?? currentTurnId }),
               ...(eventType === "turn.completed" ? { payload: { state: "completed" } } : {}),

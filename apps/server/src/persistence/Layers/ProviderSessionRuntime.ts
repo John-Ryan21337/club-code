@@ -123,9 +123,14 @@ const makeProviderSessionRuntimeRepository = Effect.gen(function* () {
         WHERE thread_id = ${runtime.threadId}
           AND provider_name = ${runtime.providerName}
           AND COALESCE(provider_instance_id, ${runtime.legacyProviderInstanceId}) = ${runtime.providerInstanceId}
+          -- A null turn can belong to a live successor awaiting turn/start.
+          -- A provider exit must match the active ID before the reaper can
+          -- trust a stopped binding. Ambiguous exits still reach ingestion
+          -- for inventory checks. Some drivers deliver resume cursors with
+          -- turn completions even when there was no active turn notification.
           AND (
-            (${existingActiveTurn}) IS NULL
-            OR (${existingActiveTurn}) = ${runtime.eventTurnId}
+            (${existingActiveTurn}) = ${runtime.eventTurnId}
+            OR (${runtime.status} <> 'stopped' AND (${existingActiveTurn}) IS NULL)
           )
         RETURNING thread_id AS "threadId"
       `,
