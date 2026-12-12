@@ -372,12 +372,21 @@ function createRuntimeLayerDiagnosticsResult(): ServerRuntimeLayerDiagnosticsRes
         },
       ],
       providerRuntimeIngestion: {
-        cursor: 10,
-        daemonEventCursor: 10,
-        lag: 0,
+        cursor: 1,
+        daemonEventCursor: 4,
+        lag: 3,
         updatedAt: "2036-04-07T00:00:00.000Z",
         lastDaemonEventAt: "2036-04-07T00:00:00.000Z",
-        status: "online",
+        progress: {
+          state: "stalled",
+          pendingWithoutProgressMs: 15_000,
+          retryCount: 2,
+          suspectedGapCount: 1,
+          successfulRecoveryCount: 0,
+          inconclusiveRecoveryCount: 1,
+        },
+        behindRetainedWindow: true,
+        status: "offline",
       },
       staleStateFlags: [],
     },
@@ -414,6 +423,18 @@ function createRuntimeLayerDiagnosticsResult(): ServerRuntimeLayerDiagnosticsRes
       activeStreamCount: 0,
       retainedEventCount: 2,
       eventCursor: 4,
+      journalRetention: {
+        pressure: "at-limit",
+        retainedBytes: 900,
+        rowLimit: 2,
+        byteLimit: 1_000,
+        protectedEventCount: 2,
+        oldestUnacknowledgedAt: "2036-04-07T00:00:00.000Z",
+        pendingPublishCount: 0,
+        acknowledgedPrunedCount: 1,
+        disposablePrunedCount: 1,
+        historicallyCompactedCount: 0,
+      },
       leaseCount: 0,
       commandCount: 1,
       runningCommandCount: 0,
@@ -3021,6 +3042,8 @@ describe("settings panels", () => {
     await expect
       .element(page.getByRole("heading", { name: "Provider Supervisor", exact: true }))
       .toBeInTheDocument();
+    await expect.element(page.getByText("Stalled · 3", { exact: true })).toBeInTheDocument();
+    await expect.element(page.getByText("At limit", { exact: true })).toBeInTheDocument();
     await expect.element(page.getByText("not-configured", { exact: true })).toBeInTheDocument();
     await expect
       .element(

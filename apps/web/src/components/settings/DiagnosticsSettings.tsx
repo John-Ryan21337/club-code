@@ -59,6 +59,16 @@ function formatDuration(value: number): string {
   return `${(value / 1_000).toFixed(value >= 10_000 ? 1 : 2)} s`;
 }
 
+function formatProviderIngestLag(
+  ingestion: ServerRuntimeLayerDiagnosticsResult["orchestrator"]["providerRuntimeIngestion"],
+): string {
+  const lag = formatCount(ingestion.lag);
+  if (ingestion.progress?.state === "unavailable") return "Unavailable";
+  if (ingestion.progress?.state === "stalled") return `Stalled · ${lag}`;
+  if (ingestion.behindRetainedWindow) return `Behind journal · ${lag}`;
+  return lag;
+}
+
 function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
   const units = ["KB", "MB", "GB"] as const;
@@ -1485,6 +1495,9 @@ export function DiagnosticsSettingsPanel() {
   const trackedRuntimeMemory = runtimeData ? summarizeRuntimeMemory(runtimeData.subprocesses) : 0;
   const trackedRuntimeCpu = runtimeData ? summarizeRuntimeCpu(runtimeData.subprocesses) : 0;
   const providerPipeline = runtimeData?.providerPipeline;
+  const ingestion = runtimeData?.orchestrator.providerRuntimeIngestion;
+  const ingestionProgress = ingestion?.progress;
+  const journalRetention = runtimeData?.providerDaemon.journalRetention;
 
   return (
     <SettingsPageContainer>
@@ -1573,17 +1586,22 @@ export function DiagnosticsSettingsPanel() {
           />
           <StatBlock
             label="Provider Ingest Lag"
-            value={
-              runtimeData
-                ? formatCount(runtimeData.orchestrator.providerRuntimeIngestion.lag)
-                : "..."
-            }
-            tone={
-              runtimeData
-                ? runtimeLayerStatusTone(runtimeData.orchestrator.providerRuntimeIngestion.status)
-                : "default"
-            }
-            tooltip="Provider daemon runtime events not yet ingested by the backend. If this grows while the provider daemon has recent events, the provider can be alive while chat projection appears stale."
+            value={ingestion ? formatProviderIngestLag(ingestion) : "..."}
+            tone={ingestion ? runtimeLayerStatusTone(ingestion.status) : "default"}
+            tooltip={[
+              "Distance between the daemon journal head and the last cursor the backend processed.",
+              ingestion?.behindRetainedWindow
+                ? "The backend cursor is behind the retained journal window."
+                : null,
+              ingestionProgress?.pendingWithoutProgressMs != null
+                ? `Pending for about ${formatDuration(ingestionProgress.pendingWithoutProgressMs)} without progress.`
+                : null,
+              ingestionProgress
+                ? `Since backend start, retries (${formatCount(ingestionProgress.retryCount)}), suspected gaps (${formatCount(ingestionProgress.suspectedGapCount)}), successful recoveries (${formatCount(ingestionProgress.successfulRecoveryCount)}), and inconclusive recoveries (${formatCount(ingestionProgress.inconclusiveRecoveryCount)}).`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" ")}
           />
           <StatBlock
             label="Queue"
@@ -1680,7 +1698,27 @@ export function DiagnosticsSettingsPanel() {
         <StatsGrid>
           <StatBlock
             label="Events"
-            value={runtimeData ? formatCount(runtimeData.providerDaemon.retainedEventCount) : "..."}
+            value={
+              journalRetention?.pressure === "at-limit"
+                ? "At limit"
+                : journalRetention?.pressure === "near-limit"
+                  ? "Near limit"
+                  : runtimeData
+                    ? formatCount(runtimeData.providerDaemon.retainedEventCount)
+                    : "..."
+            }
+            tone={
+              journalRetention?.pressure === "at-limit"
+                ? "danger"
+                : journalRetention?.pressure === "near-limit"
+                  ? "warning"
+                  : "default"
+            }
+            tooltip={
+              runtimeData && journalRetention
+                ? `${formatCount(runtimeData.providerDaemon.retainedEventCount)} of ${formatCount(journalRetention.rowLimit)} journal events and ${formatBytes(journalRetention.retainedBytes)} of ${formatBytes(journalRetention.byteLimit)} used. ${formatCount(journalRetention.protectedEventCount)} protected events and ${formatCount(journalRetention.pendingPublishCount)} pending publishes. Removed ${formatCount(journalRetention.acknowledgedPrunedCount)} acknowledged events and ${formatCount(journalRetention.disposablePrunedCount)} disposable events.`
+                : "Events currently retained in the provider daemon journal."
+            }
           />
           <StatBlock
             label="Cursor"

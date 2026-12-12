@@ -41,7 +41,10 @@ import { ProjectionStateRepository } from "../persistence/Services/ProjectionSta
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR } from "../providerDaemon/ProviderDaemonRuntimeCursor.ts";
-import { readProviderRuntimeIngestionCursor } from "../providerDaemon/ProviderRuntimeIngestionProgress.ts";
+import {
+  readProviderRuntimeIngestionCursor,
+  readProviderRuntimeIngestionProgress,
+} from "../providerDaemon/ProviderRuntimeIngestionProgress.ts";
 import {
   isDiagnosticsQueryProcess,
   sanitizeProcessCommand,
@@ -329,6 +332,19 @@ function runtimeEventSummaries(
   }));
 }
 
+function journalRetentionPressure(
+  retainedEventCount: number,
+  retention: NonNullable<ProviderDaemonHealthType["journalRetention"]>,
+): NonNullable<ServerProviderDaemonDiagnostics["journalRetention"]>["pressure"] {
+  const fractionUsed = Math.max(
+    retention.rowLimit > 0 ? retainedEventCount / retention.rowLimit : 0,
+    retention.byteLimit > 0 ? retention.retainedBytes / retention.byteLimit : 0,
+  );
+  if (fractionUsed >= 1) return "at-limit";
+  if (fractionUsed >= 0.8) return "near-limit";
+  return "normal";
+}
+
 export function mapProviderDaemonHealth(input: {
   readonly health: ProviderDaemonHealthType | null;
   readonly configured: boolean;
@@ -337,6 +353,20 @@ export function mapProviderDaemonHealth(input: {
   readonly error: string | null;
 }): ServerProviderDaemonDiagnostics {
   const health = input.health;
+  const retention = health?.journalRetention;
+  const retainedEventCount = health?.retainedEventCount ?? 0;
+  const journalRetention = retention && {
+    pressure: journalRetentionPressure(retainedEventCount, retention),
+    retainedBytes: retention.retainedBytes,
+    rowLimit: retention.rowLimit,
+    byteLimit: retention.byteLimit,
+    protectedEventCount: retention.protectedEventCount,
+    oldestUnacknowledgedAt: retention.oldestUnacknowledgedAt,
+    pendingPublishCount: retention.pendingPublishCount,
+    acknowledgedPrunedCount: retention.acknowledgedPrunedCount,
+    disposablePrunedCount: retention.disposablePrunedCount,
+    historicallyCompactedCount: retention.historicallyCompactedCount,
+  };
   return {
     available: input.configured,
     reachable: input.reachable,
@@ -349,8 +379,9 @@ export function mapProviderDaemonHealth(input: {
     startedAt: health?.startedAt ?? null,
     activeSessionCount: health?.activeSessionCount ?? 0,
     activeStreamCount: health?.activeStreamCount ?? 0,
-    retainedEventCount: health?.retainedEventCount ?? 0,
+    retainedEventCount,
     eventCursor: health?.eventCursor ?? 0,
+    ...(journalRetention === undefined ? {} : { journalRetention }),
     leaseCount: health?.leaseCount ?? 0,
     commandCount: health?.commandCount ?? 0,
     runningCommandCount: health?.runningCommandCount ?? 0,
@@ -483,6 +514,9 @@ function statusForProviderRuntimeIngestionLag(lag: number): ServerRuntimeLayerSt
 export function buildProviderRuntimeIngestionDiagnostics(input: {
   readonly daemonEventCursor: number;
   readonly liveIngestionCursor?: number;
+  readonly daemonHeadAvailable: boolean;
+  readonly oldestEventCursor?: number | null | undefined;
+  readonly nowMs?: number;
   readonly lastDaemonEventAt: string | null;
   readonly projectorCursors: ReadonlyArray<
     Pick<ServerOrchestratorProjectorCursor, "projector" | "cursor" | "updatedAt">
@@ -501,6 +535,19 @@ export function buildProviderRuntimeIngestionDiagnostics(input: {
     Number.isFinite(input.liveIngestionCursor) ? Math.trunc(input.liveIngestionCursor ?? 0) : 0,
   );
   const lag = Math.max(0, daemonEventCursor - ingestionCursor);
+  const newestEventAt = input.lastDaemonEventAt === null ? NaN : Date.parse(input.lastDaemonEventAt);
+  const progress = readProviderRuntimeIngestionProgress({
+    cursor: ingestionCursor,
+    lag: input.daemonHeadAvailable ? lag : null,
+    newestEventAgeMs: Number.isFinite(newestEventAt)
+      ? Math.max(0, (input.nowMs ?? Date.now()) - newestEventAt)
+      : null,
+  });
+  const oldestEventCursor = input.oldestEventCursor;
+  const behindRetainedWindow =
+    input.daemonHeadAvailable && oldestEventCursor !== undefined
+      ? lag > 0 && (oldestEventCursor === null || ingestionCursor < oldestEventCursor - 1)
+      : undefined;
 
   return {
     cursor: ingestionCursor,
@@ -508,7 +555,14 @@ export function buildProviderRuntimeIngestionDiagnostics(input: {
     lag,
     updatedAt: cursor?.updatedAt ?? null,
     lastDaemonEventAt: input.lastDaemonEventAt,
-    status: statusForProviderRuntimeIngestionLag(lag),
+    status:
+      progress.state === "unavailable"
+        ? "unknown"
+        : progress.state === "stalled"
+          ? "offline"
+          : statusForProviderRuntimeIngestionLag(lag),
+    progress,
+    ...(behindRetainedWindow === undefined ? {} : { behindRetainedWindow }),
   };
 }
 
@@ -934,10 +988,9 @@ export const make = Effect.fn("makeRuntimeLayerDiagnostics")(function* () {
         daemonReachable: daemonHealth.reachable,
       });
       const providerRuntimeIngestion = buildProviderRuntimeIngestionDiagnostics({
-        daemonEventCursor:
-          daemonHealth.health?.newestEventCursor ??
-          daemonHealth.health?.eventCursor ??
-          providerDaemon.eventCursor,
+        daemonEventCursor: providerDaemon.eventCursor,
+        daemonHeadAvailable: daemonHealth.health !== null,
+        oldestEventCursor: daemonHealth.health?.oldestEventCursor,
         liveIngestionCursor: readProviderRuntimeIngestionCursor(),
         lastDaemonEventAt: daemonHealth.health?.runtimeEvents?.lastEventAt ?? null,
         projectorCursors,
