@@ -31,7 +31,7 @@ export default mergeConfig(
       ],
     },
     test: {
-      include: ["src/components/**/*.browser.tsx"],
+      include: ["src/components/**/*.browser.tsx", "src/remotePilot/**/*.browser.ts"],
       browser: {
         enabled: true,
         provider: playwright(),
