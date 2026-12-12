@@ -85,6 +85,7 @@ const makeHarness = Effect.gen(function* () {
     name: string,
     options?: {
       readonly fragment?: string;
+      readonly finalText?: string;
       readonly completed?: boolean;
       readonly approval?: boolean;
     },
@@ -187,10 +188,11 @@ const makeHarness = Effect.gen(function* () {
     }
 
     const binding = { threadId, turnId, provider: PROVIDER, providerInstanceId: INSTANCE };
+    const finalText = options?.finalText ?? EXACT;
     const native = {
       threadId: `native-${name}`,
       turnId,
-      item: { id: itemId, phase: "final_answer", type: "agentMessage", text: EXACT },
+      item: { id: itemId, phase: "final_answer", type: "agentMessage", text: finalText },
     };
     const answer: ProviderRuntimeEvent = {
       ...binding,
@@ -199,7 +201,12 @@ const makeHarness = Effect.gen(function* () {
       itemId,
       createdAt: FINAL,
       raw: { source: "codex.app-server.notification", method: "item/completed", payload: native },
-      payload: { itemType: "assistant_message", status: "completed", detail: EXACT, data: native },
+      payload: {
+        itemType: "assistant_message",
+        status: "completed",
+        detail: finalText,
+        data: native,
+      },
     };
     yield* appendRetained("provider-supervisor", answer);
     yield* appendRetained("provider-daemon", answer);
@@ -285,6 +292,40 @@ describe("historical retained provider recovery", () => {
           before.commandReadModelSequence,
         );
       }).pipe(Effect.provide(testLayer(() => sessions))),
+    );
+  });
+
+  it("restores the exact answer before settling a terminal with oversized legacy envelopes", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const finalText = `  first\n${"missing ".repeat(50 * 1024)}\nlast  `;
+        const fixture = yield* harness.seed("large-inherited-answer", {
+          fragment: FRAGMENT,
+          finalText,
+        });
+        const sql = yield* SqlClient.SqlClient;
+        const before = yield* sql<{ bytes: number }>`
+          SELECT octet_length(event_json) AS bytes FROM provider_daemon_events
+          WHERE event_json LIKE '%large-inherited-answer-answer-completion%'
+          ORDER BY owner_key`;
+        expect(before).toHaveLength(2);
+        expect(before.every(({ bytes }) => bytes > 1024 * 1024)).toBe(true);
+
+        yield* harness.sweep;
+        const thread = yield* fixture.read;
+        const message = thread.messages.find((entry) => entry.id === fixture.messageId);
+        expect(message?.text.length).toBe(finalText.length);
+        expect(message?.text === finalText).toBe(true);
+        expect(message?.streaming).toBe(false);
+        expect(thread.latestTurn).toMatchObject({ turnId: fixture.turnId, state: "completed" });
+        expect(
+          yield* sql<{ bytes: number }>`
+          SELECT octet_length(event_json) AS bytes FROM provider_daemon_events
+          WHERE event_json LIKE '%large-inherited-answer-answer-completion%'
+          ORDER BY owner_key`,
+        ).toEqual(before);
+      }).pipe(Effect.provide(testLayer())),
     );
   });
 });

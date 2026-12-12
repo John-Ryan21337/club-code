@@ -5,12 +5,17 @@ import {
   type ThreadId,
   type TurnId,
 } from "@cafecode/contracts";
-import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
-import { ASSISTANT_COMPLETION_MAX_BYTES } from "@cafecode/shared/providerRuntimeEventCompaction";
+import { PROVIDER_PIPELINE_POLICY, utf8ByteLength } from "@cafecode/shared/providerPipelinePolicy";
+import {
+  ASSISTANT_COMPLETION_MAX_BYTES,
+  compactProviderRuntimeEvent,
+  isProviderAssistantCompletion,
+} from "@cafecode/shared/providerRuntimeEventCompaction";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import { attachOversizedJournalProof, projectOversizedJournalRow } from "./EventJournalLargeRow.ts";
 
 export interface LegacyProviderTurnTarget {
   readonly threadId: ThreadId;
@@ -56,8 +61,15 @@ export const LEGACY_PROVIDER_EVIDENCE_FALLBACK_BATCH_SIZE = Math.floor(
   MAX_BATCH_BYTES / MAX_TURN_BYTES,
 );
 const MAX_ITEMS_PER_TURN = 64;
+// Legacy Codex envelopes kept three copies of the answer. Read them through
+// the journal's exact SQL projector while leaving the original row in place.
+const MAX_LEGACY_ENVELOPE_BYTES = 4 * ASSISTANT_COMPLETION_MAX_BYTES;
+const MAX_LEGACY_TURN_BYTES = 2 * MAX_LEGACY_ENVELOPE_BYTES;
+const MAX_LEGACY_BATCH_BYTES = LEGACY_PROVIDER_EVIDENCE_FALLBACK_BATCH_SIZE * MAX_LEGACY_TURN_BYTES;
 
-const decodeEvent = Schema.decodeUnknownExit(Schema.fromJsonString(ProviderRuntimeEvent));
+const eventJsonSchema = Schema.fromJsonString(ProviderRuntimeEvent);
+const decodeEvent = Schema.decodeUnknownExit(eventJsonSchema);
+const encodeEvent = Schema.encodeSync(eventJsonSchema);
 
 function targetKey(threadId: string, turnId: string, provider: string, instanceId: string): string {
   return JSON.stringify([threadId, turnId, provider, instanceId]);
@@ -88,6 +100,10 @@ function readJournalPage(
       ? "provider_projection_failures"
       : "provider_daemon_events",
   );
+  const maxCandidateBytes =
+    owner === "provider-projection-failure"
+      ? ASSISTANT_COMPLETION_MAX_BYTES
+      : MAX_LEGACY_ENVELOPE_BYTES;
   return sql<JournalPageRow>`
     WITH page AS MATERIALIZED (
       SELECT cursor
@@ -98,7 +114,7 @@ function readJournalPage(
     ),
     candidates AS MATERIALIZED (
       SELECT page.cursor, octet_length(journal.event_json) AS "encodedBytes",
-        CASE WHEN octet_length(journal.event_json) <= ${ASSISTANT_COMPLETION_MAX_BYTES} THEN
+        CASE WHEN octet_length(journal.event_json) <= ${maxCandidateBytes} THEN
           CASE WHEN (
             instr(journal.event_json, '"turn.completed"') > 0 OR
             instr(journal.event_json, '"assistant_message"') > 0
@@ -121,7 +137,8 @@ function readJournalPage(
     ),
     ordered_matches AS MATERIALIZED (
       SELECT cursor, "targetKey", "encodedBytes",
-        SUM("encodedBytes") OVER (ORDER BY cursor DESC ROWS UNBOUNDED PRECEDING) AS "pageBytes"
+        SUM(MIN("encodedBytes", ${ASSISTANT_COMPLETION_MAX_BYTES}))
+          OVER (ORDER BY cursor DESC ROWS UNBOUNDED PRECEDING) AS "pageBytes"
       FROM candidates
       WHERE "targetKey" IN (SELECT value FROM json_each(${keys}))
       ORDER BY cursor DESC
@@ -139,7 +156,8 @@ function readJournalPage(
                   ELSE (SELECT MIN(cursor) FROM page) END AS cursor
       FROM matches
     )
-    SELECT matches.cursor, journal.event_json AS "eventJson",
+    SELECT matches.cursor, CASE WHEN "encodedBytes" <= ${ASSISTANT_COMPLETION_MAX_BYTES}
+        THEN journal.event_json END AS "eventJson",
       "encodedBytes", "targetKey", NULL AS visited, NULL AS remaining
     FROM matches
     JOIN ${source} journal ON journal.cursor = matches.cursor AND journal.owner_key = ${owner}
@@ -151,10 +169,39 @@ function readJournalPage(
   `;
 }
 
+const readOversizedAssistant = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  owner: JournalOwner,
+  cursor: number,
+) {
+  const projection = yield* projectOversizedJournalRow(sql, owner, cursor);
+  if (projection === undefined) {
+    // Maintenance in another connection may already have replaced this row.
+    const [row] = yield* sql<{ eventJson: string }>`
+      SELECT event_json AS "eventJson" FROM provider_daemon_events
+      WHERE owner_key = ${owner} AND cursor = ${cursor}
+        AND octet_length(event_json) <= ${ASSISTANT_COMPLETION_MAX_BYTES}`;
+    return row?.eventJson;
+  }
+  if (projection.eventJson === null) return;
+  const decoded = decodeEvent(projection.eventJson);
+  if (Exit.isFailure(decoded) || !isProviderAssistantCompletion(decoded.value)) return;
+  try {
+    const event = compactProviderRuntimeEvent(
+      attachOversizedJournalProof(decoded.value, projection),
+    ).event;
+    const encoded = encodeEvent(event);
+    if (utf8ByteLength(encoded) <= ASSISTANT_COMPLETION_MAX_BYTES) return encoded;
+  } catch {
+    // A row that cannot be represented compatibly is inconclusive.
+  }
+});
+
 interface CollectedEvidence {
   readonly itemCompletions: Map<string, LegacyProviderJournalEvidence<AssistantItemCompletion>>;
   turnCompletion: LegacyProviderJournalEvidence<TurnCompletion> | undefined;
   bytes: number;
+  legacyBytes: number;
   inconclusive: boolean;
   batchBudgetExhausted: boolean;
 }
@@ -164,6 +211,7 @@ function makeCollector(): CollectedEvidence {
     itemCompletions: new Map(),
     turnCompletion: undefined,
     bytes: 0,
+    legacyBytes: 0,
     inconclusive: false,
     batchBudgetExhausted: false,
   };
@@ -193,6 +241,7 @@ export function readLegacyProviderTurnEvidence(
       { readonly owner: CollectedEvidence; readonly json: string }
     >();
     let retainedBytes = 0;
+    let legacyBytes = 0;
 
     for (const ownerKey of JOURNAL_OWNERS) {
       let beforeCursor = Number.MAX_SAFE_INTEGER;
@@ -205,16 +254,34 @@ export function readLegacyProviderTurnEvidence(
           Math.min(PAGE_ROWS, MAX_ROWS_PER_OWNER - visited),
           keys,
         );
-        const boundary = rows.find((row) => row.eventJson === null);
+        const boundary = rows.find((row) => row.visited !== null);
         if (boundary?.cursor == null || boundary.visited == null || boundary.visited <= 0) break;
         beforeCursor = boundary.cursor;
         visited += boundary.visited;
 
         for (const row of rows) {
-          if (row.eventJson === null || row.cursor === null || row.targetKey === null) continue;
+          if (row.cursor === null || row.targetKey === null) continue;
           const result = byKey.get(row.targetKey);
           if (result === undefined || result.inconclusive || result.batchBudgetExhausted) continue;
-          const decoded = decodeEvent(row.eventJson);
+          let eventJson = row.eventJson;
+          if (eventJson === null) {
+            if (result.legacyBytes + row.encodedBytes > MAX_LEGACY_TURN_BYTES) {
+              result.inconclusive = true;
+              continue;
+            }
+            if (legacyBytes + row.encodedBytes > MAX_LEGACY_BATCH_BYTES) {
+              result.batchBudgetExhausted = true;
+              continue;
+            }
+            result.legacyBytes += row.encodedBytes;
+            legacyBytes += row.encodedBytes;
+            eventJson = (yield* readOversizedAssistant(sql, ownerKey, row.cursor)) ?? null;
+          }
+          if (eventJson === null) {
+            result.inconclusive = true;
+            continue;
+          }
+          const decoded = decodeEvent(eventJson);
           if (Exit.isFailure(decoded)) {
             result.inconclusive = true;
             continue;
@@ -231,17 +298,18 @@ export function readLegacyProviderTurnEvidence(
           }
           const previous = seenEvents.get(event.eventId);
           if (previous !== undefined) {
-            if (previous.owner !== result || previous.json !== row.eventJson) {
+            if (previous.owner !== result || previous.json !== eventJson) {
               previous.owner.inconclusive = true;
               result.inconclusive = true;
             }
             continue;
           }
-          if (result.bytes + row.encodedBytes > MAX_TURN_BYTES) {
+          const bytes = row.eventJson === null ? utf8ByteLength(eventJson) : row.encodedBytes;
+          if (result.bytes + bytes > MAX_TURN_BYTES) {
             result.inconclusive = true;
             continue;
           }
-          if (retainedBytes + row.encodedBytes > MAX_BATCH_BYTES) {
+          if (retainedBytes + bytes > MAX_BATCH_BYTES) {
             result.batchBudgetExhausted = true;
             continue;
           }
@@ -260,9 +328,9 @@ export function readLegacyProviderTurnEvidence(
             result.inconclusive = true;
             continue;
           }
-          result.bytes += row.encodedBytes;
-          retainedBytes += row.encodedBytes;
-          seenEvents.set(event.eventId, { owner: result, json: row.eventJson });
+          result.bytes += bytes;
+          retainedBytes += bytes;
+          seenEvents.set(event.eventId, { owner: result, json: eventJson });
         }
         if (boundary.visited < PAGE_ROWS && boundary.remaining === 0) break;
         // Give queued provider writes an opportunity to run between pages.
