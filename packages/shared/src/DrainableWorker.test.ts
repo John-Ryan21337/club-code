@@ -257,7 +257,7 @@ describe("makeDrainableWorker", () => {
         [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1],
         (capacity) =>
           Effect.exit(makeDrainableWorker(() => Effect.void, { capacity })).pipe(
-            Effect.tap((exit) => {
+            Effect.map((exit) => {
               expect(Exit.hasDies(exit)).toBe(true);
             }),
           ),
