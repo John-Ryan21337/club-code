@@ -1032,43 +1032,178 @@ describe("ProviderCommandReactor", () => {
     expect(harness.sendTurn).not.toHaveBeenCalled();
   });
 
-  it("clears interrupted turn starts on startup without resending provider work", async () => {
-    const harness = await createHarness({ startReactor: false });
-    const now = "2026-01-01T00:00:00.000Z";
+  it.each(["absent", "ready", "connecting"] as const)(
+    "preserves a pending start with %s inventory until delayed provider completion projects",
+    async (status) => {
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-completed-before-replay");
+      const assistantId = asMessageId("assistant-completed-before-replay");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const now = "2026-01-01T00:00:00.000Z";
+      const sessions: ReadonlyArray<ProviderSession> =
+        status === "absent"
+          ? []
+          : [
+              {
+                provider: "codex",
+                providerInstanceId,
+                threadId,
+                status,
+                createdAt: now,
+                updatedAt: now,
+                runtimeMode: "approval-required",
+              },
+            ];
+      const harness = await createHarness({
+        startReactor: false,
+        listSessions: () => Effect.succeed(sessions),
+      });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-turn-start-before-restart"),
+          threadId,
+          message: {
+            messageId: asMessageId("user-message-before-restart"),
+            role: "user",
+            text: "hello before restart",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: now,
+        }),
+      );
 
+      const before = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(before?.session).toMatchObject({ status: "starting", activeTurnId: null });
+      await harness.startReactor();
+      const pending = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(pending?.session).toEqual(before?.session);
+      expect(pending?.activities).toEqual(before?.activities);
+
+      const startedAt = "2026-01-01T00:00:01.000Z";
+      const completedAt = "2026-01-01T00:00:02.000Z";
+      const finalText = "The provider completed this answer before replay.";
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-delayed-turn-start"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId,
+              runtimeMode: "approval-required",
+              activeTurnId: turnId,
+              lastError: null,
+              updatedAt: startedAt,
+            },
+            createdAt: startedAt,
+          });
+          yield* harness.engine.dispatch({
+            type: "thread.message.assistant.complete",
+            commandId: CommandId.make("cmd-delayed-assistant-complete"),
+            threadId,
+            messageId: assistantId,
+            turnId,
+            finalText,
+            createdAt: completedAt,
+          });
+        }),
+      );
+      await harness.markThreadReady(threadId, completedAt);
+      await harness.drain();
+
+      const settled = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(settled?.session).toMatchObject({
+        status: "ready",
+        activeTurnId: null,
+        lastError: null,
+      });
+      expect(settled?.latestTurn).toMatchObject({ turnId, state: "completed" });
+      expect(settled?.messages.filter((message) => message.id === assistantId)).toEqual([
+        expect.objectContaining({ turnId, text: finalText, streaming: false }),
+      ]);
+      expect(
+        settled?.activities.some((activity) => activity.kind === "provider.turn.start.failed"),
+      ).toBe(false);
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves a successor projected during startup inspection of a pending start", async () => {
+    const harness = await createHarness({ startReactor: false });
+    const threadId = ThreadId.make("thread-1");
+    const successorTurnId = asTurnId("successor-turn");
+    const now = "2026-01-01T00:00:00.000Z";
+    const successorAt = "2026-01-01T00:00:02.000Z";
+    const starting = {
+      threadId,
+      status: "starting" as const,
+      providerName: "codex",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      runtimeMode: "approval-required" as const,
+      activeTurnId: null,
+      lastError: null,
+      updatedAt: now,
+    };
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.make("cmd-turn-start-before-restart"),
-        threadId: ThreadId.make("thread-1"),
-        message: {
-          messageId: asMessageId("user-message-before-restart"),
-          role: "user",
-          text: "hello before restart",
-          attachments: [],
-        },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-pending-start-before-successor"),
+        threadId,
+        session: starting,
         createdAt: now,
       }),
     );
 
-    expect(harness.sendTurn).not.toHaveBeenCalled();
-    await harness.startReactor();
-
-    await waitFor(async () => {
-      const readModel = await harness.readModel();
-      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-      return (
-        thread?.session?.status === "ready" &&
-        thread.session.activeTurnId === null &&
-        thread.activities.some((activity) => activity.kind === "provider.turn.start.failed")
+    const shellRead = harness.snapshotQuery.getShellSnapshot();
+    const duringStartupRead = vi
+      .spyOn(harness.snapshotQuery, "getShellSnapshot")
+      .mockImplementationOnce(() =>
+        shellRead.pipe(
+          Effect.tap(() =>
+            harness.engine
+              .dispatch({
+                type: "thread.session.set",
+                commandId: CommandId.make("cmd-concurrent-successor-session"),
+                threadId,
+                session: {
+                  ...starting,
+                  status: "running",
+                  activeTurnId: successorTurnId,
+                  updatedAt: successorAt,
+                },
+                createdAt: successorAt,
+              })
+              .pipe(Effect.orDie),
+          ),
+        ),
       );
-    });
-    const readModel = await harness.readModel();
-    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.session?.lastError).toContain("before a provider turn started");
-    expect(harness.sendTurn).not.toHaveBeenCalled();
+    try {
+      await harness.startReactor();
+      await harness.drain();
+      expect(duringStartupRead).toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.session).toMatchObject({
+        status: "running",
+        activeTurnId: successorTurnId,
+        lastError: null,
+        updatedAt: successorAt,
+      });
+      expect(thread?.latestTurn).toMatchObject({ turnId: successorTurnId, state: "running" });
+      expect(
+        thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed"),
+      ).toBe(false);
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+    } finally {
+      duringStartupRead.mockRestore();
+    }
   });
 
   it("subscribes before startup recovery so newly accepted turns are not stranded", async () => {

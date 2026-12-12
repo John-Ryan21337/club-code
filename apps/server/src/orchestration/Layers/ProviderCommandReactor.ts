@@ -149,9 +149,8 @@ const serverCommandId = (tag: string): CommandId =>
 
 const HANDLED_TURN_START_KEY_MAX = 10_000;
 const HANDLED_TURN_START_KEY_TTL = Duration.minutes(30);
-// Startup repairs retry while the daemon is busy at boot: four attempts spaced
-// 15 s apart cover a journal replay or a large thread resume without leaving a
-// provably settled turn projected as running until the next restart.
+// Startup inventory inspection retries while the daemon is busy with journal
+// replay or a large thread resume.
 const STARTUP_REPAIR_RETRY_DELAY = Duration.seconds(15);
 const STARTUP_REPAIR_RETRY_LIMIT = 4;
 const REJECTED_PAID_TURN_RETRY_DELAYS = [
@@ -168,8 +167,6 @@ const LEGACY_STALE_STEER_RECOVERY_COMMAND_PREFIX = "server:startup-post-terminal
 const PAID_API_MANUAL_SEND_DETAIL = "Send a message manually to use the paid xAI API.";
 const PROVIDER_CONTINUATION_BOOTSTRAP_TRANSCRIPT_MAX_CHARS = 40_000;
 const PROVIDER_CONTINUATION_BOOTSTRAP_MIN_TRANSCRIPT_CHARS = 500;
-const ORPHANED_TURN_START_RESTART_DETAIL =
-  "Turn start was interrupted by application restart before a provider turn started. The prompt was not resent automatically to avoid duplicate provider work; resend the message to continue.";
 
 export function providerErrorLabel(value: string | undefined): string {
   const normalized = value?.trim();
@@ -849,117 +846,26 @@ const make = Effect.gen(function* () {
       return true;
     }).pipe(Effect.catch(() => Effect.succeed(false)));
 
-  // A backend that restarts while the daemon is briefly busy (journal replay,
-  // a large resume) must not lose its one chance to repair stale projections.
-  // The inventory-dependent repairs record an unavailable inventory here and
-  // are re-run a bounded number of times from `start()`.
   const startupInventoryUnavailableRef = yield* Ref.make(false);
 
-  const recoverInterruptedTurnStartsOnStartup = Effect.fn("recoverInterruptedTurnStartsOnStartup")(
+  const reportUnresolvedTurnStartsOnStartup = Effect.fn("reportUnresolvedTurnStartsOnStartup")(
     function* () {
-      // This startup repair only needs thread shell/session state. Do not use
-      // the full orchestration snapshot here: large long-running workspaces can
-      // contain millions of persisted message/activity rows, and hydrating all
-      // of them during backend boot can push Electron's Node runtime into OOM.
-      //
-      // An unreachable provider daemon is also not evidence that a turn start
-      // was interrupted. Clearing `starting` sessions from an empty
-      // transport-failure inventory would fabricate a user-visible failure for
-      // provider work that is still running behind the stall.
-      const inventory = yield* resolveProviderSessionInventory();
-      if (!inventory.inventoryAvailable) {
-        yield* Effect.logWarning("provider.restart-recovery.inventory-unavailable", {
-          repair: "interrupted-turn-starts",
-        });
-        yield* Ref.set(startupInventoryUnavailableRef, true);
-        return;
-      }
+      // Ready can follow a completed response that replay has not delivered.
+      // Connecting inventory and a missing owner lease also say nothing about
+      // this start's receipt. Leave the projection to exact provider evidence.
       const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot();
-      const activeProviderSessions = inventory.sessions;
-      const runningProviderThreadIds = new Set(
-        activeProviderSessions
-          .filter((session) => session.status === "running")
-          .map((session) => String(session.threadId)),
-      );
-      const interruptedThreads = shellSnapshot.threads.filter(
+      const unresolvedCount = shellSnapshot.threads.filter(
         (thread) =>
+          thread.deletedAt === null &&
+          thread.archivedAt === null &&
           thread.session?.status === "starting" &&
-          thread.session.activeTurnId === null &&
-          !runningProviderThreadIds.has(thread.id),
-      );
-      if (interruptedThreads.length === 0) {
-        return;
+          thread.session.activeTurnId === null,
+      ).length;
+      if (unresolvedCount > 0) {
+        yield* Effect.logWarning("provider.restart-recovery.turn-starts-unresolved", {
+          threadCount: unresolvedCount,
+        });
       }
-      const recoveredAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
-      const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-      yield* Effect.forEach(
-        interruptedThreads,
-        (thread) =>
-          Effect.gen(function* () {
-            const session = thread.session;
-            if (session === null) {
-              return;
-            }
-            // The inventory answered, but this backend is not necessarily the
-            // only runtime: the detached daemon (mid-adoption) or an auxiliary
-            // backend may still own the start. A binding with a live owner lease
-            // is that proof; fabricating a start failure over it would race
-            // real provider work.
-            const bindingLookup = yield* providerSessionDirectory.getBinding(thread.id).pipe(
-              Effect.map((binding) => ({
-                available: true as const,
-                binding: Option.getOrUndefined(binding),
-              })),
-              Effect.catchCause((cause) =>
-                Effect.logWarning("provider.restart-recovery.bindings-unavailable", {
-                  repair: "interrupted-turn-starts",
-                  threadId: thread.id,
-                  cause: Cause.pretty(cause),
-                }).pipe(Effect.as({ available: false as const, binding: undefined })),
-              ),
-            );
-            if (!bindingLookup.available) {
-              return;
-            }
-            const binding = bindingLookup.binding;
-            if (
-              binding !== undefined &&
-              (binding.status === "starting" || binding.status === "running") &&
-              hasLiveProviderRuntimeOwner(binding.runtimePayload, observedAtMs)
-            ) {
-              yield* Effect.logDebug("provider.restart-recovery.live-runtime-owner", {
-                repair: "interrupted-turn-starts",
-                threadId: thread.id,
-                bindingStatus: binding.status,
-              });
-              return;
-            }
-            yield* setThreadSession({
-              threadId: thread.id,
-              session: {
-                ...session,
-                status: "ready",
-                activeTurnId: null,
-                lastError: ORPHANED_TURN_START_RESTART_DETAIL,
-                updatedAt: recoveredAt,
-              },
-              createdAt: recoveredAt,
-            });
-            yield* appendProviderFailureActivity({
-              threadId: thread.id,
-              kind: "provider.turn.start.failed",
-              summary: "Provider turn start interrupted",
-              detail: ORPHANED_TURN_START_RESTART_DETAIL,
-              turnId: null,
-              createdAt: recoveredAt,
-            });
-          }),
-        { concurrency: 1 },
-      );
-      yield* Effect.logWarning(
-        "provider command reactor cleared interrupted turn starts after restart",
-        { threadCount: interruptedThreads.length },
-      );
     },
   );
 
@@ -3479,12 +3385,11 @@ const make = Effect.gen(function* () {
     );
     yield* Effect.yieldNow;
 
-    yield* recoverInterruptedTurnStartsOnStartup().pipe(
+    yield* reportUnresolvedTurnStartsOnStartup().pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning(
-          "provider command reactor failed to clear interrupted turn starts after restart",
-          { cause: Cause.pretty(cause) },
-        ),
+        Effect.logWarning("provider command reactor failed to inspect pending turn starts", {
+          cause: Cause.pretty(cause),
+        }),
       ),
     );
     yield* reportUnresolvedManualFollowUpHandoffsOnStartup().pipe(
@@ -3519,9 +3424,8 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    // Bounded re-run of the inventory-dependent repairs when the daemon could
-    // not answer at boot. Forked so startup readiness is not delayed; each
-    // pass is idempotent (deterministic command ids, projection re-checked).
+    // Retry inventory inspection when the daemon could not answer at boot.
+    // Fork the bounded retries so startup readiness stays independent.
     yield* Effect.forkScoped(
       Effect.gen(function* () {
         for (let attempt = 1; attempt <= STARTUP_REPAIR_RETRY_LIMIT; attempt += 1) {
@@ -3531,14 +3435,6 @@ const make = Effect.gen(function* () {
           yield* Effect.sleep(STARTUP_REPAIR_RETRY_DELAY);
           yield* Ref.set(startupInventoryUnavailableRef, false);
           yield* Effect.logInfo("provider.restart-recovery.retry", { attempt });
-          yield* recoverInterruptedTurnStartsOnStartup().pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider command reactor failed to clear interrupted turn starts on retry",
-                { attempt, cause: Cause.pretty(cause) },
-              ),
-            ),
-          );
           yield* reportUnresolvedRunningTurnsOnStartup().pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning(
