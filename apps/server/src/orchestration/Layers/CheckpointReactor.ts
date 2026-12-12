@@ -1,6 +1,7 @@
 import {
   type CheckpointRef,
   CommandId,
+  defaultInstanceIdForDriver,
   EventId,
   MessageId,
   type ProjectId,
@@ -478,8 +479,17 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      // When a primary turn is active, only that turn may produce completion checkpoints.
-      if (thread.session?.activeTurnId && !sameId(thread.session.activeTurnId, turnId)) {
+      // A completion checkpoint can settle the active turn, so its provider
+      // must own the projected session even when the turn IDs match.
+      const session = thread.session;
+      if (
+        session &&
+        (session.providerName !== event.provider ||
+          (event.providerInstanceId !== undefined &&
+            event.providerInstanceId !==
+              (session.providerInstanceId ?? defaultInstanceIdForDriver(event.provider))) ||
+          (session.activeTurnId !== null && !sameId(session.activeTurnId, turnId)))
+      ) {
         return;
       }
 

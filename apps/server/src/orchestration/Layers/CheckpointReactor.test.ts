@@ -885,6 +885,81 @@ describe("CheckpointReactor", () => {
     expect(thread.checkpoints[0]?.checkpointTurnCount).toBe(1);
   });
 
+  it("captures the active turn's checkpoint only for a completion from its provider", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-with-instance-owner");
+    const provider = ProviderDriverKind.make("codex");
+    const providerInstanceId = ProviderInstanceId.make("owning-codex-instance");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-session-set-owned-active-turn"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: provider,
+          providerInstanceId,
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("evt-owned-active-turn-started"),
+      provider,
+      providerInstanceId,
+      threadId,
+      turnId,
+      createdAt,
+    });
+    await waitForGitRefExists(harness.cwd, checkpointRefForThreadTurn(threadId, 0));
+    const completion = {
+      type: "turn.completed",
+      threadId,
+      turnId,
+      createdAt: "2026-01-01T00:00:01.000Z",
+      payload: { state: "completed" },
+    };
+    harness.provider.emit({
+      ...completion,
+      eventId: EventId.make("evt-foreign-provider-turn-completed"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId,
+    });
+    harness.provider.emit({
+      ...completion,
+      eventId: EventId.make("evt-foreign-instance-turn-completed"),
+      provider,
+      providerInstanceId: ProviderInstanceId.make("foreign-codex-instance"),
+    });
+
+    const checkpointRef = checkpointRefForThreadTurn(threadId, 1);
+    await harness.drain();
+    expect(gitRefExists(harness.cwd, checkpointRef)).toBe(false);
+    const [before] = (await harness.readModel()).threads;
+    expect(before?.session).toMatchObject({ status: "running", activeTurnId: turnId });
+
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "owner completion\n", "utf8");
+    const completedAt = "2026-01-01T00:00:02.000Z";
+    harness.provider.emit({
+      ...completion,
+      eventId: EventId.make("evt-legacy-owner-turn-completed"),
+      provider,
+      createdAt: completedAt,
+    });
+    const after = await waitForThread(harness.readModel, (thread) => thread.checkpoints.length > 0);
+    expect(after.latestTurn).toMatchObject({ turnId, completedAt });
+    expect(gitShowFileAtRef(harness.cwd, checkpointRef, "README.md")).toBe("owner completion\n");
+  });
+
   it("captures pre-turn and completion checkpoints for claude runtime events", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
