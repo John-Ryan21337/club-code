@@ -58,9 +58,7 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
     const code = "1234-5678-90ab-cdef-1234-5678";
     const environmentId = EnvironmentId.make("remote-pilot-env");
     const threadId = ThreadId.make("remote-pilot-thread");
-    const projectId = ProjectId.make(
-      scenario === "project removal" ? "toString" : "remote-pilot-project",
-    );
+    const projectId = ProjectId.make("remote-pilot-project");
     const hiddenProjectId = ProjectId.make("private-pilot-project");
     const missingProjectId = ProjectId.make("missing-pilot-project");
     const workspaceRoot = "/workspace/demo";
