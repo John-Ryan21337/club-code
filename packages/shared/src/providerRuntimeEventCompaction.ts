@@ -46,6 +46,7 @@ export interface CompactProviderRuntimeEventResult {
 }
 
 export const ASSISTANT_COMPLETION_MAX_BYTES = 1024 * 1024;
+const NATIVE_THREAD_ID = /^[\w.:-]{1,256}$/u;
 
 type AssistantCompletionEvent = Extract<
   ProviderRuntimeEvent,
@@ -75,6 +76,19 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** The native channel also routes terminal edges whose exact body is unavailable. */
+export function assistantCompletionSourceThreadId(event: ProviderRuntimeEvent): string | undefined {
+  if (!isProviderAssistantCompletion(event)) return undefined;
+  const { assistantCompletion, assistantSourceThreadId } = event.payload;
+  const source =
+    assistantSourceThreadId ??
+    record(event.raw?.payload)?.threadId ??
+    (assistantCompletion?.textStatus === "exact"
+      ? assistantCompletion.nativeCodex?.threadId
+      : undefined);
+  return typeof source === "string" && NATIVE_THREAD_ID.test(source) ? source : undefined;
+}
+
 function hashAssistantText(text: string): string {
   return Crypto.createHash("sha256").update(text, "utf16le").digest("hex");
 }
@@ -84,10 +98,12 @@ function matchesNativeCodexIdentity(
   identity: { readonly threadId: string; readonly turnId: string; readonly itemId: string },
 ): boolean {
   if (
-    !identity.threadId ||
+    !NATIVE_THREAD_ID.test(identity.threadId) ||
     !identity.turnId ||
     !event.turnId ||
     identity.itemId !== event.itemId ||
+    (event.payload.assistantSourceThreadId !== undefined &&
+      event.payload.assistantSourceThreadId !== identity.threadId) ||
     (event.providerRefs?.providerItemId !== undefined &&
       event.providerRefs.providerItemId !== identity.itemId)
   ) {
@@ -174,7 +190,12 @@ function compactAssistantCompletion(
   policy: ProviderPipelinePolicy,
 ): CompactProviderRuntimeEventResult {
   const { raw, compaction, payload, ...identity } = original;
-  const { data, detail, questions, title, status, itemType, assistantCompletion } = payload;
+  const { data, detail, title, status, itemType, assistantCompletion } = payload;
+  const questions = payload.questions?.map(({ title, options }) => ({
+    title,
+    ...(options === undefined ? {} : { options }),
+  }));
+  const sourceThreadId = assistantCompletionSourceThreadId(original);
   const limitedTitle =
     title !== undefined && title.length <= policy.canonicalTextPreviewChars ? title : undefined;
   const textStatus =
@@ -189,10 +210,11 @@ function compactAssistantCompletion(
     payload: {
       itemType,
       ...(status === undefined ? {} : { status }),
+      ...(sourceThreadId === undefined ? {} : { assistantSourceThreadId: sourceThreadId }),
       ...(limitedTitle === undefined ? {} : { title: limitedTitle }),
     },
   } satisfies AssistantCompletionEvent;
-  const exact = textStatus === undefined && detail !== undefined;
+  const exact = textStatus === undefined && detail !== undefined && detail.length > 0;
   const oversized = exact && detail.length > ASSISTANT_COMPLETION_MAX_BYTES;
   const proof = exact && !oversized ? nativeCodexAssistantCompletionProof(original) : undefined;
 
@@ -231,6 +253,7 @@ function compactAssistantCompletion(
         payload: {
           itemType,
           ...(status === undefined ? {} : { status }),
+          ...(sourceThreadId === undefined ? {} : { assistantSourceThreadId: sourceThreadId }),
           assistantCompletion: { textStatus: textStatus ?? "oversized" },
         },
       };

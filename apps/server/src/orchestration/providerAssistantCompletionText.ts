@@ -1,5 +1,6 @@
 import type { ProviderRuntimeEvent } from "@cafecode/contracts";
 import {
+  assistantCompletionSourceThreadId,
   isProviderAssistantCompletion,
   nativeCodexAssistantCompletionProof,
 } from "@cafecode/shared/providerRuntimeEventCompaction";
@@ -17,7 +18,7 @@ export function isAuthoritativeCodexAssistantCompletion(
   return proof !== undefined && messageId === `assistant:${proof.itemId}`;
 }
 
-export { nativeCodexAssistantCompletionProof };
+export { assistantCompletionSourceThreadId, nativeCodexAssistantCompletionProof };
 
 export function assistantCompletionTextUnavailable(event: ProviderRuntimeEvent): boolean {
   return (

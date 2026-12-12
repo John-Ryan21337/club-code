@@ -990,6 +990,9 @@ const ProviderRuntimeItemCompletedEvent = Schema.Struct({
     // Canonical transport metadata, derived from the native completion before
     // dropping redundant bodies. The exact source text stays in detail.
     assistantCompletion: Schema.optional(AssistantCompletion),
+    assistantSourceThreadId: Schema.optional(
+      Schema.String.check(Schema.isPattern(/^[\w.:-]{1,256}$/u)),
+    ),
   }),
 });
 export type ProviderRuntimeItemCompletedEvent = typeof ProviderRuntimeItemCompletedEvent.Type;

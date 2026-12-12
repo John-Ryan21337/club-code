@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import { PROVIDER_PIPELINE_POLICY, utf8ByteLength } from "./providerPipelinePolicy.ts";
 import {
   ASSISTANT_COMPLETION_MAX_BYTES,
+  assistantCompletionSourceThreadId,
   compactProviderRuntimeEvent,
   nativeCodexAssistantCompletionProof,
   providerRuntimeEventMaxBytes,
@@ -139,6 +140,7 @@ describe("assistant completion transport", () => {
     expect(decoded.payload.detail).toBe(text);
     expect(decoded.payload.data).toBeUndefined();
     expect(decoded.payload.questions).toEqual(input.payload.questions);
+    expect(assistantCompletionSourceThreadId(decoded)).toBe("native-thread");
     expect(nativeCodexAssistantCompletionProof(decoded)).toMatchObject({
       threadId: "native-thread",
       turnId: input.turnId,
@@ -187,6 +189,7 @@ describe("assistant completion transport", () => {
     });
     expect(event.raw).toBeUndefined();
     expect(JSON.stringify(event)).not.toContain("\\r\\n");
+    expect(assistantCompletionSourceThreadId(event)).toBe("native-thread");
     expect(nativeCodexAssistantCompletionProof(event)).toBeUndefined();
     expect(compactProviderRuntimeEvent(event).event).toEqual(event);
   });
@@ -210,6 +213,24 @@ describe("assistant completion transport", () => {
       payload: { assistantCompletion: { textStatus: "legacy-compacted" } },
     });
     expect(JSON.stringify(event)).not.toContain("Earlier preview");
+    expect(assistantCompletionSourceThreadId(event)).toBe("native-thread");
     expect(nativeCodexAssistantCompletionProof(event)).toBeUndefined();
+  });
+
+  it("keeps a terminal with an empty body and allowlists optional question fields", () => {
+    const input = assistantEvent("");
+    const questions = [{ title: "Keep this question?", options: ["Yes"], privateData: "omit" }];
+    const { event } = compactProviderRuntimeEvent({
+      ...input,
+      payload: { ...input.payload, questions },
+    });
+    const decoded = Schema.decodeUnknownSync(ProviderRuntimeEvent)(JSON.parse(JSON.stringify(event)));
+    expect(decoded).toEqual(event);
+    expect(event.payload).toEqual({
+      itemType: "assistant_message",
+      status: "completed",
+      assistantSourceThreadId: "native-thread",
+      questions: [{ title: "Keep this question?", options: ["Yes"] }],
+    });
   });
 });
