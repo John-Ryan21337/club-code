@@ -479,6 +479,24 @@ const sessionErrorLayer = it.layer(
 );
 
 sessionErrorLayer("CodexAdapterLive session errors", (it) => {
+  it.effect("uses the cold default when the native status catalog cannot be revalidated", () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
+        makeRuntime: runtimeFactory.factory,
+        getModelCatalog: Effect.succeed({
+          modelCatalogSource: "native",
+          models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+        }),
+        loadNativeModelCatalog: Effect.succeed(undefined),
+      });
+      yield* adapter.startSession({
+        threadId: asThreadId("unverified-native-default"),
+        runtimeMode: "approval-required",
+      });
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].model, "gpt-6-astra");
+    }),
+  );
   it.effect.each([
     { modelProvider: "openai", slug: "gpt-6.3-astra", fastTier: "priority" },
     { modelProvider: "amazon-bedrock", slug: "openai.gpt-6.3-astra", fastTier: "default" },

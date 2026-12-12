@@ -533,25 +533,29 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const enrichExplicitRefresh = input.enrichExplicitRefresh;
   const refreshSnapshotExplicitly = enrichExplicitRefresh
-    ? explicitRefreshSingleFlight.run(
-        refreshSnapshot().pipe(
-          Effect.andThen(
-            snapshotMutationSemaphore.withPermits(1)(
-              Effect.gen(function* () {
-                const state = yield* Ref.get(snapshotStateRef);
-                const catalog = yield* enrichExplicitRefresh(state.snapshot);
-                if (!catalog) return (yield* Ref.get(snapshotStateRef)).snapshot;
-                const snapshot = yield* Ref.modify(snapshotStateRef, (current) => {
-                  const snapshot = { ...current.snapshot, ...catalog };
-                  return [snapshot, { ...current, snapshot }];
-                });
-                yield* PubSub.publish(changesPubSub, snapshot);
-                return snapshot;
-              }),
+    ? Effect.gen(function* () {
+        const healthInFlight = yield* fullRefreshSingleFlight.current;
+        const health = healthInFlight ? Deferred.await(healthInFlight) : refreshSnapshot();
+        return yield* explicitRefreshSingleFlight.run(
+          health.pipe(
+            Effect.andThen(
+              snapshotMutationSemaphore.withPermits(1)(
+                Effect.gen(function* () {
+                  const state = yield* Ref.get(snapshotStateRef);
+                  const catalog = yield* enrichExplicitRefresh(state.snapshot);
+                  if (!catalog) return (yield* Ref.get(snapshotStateRef)).snapshot;
+                  const snapshot = yield* Ref.modify(snapshotStateRef, (current) => {
+                    const snapshot = { ...current.snapshot, ...catalog };
+                    return [snapshot, { ...current, snapshot }];
+                  });
+                  yield* PubSub.publish(changesPubSub, snapshot);
+                  return snapshot;
+                }),
+              ),
             ),
           ),
-        ),
-      )
+        );
+      })
     : undefined;
 
   const applyAccountUsageBase = Effect.fn("applyAccountUsage")(function* () {

@@ -15,7 +15,7 @@ import * as Semaphore from "effect/Semaphore";
 
 export type CodexServiceTier = "default" | "priority" | "ultrafast";
 export type CodexModelCatalog = Pick<ServerProvider, "models" | "modelCatalogSource">;
-export type CodexNativeCatalog = Pick<ServerProvider, "models" | "auth"> & {
+export type CodexNativeCatalog = Pick<ServerProvider, "models"> & {
   readonly version: string;
 };
 
@@ -47,7 +47,7 @@ export function resolveCodexServiceTier(
   ) {
     return "default";
   }
-  const model = catalog?.models.find(({ slug }) => slug === selection.model);
+  const model = catalog.models.find(({ slug }) => slug === selection.model);
   const supported = model?.capabilities?.optionDescriptors?.some(
     (option) =>
       (requested === "priority" && option.id === "fastMode" && option.type === "boolean") ||

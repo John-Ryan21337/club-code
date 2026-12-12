@@ -128,6 +128,8 @@ export const mergeProviderSnapshot = (
   if (!previousProvider) {
     return nextProvider;
   }
+  // Explicit refresh enriches the same health observation. Its direct response
+  // can arrive before the earlier health snapshot on the provider stream.
   if (
     previousProvider.driver === ProviderDriverKind.make("codex") &&
     nextProvider.driver === previousProvider.driver &&

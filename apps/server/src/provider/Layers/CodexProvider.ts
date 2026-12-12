@@ -2179,7 +2179,7 @@ export const readCodexNativeModelCatalog = Effect.fn("readCodexNativeModelCatalo
   if (Option.isNone(result)) return undefined;
   const { account, models, version } = result.value;
   if (!version || (!account.account && account.requiresOpenaiAuth)) return undefined;
-  return { models, version, auth: accountProbeStatus(account).auth };
+  return { models, version };
 });
 
 export const checkCodexCliProviderStatus = Effect.fn("checkCodexCliProviderStatus")(function* (

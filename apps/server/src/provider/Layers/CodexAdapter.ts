@@ -2929,7 +2929,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           (input.modelSelection === undefined || shouldReadPaidCatalog(requestedTier))
             ? yield* loadNativeModelCatalog
             : undefined;
-        const modelCatalog = nativeCatalog ?? (yield* getModelCatalog);
+        const statusCatalog = yield* getModelCatalog;
+        const modelCatalog =
+          nativeCatalog ??
+          (statusCatalog?.modelCatalogSource === "native" ? undefined : statusCatalog);
         const defaultModel =
           modelCatalog?.modelCatalogSource === "native"
             ? modelCatalog.models.find((model) => !model.isCustom)?.slug

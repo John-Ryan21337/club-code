@@ -4,7 +4,6 @@ import * as Ref from "effect/Ref";
 import { makeCodexNativeCatalogReader, type CodexNativeCatalog } from "./CodexModelCatalog.ts";
 
 const native: CodexNativeCatalog = {
-  auth: { status: "authenticated", type: "chatgpt" },
   version: "0.177.3",
   models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
 };
