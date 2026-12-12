@@ -1179,6 +1179,8 @@ export async function handleProviderDaemonEventStream(
           if (prefix.skipped > 0) {
             addProviderDaemonStreamDiagnostics({ skippedReplayOutputCount: prefix.skipped });
             cursor = prefix.cursor;
+            await yieldProviderStreamTurn();
+            continue;
           }
         }
         const page = await runJournalEffect(
