@@ -575,6 +575,7 @@ function latestTurnsEqual(
     left.requestedAt === right.requestedAt &&
     left.startedAt === right.startedAt &&
     left.completedAt === right.completedAt &&
+    left.recovered === right.recovered &&
     left.assistantMessageId === right.assistantMessageId &&
     sourceProposedPlansEqual(left.sourceProposedPlan, right.sourceProposedPlan)
   );
@@ -1221,6 +1222,11 @@ function buildLatestTurn(params: {
     completedAt: params.completedAt,
     assistantMessageId: params.assistantMessageId,
     ...(resolvedPlan ? { sourceProposedPlan: resolvedPlan } : {}),
+    ...(params.previous?.turnId === params.turnId &&
+    params.previous.recovered &&
+    params.state !== "running"
+      ? { recovered: true as const }
+      : {}),
   };
 }
 
@@ -2256,11 +2262,53 @@ function applyEnvironmentOrchestrationEvent(
     case "thread.message.assistant-repair-applied":
       return applyThreadMessageAssistantRepairAppliedEvent(state, event);
 
+    case "thread.session-terminal-reconciled":
+      return updateThreadState(state, event.payload.threadId, (thread) => {
+        const { turnId, session, expectedSessionUpdatedAt, completedAt, state } = event.payload;
+        const latestTurn = thread.latestTurn;
+        const previousSession = thread.session;
+        if (
+          latestTurn?.turnId !== turnId ||
+          (previousSession?.activeTurnId !== undefined &&
+            (previousSession.activeTurnId !== turnId ||
+              previousSession.updatedAt !== expectedSessionUpdatedAt ||
+              previousSession.provider !== session.providerName ||
+              previousSession.providerInstanceId !== session.providerInstanceId)) ||
+          (previousSession?.activeTurnId === undefined &&
+            previousSession != null &&
+            (previousSession.updatedAt > completedAt ||
+              (previousSession.updatedAt === completedAt &&
+                (previousSession.orchestrationStatus === "starting" ||
+                  previousSession.orchestrationStatus === "stopped"))))
+        ) {
+          return thread;
+        }
+        return {
+          ...thread,
+          session: mergeSessionSnapshot(previousSession, mapSession(session)),
+          latestTurn: { ...latestTurn, state, completedAt, recovered: true },
+          messages: thread.messages.map((message) =>
+            message.role === "assistant" && message.turnId === turnId && message.streaming
+              ? { ...message, streaming: false, completedAt }
+              : message,
+          ),
+          updatedAt: maxIso(thread.updatedAt, event.occurredAt),
+        };
+      });
+
     case "thread.session-set":
       return updateThreadState(state, event.payload.threadId, (thread) => {
         const previousSession = thread.session;
         const incomingSession = mapSession(event.payload.session);
-        if (shouldIgnoreStaleSessionSet(thread, incomingSession)) {
+        const reopensRecoveredTurn =
+          event.payload.terminalTurnRecovery === "live-provider-continuation" &&
+          thread.latestTurn?.recovered === true &&
+          incomingSession.activeTurnId === thread.latestTurn.turnId &&
+          previousSession !== null &&
+          incomingSession.provider === previousSession.provider &&
+          incomingSession.providerInstanceId === previousSession.providerInstanceId &&
+          incomingSession.updatedAt >= previousSession.updatedAt;
+        if (!reopensRecoveredTurn && shouldIgnoreStaleSessionSet(thread, incomingSession)) {
           return thread;
         }
         const previousActiveTurnId = thread.session?.activeTurnId ?? null;
@@ -2382,7 +2430,8 @@ function applyEnvironmentOrchestrationEvent(
           )
           .slice(-MAX_THREAD_CHECKPOINTS);
         const latestTurn =
-          thread.latestTurn === null || thread.latestTurn.turnId === event.payload.turnId
+          thread.latestTurn === null ||
+          (thread.latestTurn.turnId === event.payload.turnId && !thread.latestTurn.recovered)
             ? (() => {
                 const preserveRunningForMissingProviderDiff =
                   event.payload.status === "missing" &&

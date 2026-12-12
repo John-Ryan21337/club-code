@@ -26,6 +26,7 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import { projectEvent } from "./projector.ts";
+import { canReconcileTerminalSession } from "./terminalSessionReconciliation.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -831,6 +832,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (
         targetThread.latestTurn === null ||
         targetThread.latestTurn.state !== "completed" ||
+        targetThread.latestTurn.recovered === true ||
         targetThread.latestTurn.completedAt === null ||
         targetThread.latestTurn.turnId !== command.completedTurnId
       ) {
@@ -1317,6 +1319,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
 
       const unsettled = threadHasUnsettledTurnStart(targetThread);
+      if (
+        command.activationMode === "automatic-after-settlement" &&
+        targetThread.latestTurn?.recovered === true
+      ) {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          "The recovered turn cannot start a queued follow-up automatically. The queued follow-up remains pending.",
+        );
+      }
       if (unsettled && command.activationMode === "automatic-after-settlement") {
         return yield* rejectManualFollowUpCommand(
           command,
@@ -2002,6 +2013,48 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { expectedUpdatedAt: command.expectedUpdatedAt }
             : {}),
           createdAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.session.reconcile-terminal": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      if (
+        thread.session === null ||
+        thread.deletedAt !== null ||
+        thread.goal?.status === "active" ||
+        thread.manualFollowUps.some((item) => item.status === "handoff") ||
+        !canReconcileTerminalSession(thread, command)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The running turn changed or has pending work.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.completedAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.session-terminal-reconciled",
+        payload: {
+          threadId: command.threadId,
+          turnId: command.turnId,
+          expectedSessionUpdatedAt: command.expectedSessionUpdatedAt,
+          completedAt: command.completedAt,
+          state: command.state,
+          session: {
+            ...thread.session,
+            status: command.state === "completed" ? "ready" : command.state,
+            activeTurnId: null,
+            updatedAt: command.completedAt,
+          },
         },
       };
     }

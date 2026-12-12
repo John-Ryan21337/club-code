@@ -3,6 +3,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_THREAD_AUTO_NUDGE_CONFIG,
+  EventId,
   ManualFollowUpId,
   MessageId,
   ProjectId,
@@ -11,6 +12,7 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
+  ProviderDriverKind,
 } from "@cafecode/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -41,6 +43,7 @@ import {
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ServerConfig } from "../../config.ts";
+import { buildTerminalSessionReconciliationCommand } from "../terminalSessionReconciliation.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
@@ -92,6 +95,265 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  it("repairs a stale terminal turn once while preserving pending operator work", async () => {
+    const system = await createOrchestrationSystem();
+    const { engine } = system;
+    const threadId = ThreadId.make("recover-thread");
+    const projectId = asProjectId("recover-project");
+    const turnId = asTurnId("recover-turn");
+    const createdAt = now();
+    const completedAt = "2026-01-01T00:00:02.000Z";
+    const instanceId = ProviderInstanceId.make("codex");
+    const modelSelection = { instanceId, model: "gpt-5-codex" };
+    const thread = async () => (await system.readModel()).threads.find((row) => row.id === threadId);
+    const dispatch = (command: OrchestrationCommand) => system.run(engine.dispatch(command));
+    const options = {
+      runtimeMode: "approval-required",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      modelSelection,
+    } as const;
+    try {
+      await dispatch({
+        type: "project.create",
+        commandId: CommandId.make("recover-project-create"),
+        projectId,
+        title: "Recovery fixture",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("recover-thread-create"),
+        projectId,
+        threadId,
+        title: "Recovery fixture",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+        ...options,
+      });
+      const running = {
+        threadId,
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: instanceId,
+        runtimeMode: "approval-required",
+        activeTurnId: turnId,
+        lastError: null,
+        updatedAt: createdAt,
+      } as const;
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("recover-session"),
+        threadId,
+        session: running,
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("recover-delta"),
+        threadId,
+        turnId,
+        messageId: asMessageId("recover-streaming-message"),
+        delta: "Keep present text exactly",
+        createdAt,
+      });
+      const activity = (
+        kind:
+          | "approval.requested"
+          | "approval.resolved"
+          | "user-input.requested"
+          | "user-input.resolved",
+        time = createdAt,
+      ) =>
+        dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(`recover-${kind}`),
+          threadId,
+          createdAt: time,
+          activity: {
+            id: EventId.make(`recover-${kind}`),
+            tone: "approval",
+            kind,
+            summary: "Operator request",
+            payload: { requestId: `recovery-${kind.split(".")[0]}` },
+            turnId,
+            createdAt: time,
+          },
+        });
+      await activity("approval.requested");
+      const followUpId = ManualFollowUpId.make("recover-queued");
+      const messageId = asMessageId("recover-queued-message");
+      const reservationCommandId = CommandId.make("recover-reserve");
+      const followUpDispatch = { titleSeed: "Recovery fixture", ...options };
+      await dispatch({
+        type: "thread.manual-follow-up.reserve",
+        commandId: reservationCommandId,
+        threadId,
+        followUpId,
+        messageId,
+        dispatch: followUpDispatch,
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.manual-follow-up.enqueue",
+        commandId: CommandId.make("recover-enqueue"),
+        threadId,
+        followUpId,
+        reservationCommandId,
+        message: { messageId, role: "user", text: "Keep this follow-up queued", attachments: [] },
+        dispatch: followUpDispatch,
+        createdAt,
+      });
+
+      const stale = await thread();
+      expect(stale?.session?.status).toBe("running");
+      expect(stale?.latestTurn).toMatchObject({ turnId, state: "running", completedAt: null });
+      expect(stale?.messages[0]?.streaming).toBe(true);
+      const evidence = {
+        type: "turn.completed",
+        eventId: EventId.make("recover-runtime-event"),
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: instanceId,
+        threadId,
+        turnId,
+        createdAt: completedAt,
+        payload: { state: "completed" },
+      } as const;
+      if (!stale) throw new Error("Expected the running fixture");
+      expect(
+        buildTerminalSessionReconciliationCommand(stale, {
+          ...evidence,
+          providerRefs: { childProviderThreadId: "child-thread" },
+        }),
+      ).toBeNull();
+      expect(
+        buildTerminalSessionReconciliationCommand(stale, {
+          ...evidence,
+          providerInstanceId: ProviderInstanceId.make("unrelated-instance"),
+        }),
+      ).toBeNull();
+      expect(
+        buildTerminalSessionReconciliationCommand(stale, {
+          ...evidence,
+          createdAt: "2025-12-31T23:59:59.000Z",
+        }),
+      ).toBeNull();
+      for (const [state, outcome] of [
+        ["failed", "error"],
+        ["interrupted", "interrupted"],
+        ["cancelled", "interrupted"],
+      ] as const) {
+        expect(
+          buildTerminalSessionReconciliationCommand(stale, {
+            ...evidence,
+            payload: { state },
+          })?.state,
+        ).toBe(outcome);
+      }
+      const repair = buildTerminalSessionReconciliationCommand(stale, evidence);
+      if (!repair) throw new Error("Expected the exact completion to produce a repair");
+      await expect(dispatch(repair)).rejects.toMatchObject({
+        _tag: "OrchestrationCommandInvariantError",
+      });
+      expect((await thread())?.session?.status).toBe("running");
+
+      await activity("approval.resolved");
+      await activity("user-input.requested");
+      await expect(dispatch(repair)).rejects.toMatchObject({
+        _tag: "OrchestrationCommandInvariantError",
+      });
+      expect((await thread())?.session?.status).toBe("running");
+      await activity("user-input.resolved", "2026-01-01T00:00:01.000Z");
+      const beforeRepair = await system.readModel();
+      await Promise.all([dispatch(repair), dispatch(repair)]);
+      const events = Array.from(
+        await system.run(Stream.runCollect(engine.readEvents(beforeRepair.snapshotSequence))),
+      );
+      expect(events.map((event) => event.type)).toEqual(["thread.session-terminal-reconciled"]);
+      const repaired = await thread();
+      expect(repaired?.session).toMatchObject({
+        ...running,
+        status: "ready",
+        activeTurnId: null,
+        updatedAt: completedAt,
+      });
+      expect(repaired?.latestTurn).toMatchObject({
+        turnId,
+        state: "completed",
+        completedAt,
+        recovered: true,
+      });
+      expect(repaired?.messages).toEqual([
+        expect.objectContaining({ text: "Keep present text exactly", streaming: false }),
+      ]);
+      expect(repaired?.checkpoints).toEqual([]);
+      expect(repaired?.manualFollowUps).toEqual(stale.manualFollowUps);
+      await expect(
+        dispatch({
+          type: "thread.manual-follow-up.activate",
+          commandId: CommandId.make("recover-auto-follow-up"),
+          threadId,
+          followUpId,
+          activationMode: "automatic-after-settlement",
+          createdAt: completedAt,
+        }),
+      ).rejects.toMatchObject({ detail: expect.stringContaining("remains pending") });
+
+      await dispatch({
+        type: "thread.manual-follow-up.cancel",
+        commandId: CommandId.make("recover-cancel-queued"),
+        threadId,
+        followUpId,
+        createdAt: completedAt,
+      });
+      await dispatch({
+        type: "thread.auto-nudge.configure",
+        commandId: CommandId.make("recover-configure-auto-nudge"),
+        threadId,
+        expectedAuthorityRevision: 0,
+        maxRounds: 2,
+        mode: "steady-progress",
+        prompt: "Continue the task",
+        backgroundContinuation: true,
+        createdAt: completedAt,
+      });
+      const autoNudge = (await thread())?.autoNudge;
+      if (!autoNudge) throw new Error("Expected Auto Nudge configuration");
+      await expect(
+        dispatch({
+          type: "thread.auto-nudge.dispatch",
+          commandId: CommandId.make("recover-do-not-nudge"),
+          threadId,
+          expectedAuthorityRevision: autoNudge.authorityRevision,
+          completedTurnId: turnId,
+          dispatchSource: "background",
+          messageId: asMessageId("recover-nudge-message"),
+          createdAt: completedAt,
+        }),
+      ).rejects.toMatchObject({ detail: expect.stringContaining("completed turn") });
+
+      const successorId = asTurnId("recover-successor");
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("recover-new-session"),
+        threadId,
+        session: { ...running, activeTurnId: successorId, updatedAt: completedAt },
+        createdAt: completedAt,
+      });
+      await expect(
+        dispatch({ ...repair, commandId: CommandId.make("recover-old-proof-new-id") }),
+      ).rejects.toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+      expect((await thread())?.latestTurn).toMatchObject({
+        turnId: successorId,
+        state: "running",
+      });
+    } finally {
+      await system.dispose();
+    }
+  });
+
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {
     let nextSequence = 8;
     const eventStore: OrchestrationEventStoreShape = {

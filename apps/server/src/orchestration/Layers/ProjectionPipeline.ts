@@ -611,7 +611,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           checkpoint_turn_count,
           checkpoint_ref,
           checkpoint_status,
-          checkpoint_files_json
+          checkpoint_files_json,
+          terminal_reconciled
         )
         SELECT
           ${input.targetThreadId},
@@ -653,7 +654,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           checkpoint_turn_count,
           checkpoint_ref,
           checkpoint_status,
-          checkpoint_files_json
+          checkpoint_files_json,
+          terminal_reconciled
         FROM projection_turns
         WHERE thread_id = ${input.sourceThreadId}
           AND turn_id IS NOT NULL
@@ -1272,6 +1274,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.session-terminal-reconciled": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row) && row.value.latestTurnId === event.payload.turnId) {
+            yield* projectionThreadRepository.upsert({
+              ...row.value,
+              updatedAt: maxIso(row.value.updatedAt, event.occurredAt),
+            });
+          }
+          return;
+        }
+
         case "thread.session-set": {
           const existingRow = yield* projectionThreadRepository.getById({
             threadId: event.payload.threadId,
@@ -1545,6 +1560,15 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             // but it must not close assistant output from the continued turn.
             return;
           }
+          yield* closeStreamingMessagesForTerminalTurn({
+            threadId: event.payload.threadId,
+            turnId: event.payload.turnId,
+            updatedAt: event.payload.completedAt,
+          });
+          return;
+        }
+
+        case "thread.session-terminal-reconciled": {
           yield* closeStreamingMessagesForTerminalTurn({
             threadId: event.payload.threadId,
             turnId: event.payload.turnId,
@@ -1911,6 +1935,26 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         });
         return;
       }
+      if (event.type === "thread.session-terminal-reconciled") {
+        const { threadId, turnId, session, expectedSessionUpdatedAt } = event.payload;
+        const existing = yield* projectionThreadSessionRepository.getByThreadId({ threadId });
+        if (
+          Option.isSome(existing) &&
+          existing.value.activeTurnId === turnId &&
+          existing.value.status === "running" &&
+          existing.value.updatedAt === expectedSessionUpdatedAt &&
+          existing.value.providerName === session.providerName &&
+          existing.value.providerInstanceId === session.providerInstanceId
+        ) {
+          yield* projectionThreadSessionRepository.upsert({
+            ...existing.value,
+            status: session.status,
+            activeTurnId: null,
+            updatedAt: session.updatedAt,
+          });
+        }
+        return;
+      }
       if (event.type !== "thread.session-set") {
         return;
       }
@@ -2129,6 +2173,20 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.session-terminal-reconciled": {
+          const { threadId, turnId, completedAt, state } = event.payload;
+          const turn = yield* projectionTurnRepository.getByTurnId({ threadId, turnId });
+          if (Option.isSome(turn) && turn.value.state === "running") {
+            yield* projectionTurnRepository.upsertByTurnId({
+              ...turn.value,
+              state,
+              completedAt,
+              terminalReconciled: 1,
+            });
+          }
+          return;
+        }
+
         case "thread.session-set": {
           const turnId = event.payload.session.activeTurnId;
           const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
@@ -2342,6 +2400,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isSome(existingTurn)) {
             const preservesTurnLifecycle =
               event.payload.status === "missing" ||
+              existingTurn.value.terminalReconciled === 1 ||
               hasNewerActiveSessionEvidence(
                 Option.isSome(existingSession) ? existingSession.value : null,
                 event.payload.turnId,

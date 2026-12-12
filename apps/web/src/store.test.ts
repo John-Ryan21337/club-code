@@ -1226,6 +1226,68 @@ describe("incremental orchestration updates", () => {
     });
   });
 
+  it("repairs the current terminal indication and leaves a successor alone", () => {
+    const thread = makeThread();
+    const turnId = TurnId.make("lost-terminal");
+    const successorId = TurnId.make("successor-turn");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const startedAt = "2026-02-27T00:00:04.000Z";
+    const completedAt = "2026-02-27T00:00:05.000Z";
+    const runningSession = {
+      threadId: thread.id,
+      status: "running",
+      providerName: "codex",
+      providerInstanceId,
+      runtimeMode: "approval-required",
+      activeTurnId: turnId,
+      lastError: null,
+      updatedAt: startedAt,
+    } as const;
+    const running = applyOrchestrationEvent(
+      makeState(thread),
+      makeEvent("thread.session-set", { threadId: thread.id, session: runningSession }),
+      localEnvironmentId,
+    );
+    const recovered = makeEvent(
+      "thread.session-terminal-reconciled",
+      {
+        threadId: thread.id,
+        turnId,
+        session: { ...runningSession, status: "ready", activeTurnId: null, updatedAt: completedAt },
+        expectedSessionUpdatedAt: startedAt,
+        completedAt,
+        state: "completed",
+      },
+      { sequence: 3, occurredAt: completedAt },
+    );
+    const repaired = applyOrchestrationEvent(running, recovered, localEnvironmentId);
+    expect(threadsOf(repaired)[0]?.session).toMatchObject({ orchestrationStatus: "ready" });
+    expect(threadsOf(repaired)[0]?.latestTurn).toMatchObject({
+      turnId,
+      state: "completed",
+      completedAt,
+      recovered: true,
+    });
+    const succeeding = applyOrchestrationEvent(
+      running,
+      makeEvent(
+        "thread.session-set",
+        {
+          threadId: thread.id,
+          session: { ...runningSession, activeTurnId: successorId, updatedAt: completedAt },
+        },
+        { sequence: 2 },
+      ),
+      localEnvironmentId,
+    );
+    const afterLateRepair = applyOrchestrationEvent(succeeding, recovered, localEnvironmentId);
+    expect(threadsOf(afterLateRepair)[0]?.session?.activeTurnId).toBe(successorId);
+    expect(threadsOf(afterLateRepair)[0]?.latestTurn).toMatchObject({
+      turnId: successorId,
+      state: "running",
+    });
+  });
+
   it("retains the exact active Claude turn and its Stop target while considering a new mode", () => {
     const thread = makeThread();
     const activeTurnId = TurnId.make("claude-running");

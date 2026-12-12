@@ -979,6 +979,44 @@ export function projectEvent(
         };
       });
 
+    case "thread.session-terminal-reconciled": {
+      const { threadId, turnId, session, expectedSessionUpdatedAt, completedAt, state } =
+        event.payload;
+      const thread = nextBase.threads.find((entry) => entry.id === threadId);
+      const current = thread?.session;
+      const turn = thread?.latestTurn;
+      if (
+        !thread ||
+        !current ||
+        current.status !== "running" ||
+        current.activeTurnId !== turnId ||
+        current.updatedAt !== expectedSessionUpdatedAt ||
+        current.providerName !== session.providerName ||
+        current.providerInstanceId !== session.providerInstanceId ||
+        turn?.turnId !== turnId ||
+        turn.state !== "running"
+      ) {
+        return Effect.succeed(nextBase);
+      }
+      return Effect.succeed({
+        ...nextBase,
+        threads: updateThread(nextBase.threads, threadId, {
+          session,
+          latestTurn: { ...turn, state, completedAt, recovered: true },
+          messages: thread.messages.map((message) =>
+            message.role === "assistant" && message.turnId === turnId && message.streaming
+              ? {
+                  ...message,
+                  streaming: false,
+                  updatedAt: message.updatedAt > completedAt ? message.updatedAt : completedAt,
+                }
+              : message,
+          ),
+          updatedAt: thread.updatedAt > event.occurredAt ? thread.updatedAt : event.occurredAt,
+        }),
+      });
+    }
+
     case "thread.session-set":
       return Effect.gen(function* () {
         const payload = yield* decodeForEvent(
@@ -1087,6 +1125,9 @@ export function projectEvent(
                         assistantMessageId: isSameTurn
                           ? thread.latestTurn.assistantMessageId
                           : null,
+                        ...(isSameTurn && thread.latestTurn.recovered
+                          ? { recovered: true as const }
+                          : {}),
                       };
                     })()
                   : thread.latestTurn,
@@ -1251,6 +1292,7 @@ export function projectEvent(
 
         const preservesTurnLifecycle =
           payload.status === "missing" ||
+          (thread.latestTurn?.turnId === payload.turnId && thread.latestTurn.recovered) ||
           (thread.session?.activeTurnId === payload.turnId &&
             thread.session.updatedAt > payload.completedAt);
         const promotesLatestTurn =

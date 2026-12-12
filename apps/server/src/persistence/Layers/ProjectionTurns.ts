@@ -62,7 +62,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_ref,
           checkpoint_status,
           checkpoint_files_json,
-          checkpoint_completed_at
+          checkpoint_completed_at,
+          terminal_reconciled
         )
         VALUES (
           ${row.threadId},
@@ -79,7 +80,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           ${row.checkpointRef},
           ${row.checkpointStatus},
           ${row.checkpointFiles},
-          ${row.checkpointCompletedAt ?? null}
+          ${row.checkpointCompletedAt ?? null},
+          ${row.terminalReconciled ?? 0}
         )
         ON CONFLICT (thread_id, turn_id)
         DO UPDATE SET
@@ -95,7 +97,11 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_ref = excluded.checkpoint_ref,
           checkpoint_status = excluded.checkpoint_status,
           checkpoint_files_json = excluded.checkpoint_files_json,
-          checkpoint_completed_at = excluded.checkpoint_completed_at
+          checkpoint_completed_at = excluded.checkpoint_completed_at,
+          terminal_reconciled = CASE
+            WHEN excluded.state = 'running' THEN 0
+            ELSE MAX(projection_turns.terminal_reconciled, excluded.terminal_reconciled)
+          END
       `,
   });
 
@@ -192,7 +198,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_ref AS "checkpointRef",
           checkpoint_status AS "checkpointStatus",
           checkpoint_files_json AS "checkpointFiles",
-          checkpoint_completed_at AS "checkpointCompletedAt"
+          checkpoint_completed_at AS "checkpointCompletedAt",
+          terminal_reconciled AS "terminalReconciled"
         FROM projection_turns
         WHERE thread_id = ${threadId}
         ORDER BY
@@ -226,7 +233,8 @@ const makeProjectionTurnRepository = Effect.gen(function* () {
           checkpoint_ref AS "checkpointRef",
           checkpoint_status AS "checkpointStatus",
           checkpoint_files_json AS "checkpointFiles",
-          checkpoint_completed_at AS "checkpointCompletedAt"
+          checkpoint_completed_at AS "checkpointCompletedAt",
+          terminal_reconciled AS "terminalReconciled"
         FROM projection_turns
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}

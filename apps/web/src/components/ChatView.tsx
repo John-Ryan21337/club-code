@@ -6480,6 +6480,7 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread &&
     activeThread &&
     activeLatestTurn?.state === "completed" &&
+    activeLatestTurn.recovered !== true &&
     activeLatestTurn.completedAt
       ? activeLatestTurn.turnId
       : null;
@@ -7438,7 +7439,7 @@ export default function ChatView(props: ChatViewProps) {
         : allThreads;
       for (const queuedThread of orderedThreads) {
         const item = queuedThread.manualFollowUps[0];
-        if (!item || item.status !== "queued") {
+        if (!item || item.status !== "queued" || queuedThread.latestTurn?.recovered === true) {
           continue;
         }
         const itemKey = manualFollowUpMapKey(queuedThread.environmentId, queuedThread.id, item.id);

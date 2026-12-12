@@ -30,9 +30,13 @@ import {
 } from "../../observability/Metrics.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
+import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
+import { ProjectionThreadSessionRepository } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -41,6 +45,7 @@ import {
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
+import { canReconcileTerminalSession } from "../terminalSessionReconciliation.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -88,6 +93,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
+  const projectionThreadRepository = yield* ProjectionThreadRepository;
+  const projectionThreadSessionRepository = yield* ProjectionThreadSessionRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
 
@@ -172,6 +179,35 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
+              if (command.type === "thread.session.reconcile-terminal") {
+                const { threadId, turnId } = command;
+                const [thread, session, turn, pending] = yield* Effect.all([
+                  projectionThreadRepository.getById({ threadId }),
+                  projectionThreadSessionRepository.getByThreadId({ threadId }),
+                  projectionTurnRepository.getByTurnId({ threadId, turnId }),
+                  projectionTurnRepository.getPendingTurnStartByThreadId({ threadId }),
+                ]);
+                if (
+                  Option.isNone(thread) ||
+                  thread.value.latestTurnId !== turnId ||
+                  thread.value.pendingApprovalCount > 0 ||
+                  thread.value.pendingUserInputCount > 0 ||
+                  Option.isSome(pending) ||
+                  !canReconcileTerminalSession(
+                    {
+                      id: thread.value.threadId,
+                      session: Option.getOrNull(session),
+                      latestTurn: Option.getOrNull(turn),
+                    },
+                    command,
+                  )
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The running turn changed or has pending work.",
+                  });
+                }
+              }
               if (command.type === "thread.session.set" && command.expectedPendingTurnStart) {
                 const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
                   threadId: command.threadId,
@@ -328,7 +364,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandInvariantError(error)) {
+            // An operator can resolve a pending request after a repair attempt.
+            // Keep only successful receipts for this retryable command.
+            if (
+              isOrchestrationCommandInvariantError(error) &&
+              envelope.command.type !== "thread.session.reconcile-terminal"
+            ) {
               yield* commandReceiptRepository
                 .upsert({
                   commandId: envelope.command.commandId,
@@ -419,4 +460,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 export const OrchestrationEngineLive = Layer.effect(
   OrchestrationEngineService,
   makeOrchestrationEngine,
-).pipe(Layer.provide(ProjectionTurnRepositoryLive));
+).pipe(
+  Layer.provide(ProjectionTurnRepositoryLive),
+  Layer.provide(ProjectionThreadRepositoryLive),
+  Layer.provide(ProjectionThreadSessionRepositoryLive),
+);

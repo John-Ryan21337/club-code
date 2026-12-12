@@ -520,6 +520,8 @@ export const OrchestrationLatestTurn = Schema.Struct({
   completedAt: Schema.NullOr(IsoDateTime),
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  /** A repair of an earlier turn does not authorize another send. */
+  recovered: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationLatestTurn = typeof OrchestrationLatestTurn.Type;
 
@@ -1223,6 +1225,20 @@ const ThreadSessionSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+const ReconciledTerminalTurnState = Schema.Literals(["completed", "error", "interrupted"]);
+
+const ThreadSessionReconcileTerminalCommand = Schema.Struct({
+  type: Schema.Literal("thread.session.reconcile-terminal"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  provider: ProviderDriverKind,
+  providerInstanceId: ProviderInstanceId,
+  expectedSessionUpdatedAt: IsoDateTime,
+  completedAt: IsoDateTime,
+  state: ReconciledTerminalTurnState,
+});
+
 const ThreadManualFollowUpAcceptCommand = Schema.Struct({
   type: Schema.Literal("thread.manual-follow-up.accept"),
   commandId: CommandId,
@@ -1343,6 +1359,7 @@ const ThreadGoalSyncCommand = Schema.Struct({
 
 const InternalOrchestrationCommand = Schema.Union([
   ThreadSessionSetCommand,
+  ThreadSessionReconcileTerminalCommand,
   ThreadManualFollowUpAcceptCommand,
   ThreadManualFollowUpReleaseCommand,
   ThreadManualFollowUpDeferCommand,
@@ -1398,6 +1415,7 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.reverted",
   "thread.session-stop-requested",
   "thread.session-set",
+  "thread.session-terminal-reconciled",
   "thread.goal-set-requested",
   "thread.goal-clear-requested",
   "thread.goal-synced",
@@ -1679,6 +1697,15 @@ export const ThreadSessionSetPayload = Schema.Struct({
   terminalTurnRecovery: Schema.optional(TerminalTurnRecoveryReason),
 });
 
+const ThreadSessionTerminalReconciledPayload = Schema.Struct({
+  threadId: ThreadId,
+  turnId: TurnId,
+  session: OrchestrationSession,
+  expectedSessionUpdatedAt: IsoDateTime,
+  completedAt: IsoDateTime,
+  state: ReconciledTerminalTurnState,
+});
+
 export const ThreadGoalSetRequestedPayload = Schema.Struct({
   ...ProviderThreadGoalSetInput.fields,
   replaceExisting: Schema.optional(Schema.Boolean),
@@ -1909,6 +1936,11 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.session-set"),
     payload: ThreadSessionSetPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.session-terminal-reconciled"),
+    payload: ThreadSessionTerminalReconciledPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

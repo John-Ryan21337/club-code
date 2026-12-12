@@ -70,6 +70,7 @@ function isThreadDetailEvent(event: OrchestrationEvent): boolean {
     event.type === "thread.turn-diff-completed" ||
     event.type === "thread.reverted" ||
     event.type === "thread.session-set" ||
+    event.type === "thread.session-terminal-reconciled" ||
     event.type === "thread.auto-nudge-configured" ||
     event.type === "thread.auto-nudge-stopped" ||
     event.type === "thread.auto-nudge-dispatched" ||
