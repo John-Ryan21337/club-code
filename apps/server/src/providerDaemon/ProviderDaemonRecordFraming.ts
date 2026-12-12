@@ -5,7 +5,7 @@ import { ProviderDaemonEventRecord, ProviderRuntimeEvent } from "@cafecode/contr
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import {
   ASSISTANT_COMPLETION_MAX_BYTES,
-  isProviderAssistantCompletion,
+  providerRuntimeEventMaxBytes,
 } from "@cafecode/shared/providerRuntimeEventCompaction";
 import * as Schema from "effect/Schema";
 
@@ -41,10 +41,10 @@ function classifyRecord(record: ProviderDaemonEventRecord, bytes: number): boole
   if (bytes <= PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes) return false;
   const eventBytes = Buffer.byteLength(encodeEvent(record.event));
   if (eventBytes <= PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes) return false;
+  const eventLimit = providerRuntimeEventMaxBytes(record.event);
   if (
-    !isProviderAssistantCompletion(record.event) ||
-    eventBytes > ASSISTANT_COMPLETION_MAX_BYTES ||
-    bytes > ASSISTANT_COMPLETION_MAX_BYTES + RECORD_ENVELOPE_BYTES ||
+    eventBytes > eventLimit ||
+    bytes > eventLimit + RECORD_ENVELOPE_BYTES ||
     !Number.isSafeInteger(record.cursor)
   ) {
     throw new RangeError("provider daemon event record exceeds its canonical byte limit");

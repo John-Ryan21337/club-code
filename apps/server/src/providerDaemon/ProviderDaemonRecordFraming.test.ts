@@ -21,6 +21,7 @@ type EventRecord = ProviderDaemonEventRecord;
 
 const date = "2026-12-12T14:00:00.000Z";
 const finalText = "  " + "\u{1f375}\\\n\u672c".repeat(90_000) + " \n";
+const deltaText = "  " + '\u{1f331}"\t\u6f22'.repeat(72_000) + " \n";
 const decodeRecord = Schema.decodeUnknownSync(ProviderDaemonEventRecord);
 const encodeRecord = Schema.encodeSync(Schema.fromJsonString(ProviderDaemonEventRecord));
 const records = [
@@ -36,6 +37,20 @@ const records = [
       createdAt: date,
       type: "item.completed",
       payload: { itemType: "assistant_message", status: "completed", detail: finalText },
+    },
+  }),
+  decodeRecord({
+    cursor: 2,
+    emittedAt: date,
+    event: {
+      eventId: "large-assistant-delta",
+      provider: "codex",
+      threadId: "second-thread",
+      turnId: "second-turn",
+      itemId: "second-item",
+      createdAt: date,
+      type: "content.delta",
+      payload: { streamKind: "assistant_text", delta: deltaText },
     },
   }),
   decodeRecord({
@@ -63,7 +78,8 @@ async function withLoopback(
   });
   try {
     const address = server.address();
-    if (address === null || typeof address === "string") throw new Error("Expected a TCP endpoint.");
+    if (address === null || typeof address === "string")
+      throw new Error("Expected a TCP endpoint.");
     await check({
       httpBaseUrl: "http://127.0.0.1:" + address.port,
       token: "provider-daemon-transport-fixture",
@@ -98,7 +114,7 @@ function journalFixture(events: ReadonlyArray<EventRecord>): ProviderDaemonPersi
   };
 }
 
-it("streams a large Unicode completion exactly once, then delivers an interleaved thread", async () => {
+it("streams large Unicode completions and deltas exactly once across interleaved threads", async () => {
   const done = new AbortController();
   const accepted: EventRecord[] = [];
   await withLoopback(
@@ -130,7 +146,7 @@ it("streams a large Unicode completion exactly once, then delivers an interleave
   expect(accepted).toEqual(records);
 });
 
-const [completion, ordinary] = records;
+const [completion, delta, ordinary] = records;
 
 function completionLines(cursor = 2) {
   return [
@@ -162,7 +178,7 @@ it("keeps ordinary bytes and rejects unsupported or ambiguous negotiation", () =
   ).toBe(true);
 });
 
-it("limits ordinary events to 256 KiB and allows only assistant finals up to 1 MiB", () => {
+it("limits ordinary events to 256 KiB and assistant completions and text deltas to 1 MiB", () => {
   expect(() =>
     encodeProviderDaemonRecord(
       decodeRecord({
@@ -179,6 +195,25 @@ it("limits ordinary events to 256 KiB and allows only assistant finals up to 1 M
           ...completion.event,
           payload: { itemType: "assistant_message", detail: "a".repeat(1024 * 1024) },
         },
+      }),
+    ),
+  ).toThrow("provider daemon event record exceeds its canonical byte limit");
+  expect(() =>
+    encodeProviderDaemonRecord(
+      decodeRecord({
+        ...delta,
+        event: {
+          ...delta.event,
+          payload: { streamKind: "assistant_text", delta: "a".repeat(1024 * 1024) },
+        },
+      }),
+    ),
+  ).toThrow("provider daemon event record exceeds its canonical byte limit");
+  expect(() =>
+    encodeProviderDaemonRecord(
+      decodeRecord({
+        ...delta,
+        event: { ...delta.event, payload: { streamKind: "command_output", delta: deltaText } },
       }),
     ),
   ).toThrow("provider daemon event record exceeds its canonical byte limit");
