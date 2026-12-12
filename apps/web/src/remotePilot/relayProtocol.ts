@@ -1,3 +1,5 @@
+import { RemotePilotPairingError, type RemotePilotConnectionMode } from "./relayConfiguration";
+
 export const REMOTE_PILOT_INVITE_MS = 5 * 60_000;
 export const REMOTE_PILOT_FRAME_LIMIT = 1_024;
 export const REMOTE_PILOT_SIGNAL_LIMIT = 12_288;
@@ -14,7 +16,13 @@ export type RemotePilotMessage =
 
 export type RemotePilotSide = "host" | "guest";
 
-type SignalBase = { v: 1; id: string; expiresAt: number; sdp: string };
+type SignalBase = {
+  v: 2;
+  id: string;
+  expiresAt: number;
+  mode: RemotePilotConnectionMode;
+  sdp: string;
+};
 export type Offer = SignalBase & { type: "offer" };
 export type Answer = SignalBase & { type: "answer"; offerDigest: string };
 type Signal = Offer | Answer;
@@ -124,23 +132,30 @@ export function decodeRemotePilotSignal(input: string, type: Signal["type"], now
   if (
     !signal ||
     signal.type !== type ||
-    signal.v !== 1 ||
+    signal.v !== 2 ||
     !isKey(signal.id) ||
     typeof signal.expiresAt !== "number" ||
     !Number.isSafeInteger(signal.expiresAt) ||
     signal.expiresAt <= now ||
     signal.expiresAt > now + REMOTE_PILOT_INVITE_MS + 30_000 ||
-    typeof signal.sdp !== "string"
+    typeof signal.sdp !== "string" ||
+    (signal.mode !== "direct" && signal.mode !== "turn")
   ) {
     throw new Error("The pairing text is invalid or expired.");
   }
-  const base = { v: 1 as const, id: signal.id, expiresAt: signal.expiresAt, sdp: signal.sdp };
-  if (type === "offer" && hasKeys(signal, "v", "id", "expiresAt", "sdp", "type")) {
+  const base: SignalBase = {
+    v: 2,
+    id: signal.id,
+    expiresAt: signal.expiresAt,
+    mode: signal.mode,
+    sdp: signal.sdp,
+  };
+  if (type === "offer" && hasKeys(signal, "v", "id", "expiresAt", "mode", "sdp", "type")) {
     return { ...base, type };
   }
   if (
     type === "answer" &&
-    hasKeys(signal, "v", "id", "expiresAt", "sdp", "type", "offerDigest") &&
+    hasKeys(signal, "v", "id", "expiresAt", "mode", "sdp", "type", "offerDigest") &&
     typeof signal.offerDigest === "string" &&
     DIGEST.test(signal.offerDigest)
   ) {
@@ -150,9 +165,13 @@ export function decodeRemotePilotSignal(input: string, type: Signal["type"], now
 }
 
 export async function hashRemotePilotSignal(input: Signal): Promise<string> {
+  const { v, id, expiresAt, mode, sdp, type } = input;
+  const signal = { v, id, expiresAt, mode, sdp, type };
+  const transcript =
+    input.type === "answer" ? { ...signal, offerDigest: input.offerDigest } : signal;
   return hex(
     new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(input))),
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(transcript))),
     ),
   );
 }
@@ -188,20 +207,45 @@ function isLocalAddress(address: string): boolean {
   }
 }
 
-function normalizeCandidate(line: string): string | null {
-  const host =
-    /^a=(candidate:[\w+/-]{1,32} 1 udp) (\d{1,10}) (\S+) (\d{1,5}) typ host(?: .*)?$/i.exec(line);
-  if (!host) return null;
-  const [, prefix, priority = "", address = "", port = ""] = host;
+function normalizeRelayAddress(address: string): string | null {
+  // The peer sees the allocation's IP only. Relay candidates never need
+  // a DNS lookup or the sender's related address.
+  if (/^(?:(?:0|[1-9]\d{0,2})\.){3}(?:0|[1-9]\d{0,2})$/.test(address)) {
+    const octets = address.split(".").map(Number);
+    const first = octets[0] ?? 0;
+    return first > 0 && first < 224 && octets.every((octet) => octet <= 255) ? address : null;
+  }
+  if (!/^[0-9a-f:]+$/i.test(address)) return null;
+  try {
+    const normalized = new URL(`https://[${address}]`).hostname.slice(1, -1);
+    return normalized !== "::" && !/^ff[0-9a-f]{2}:/.test(normalized) ? normalized : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeCandidate(line: string, mode: RemotePilotConnectionMode): string | null {
+  const candidate =
+    /^a=candidate:([\w+/-]{1,32}) 1 udp (\d{1,10}) (\S+) (\d{1,5}) typ (host|relay)(?: .*)?$/i.exec(
+      line,
+    );
+  if (!candidate) return null;
+  const [, foundation, priority = "", address = "", port = "", type] = candidate;
   if (
     Number(priority) < 1 ||
     Number(priority) > 0xffff_ffff ||
     Number(port) < 1024 ||
-    Number(port) > 65_535 ||
-    !isLocalAddress(address)
+    Number(port) > 65_535
   )
     return null;
-  return `${prefix} ${Number(priority)} ${address} ${Number(port)} typ host`;
+  const allowedType = mode === "turn" ? "relay" : "host";
+  if (type?.toLowerCase() !== allowedType) return null;
+  const normalizedAddress =
+    mode === "turn" ? normalizeRelayAddress(address) : isLocalAddress(address) ? address : null;
+  if (!normalizedAddress) return null;
+  // RFC 8656 section 3.1 keeps the relay-to-peer path on UDP even with a
+  // TLS-over-TCP client. Copy only the candidate's required fields.
+  return `candidate:${foundation} 1 udp ${Number(priority)} ${normalizedAddress} ${Number(port)} typ ${allowedType}`;
 }
 
 type PilotSdp = {
@@ -240,10 +284,15 @@ export function decodeRemotePilotSdp(signal: Signal): PilotSdp {
     throw new Error("The pairing text does not contain a supported data channel.");
   }
   const candidates = Array.from(
-    new Set(lines.map(normalizeCandidate).filter((value): value is string => value !== null)),
+    new Set(
+      lines
+        .map((line) => normalizeCandidate(line, signal.mode))
+        .filter((value): value is string => value !== null),
+    ),
     (candidate) => ({ candidate, sdpMid: mid, sdpMLineIndex: 0 }),
   );
   if (candidates.length === 0 || candidates.length > CANDIDATE_LIMIT) {
+    if (signal.mode === "turn") throw new RemotePilotPairingError("turn-failed");
     throw new Error("No supported direct peer connection was found.");
   }
   return {

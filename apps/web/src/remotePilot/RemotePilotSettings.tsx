@@ -12,10 +12,17 @@ import { useUiStateStore } from "~/uiStateStore";
 
 import { bindClubPilotScope, isPilotProjectShareable } from "./clubScope";
 import { REMOTE_PILOT_SIGNAL_LIMIT } from "./relay";
+import type { RemotePilotConnectionMode, RemotePilotTurnSettings } from "./relayConfiguration";
 import { createRemotePilotSession, INITIAL_PILOT_VIEW, type PilotView } from "./session";
 
 type PilotSession = ReturnType<typeof createRemotePilotSession>;
 type PilotMode = "host" | "viewer";
+const EMPTY_TURN_SETTINGS: RemotePilotTurnSettings = {
+  host: "",
+  port: "5349",
+  username: "",
+  password: "",
+};
 
 export function RemotePilotSettings({ isOwner }: { isOwner: boolean }) {
   const [enabled, setEnabled] = useState(false);
@@ -28,7 +35,7 @@ export function RemotePilotSettings({ isOwner }: { isOwner: boolean }) {
     <SettingsSection id="remote-pilot" title="Remote pilot">
       <SettingsRow
         title="Share live conversation status"
-        description="Sign in on both devices to the same Club Code server. Pair on a private network to share one conversation’s status and review Stop requests."
+        description="Sign in on both devices to the same Club Code server. Share one conversation’s status and review Stop requests."
         control={
           <Button
             variant="outline"
@@ -67,6 +74,8 @@ function PilotPanel({
   const [mode, setMode] = useState<PilotMode>("viewer");
   const [threadId, setThreadId] = useState<ThreadId | "">("");
   const [offerText, setOfferText] = useState("");
+  const [turnDraft, setTurnDraft] = useState<RemotePilotTurnSettings | null>(null);
+  const [connectionMode, setConnectionMode] = useState<RemotePilotConnectionMode>("direct");
   const [view, setView] = useState<PilotView | null>(null);
   const [activeSession, setActiveSession] = useState<PilotSession | null>(null);
   const controller = useRef<PilotSession | null>(null);
@@ -96,10 +105,18 @@ function PilotPanel({
   }, [projects, privacyEnabled, hiddenProjectKeys, threadIds, threadShells]);
   const selectedConversation = conversations.find((conversation) => conversation.id === threadId);
   // Clear revoked selections before rendering so unhide always requires a new selection.
-  if (threadId && !selectedConversation) setThreadId("");
+  if (threadId && !selectedConversation) {
+    setThreadId("");
+    setTurnDraft(null);
+  }
+  const turnSelected = turnDraft !== null;
 
   useEffect(() => {
-    const onPageHide = () => controller.current?.close();
+    const onPageHide = () => {
+      setTurnDraft(null);
+      setOfferText("");
+      controller.current?.close();
+    };
     window.addEventListener("pagehide", onPageHide);
     return () => {
       window.removeEventListener("pagehide", onPageHide);
@@ -109,10 +126,36 @@ function PilotPanel({
     };
   }, []);
 
+  useEffect(() => {
+    if (!turnSelected) return;
+    try {
+      const binding = bindClubPilotScope(
+        environmentId,
+        mode === "host" && threadId ? threadId : undefined,
+      );
+      return binding.observeScope(() => {
+        if (!binding.isScopeAvailable()) setTurnDraft(null);
+      });
+    } catch {
+      setTurnDraft(null);
+    }
+  }, [turnSelected, environmentId, mode, threadId]);
+
+  function chooseRole(next: PilotMode) {
+    if (next === mode) return;
+    setTurnDraft(null);
+    setOfferText("");
+    setMode(next);
+  }
+
   function begin() {
     if (controller.current) return;
     const selectedThreadId = mode === "host" ? selectedConversation?.id : undefined;
     if (mode === "host" && (!canHost || !selectedThreadId)) return;
+    const offer = offerText.trim();
+    setOfferText("");
+    setConnectionMode(turnDraft ? "turn" : "direct");
+    setTurnDraft(null);
     try {
       const binding = bindClubPilotScope(environmentId, selectedThreadId);
       const session = createRemotePilotSession(
@@ -127,15 +170,15 @@ function PilotPanel({
                 });
               },
             }
-          : { role: "viewer", offer: offerText.trim() },
+          : { role: "viewer", offer },
         binding,
         (next) => {
           if (controller.current === session) setView(next);
         },
+        turnDraft ? { mode: "turn", turn: turnDraft } : undefined,
       );
       controller.current = session;
       setActiveSession(session);
-      setOfferText("");
       setView(INITIAL_PILOT_VIEW);
       void session.start();
     } catch {
@@ -151,6 +194,8 @@ function PilotPanel({
     const session = controller.current;
     controller.current = null;
     session?.close();
+    setTurnDraft(null);
+    setOfferText("");
     setActiveSession(null);
     setView(null);
   }
@@ -164,14 +209,14 @@ function PilotPanel({
               <Button
                 variant={mode === "host" ? "default" : "outline"}
                 aria-pressed={mode === "host"}
-                onClick={() => setMode("host")}
+                onClick={() => chooseRole("host")}
               >
                 Share a conversation
               </Button>
               <Button
                 variant={mode === "viewer" ? "default" : "outline"}
                 aria-pressed={mode === "viewer"}
-                onClick={() => setMode("viewer")}
+                onClick={() => chooseRole("viewer")}
               >
                 Join a remote pilot
               </Button>
@@ -186,13 +231,14 @@ function PilotPanel({
                 id={inputId}
                 className="min-h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-ring/60"
                 value={selectedConversation?.id ?? ""}
-                onChange={(event) =>
+                onChange={(event) => {
+                  setTurnDraft(null);
                   setThreadId(
                     conversations.find(
                       (conversation) => conversation.id === event.currentTarget.value,
                     )?.id ?? "",
-                  )
-                }
+                  );
+                }}
               >
                 <option value="">Select a conversation</option>
                 {conversations.map((conversation) => (
@@ -201,11 +247,6 @@ function PilotPanel({
                   </option>
                 ))}
               </select>
-              <div>
-                <Button disabled={!selectedConversation} onClick={begin}>
-                  Create offer
-                </Button>
-              </div>
             </>
           ) : (
             <>
@@ -219,22 +260,38 @@ function PilotPanel({
                 spellCheck={false}
                 onChange={(event) => setOfferText(event.target.value)}
               />
-              <div>
-                <Button disabled={!offerText.trim()} onClick={begin}>
-                  Create answer
-                </Button>
-              </div>
             </>
           )}
+          <PilotConnectionSettings value={turnDraft} onChange={setTurnDraft} />
+          <div>
+            <Button
+              disabled={mode === "host" ? !selectedConversation : !offerText.trim()}
+              onClick={begin}
+            >
+              {mode === "host" ? "Create offer" : "Create answer"}
+            </Button>
+          </div>
         </>
       ) : null}
-      {view?.phase === "starting" ? <p role="status">Preparing the direct connection…</p> : null}
+      {view?.phase === "starting" ? (
+        <p role="status">
+          {connectionMode === "turn"
+            ? "Preparing the TURN relay…"
+            : "Preparing the direct connection…"}
+        </p>
+      ) : null}
       {view?.phase === "pairing" && activeSession ? (
-        <PairingControls mode={mode} view={view} session={activeSession} />
+        <PairingControls
+          mode={mode}
+          connectionMode={connectionMode}
+          view={view}
+          session={activeSession}
+        />
       ) : null}
       {view?.phase === "connected" && activeSession ? (
         <PilotActivityControls
           mode={mode}
+          connectionMode={connectionMode}
           view={view}
           session={activeSession}
           conversationTitle={selectedConversation?.title}
@@ -256,12 +313,89 @@ function PilotPanel({
   );
 }
 
+function PilotConnectionSettings({
+  value,
+  onChange,
+}: {
+  value: RemotePilotTurnSettings | null;
+  onChange: (value: RemotePilotTurnSettings | null) => void;
+}) {
+  return (
+    <div className="grid gap-2">
+      <label className="flex items-center gap-2 text-xs font-medium">
+        <input
+          type="checkbox"
+          checked={value !== null}
+          onChange={(event) => onChange(event.currentTarget.checked ? EMPTY_TURN_SETTINGS : null)}
+        />
+        Use a TURN relay
+      </label>
+      {value ? (
+        <fieldset className="grid gap-3 rounded-lg border border-border/60 p-3">
+          <legend className="px-1 text-xs font-medium">TURN over TLS for this session</legend>
+          <p className="text-xs text-muted-foreground">
+            Enable TURN on both devices and enter temporary credentials on each. Pairing text
+            includes the allocated relay address. The relay service can see IP addresses and
+            connection timing.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="grid gap-1 text-xs">
+              TURN server host
+              <Input
+                value={value.host}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={253}
+                onChange={(event) => onChange({ ...value, host: event.currentTarget.value })}
+              />
+            </label>
+            <label className="grid gap-1 text-xs">
+              TURN server port
+              <Input
+                value={value.port}
+                autoComplete="off"
+                inputMode="numeric"
+                maxLength={5}
+                onChange={(event) => onChange({ ...value, port: event.currentTarget.value })}
+              />
+            </label>
+            <label className="grid gap-1 text-xs">
+              Temporary TURN username
+              <Input
+                value={value.username}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={256}
+                onChange={(event) => onChange({ ...value, username: event.currentTarget.value })}
+              />
+            </label>
+            <label className="grid gap-1 text-xs">
+              Temporary TURN password
+              <Input
+                type="password"
+                value={value.password}
+                autoComplete="off"
+                maxLength={256}
+                onChange={(event) => onChange({ ...value, password: event.currentTarget.value })}
+              />
+            </label>
+          </div>
+        </fieldset>
+      ) : null}
+    </div>
+  );
+}
+
 function PairingControls({
   mode,
+  connectionMode,
   view,
   session,
 }: {
   mode: PilotMode;
+  connectionMode: RemotePilotConnectionMode;
   view: PilotView;
   session: PilotSession;
 }) {
@@ -282,8 +416,10 @@ function PairingControls({
   return (
     <div className="grid gap-3">
       <p className="text-xs text-muted-foreground">
-        Send the {outgoingLabel.toLowerCase()} only to the person you want to pair with. Use the
-        same private network.
+        Send the {outgoingLabel.toLowerCase()} only to the person you want to pair with.{" "}
+        {connectionMode === "turn"
+          ? "Enable TURN on both devices."
+          : "Use the same private network."}
       </p>
       <label htmlFor={outgoingId} className="text-xs font-medium">
         {outgoingLabel} to share
@@ -370,18 +506,26 @@ function PairingControls({
           )}
         </>
       ) : null}
-      {view.confirmed ? <p role="status">Waiting for the direct connection.</p> : null}
+      {view.confirmed ? (
+        <p role="status">
+          {connectionMode === "turn"
+            ? "Waiting for the TURN relay."
+            : "Waiting for the direct connection."}
+        </p>
+      ) : null}
     </div>
   );
 }
 
 function PilotActivityControls({
   mode,
+  connectionMode,
   view,
   session,
   conversationTitle,
 }: {
   mode: PilotMode;
+  connectionMode: RemotePilotConnectionMode;
   view: PilotView;
   session: PilotSession;
   conversationTitle: string | undefined;
@@ -390,7 +534,7 @@ function PilotActivityControls({
   return (
     <>
       <p role="status" className="font-medium">
-        Direct connection active
+        {connectionMode === "turn" ? "TURN relay active" : "Direct connection active"}
       </p>
       {mode === "host" && conversationTitle ? (
         <p className="break-words">Sharing {conversationTitle}</p>

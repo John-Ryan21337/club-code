@@ -52,7 +52,7 @@ vi.mock("../../remotePilot/relay", async (importOriginal) => ({
   createRemotePilotOffer: mock.createOffer,
 }));
 
-it.each(["local review", "meeting privacy", "project removal"] as const)(
+it.each(["local review", "meeting privacy", "project removal", "TURN relay"] as const)(
   "pairs with explicit owner permission and keeps the conversation scoped through %s",
   async (scenario) => {
     const code = "1234-5678-90ab-cdef-1234-5678";
@@ -154,6 +154,8 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
         });
         const proof = JSON.parse(String(options?.body));
         expect(proof.offerDigest).toBe(offerDigest);
+        expect(String(options?.body)).not.toContain("synthetic");
+        expect(String(options?.body)).not.toContain("relay.example");
         if (proof.action === "check") expect(proof.answerDigest).toBe(answerDigest);
         return new Response(null, { status: 204 });
       }
@@ -211,6 +213,9 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       await expect.element(page.getByRole("heading", { name: "Remote pilot" })).toBeVisible();
       expect(auth).not.toHaveBeenCalled();
       await page.getByRole("button", { name: "Open remote pilot" }).click();
+      const turnToggle = page.getByRole("checkbox", { name: "Use a TURN relay" });
+      await expect.element(turnToggle).not.toBeChecked();
+      expect(mock.createOffer).not.toHaveBeenCalled();
       if (scenario === "local review" && import.meta.env.VITE_CAPTURE_REMOTE_PILOT === "1") {
         await page.viewport(390, 844);
         await page.screenshot({
@@ -225,6 +230,21 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       expect(select.element().textContent).not.toContain("Private");
       expect(select.element().textContent).not.toContain("Orphan");
       await select.selectOptions(threadId);
+      if (scenario === "TURN relay") {
+        await turnToggle.click();
+        await page.getByLabelText("TURN server host").fill("relay.example");
+        await page.getByLabelText("Temporary TURN username").fill("synthetic-user");
+        await page.getByLabelText("Temporary TURN password").fill("synthetic-password");
+        await turnToggle.click();
+        await turnToggle.click();
+        await expect.element(page.getByLabelText("Temporary TURN username")).toHaveValue("");
+        await expect.element(page.getByLabelText("Temporary TURN password")).toHaveValue("");
+        await page.getByLabelText("TURN server host").fill("relay.example");
+        await page.getByLabelText("Temporary TURN username").fill("synthetic-user");
+        await page.getByLabelText("Temporary TURN password").fill("synthetic-password");
+        expect(auth).not.toHaveBeenCalled();
+        expect(mock.createOffer).not.toHaveBeenCalled();
+      }
       if (scenario === "meeting privacy") {
         privacy.setProjectMeetingPrivacyHidden(publicProjectKey, true);
         await expect.element(select).toHaveValue("");
@@ -235,6 +255,22 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       }
       await createOffer.click();
       await expect.element(page.getByLabelText("Offer to share")).toHaveValue("test-offer");
+      if (scenario === "TURN relay") {
+        expect(options?.transport).toEqual({
+          mode: "turn",
+          turn: {
+            host: "relay.example",
+            port: "5349",
+            username: "synthetic-user",
+            password: "synthetic-password",
+          },
+        });
+        await expect
+          .element(page.getByLabelText("Temporary TURN password"))
+          .not.toBeInTheDocument();
+      } else {
+        expect(options?.transport).toBeUndefined();
+      }
       await page.getByLabelText("Answer from the other device").fill("test-answer");
       await page.getByRole("button", { name: "Use answer" }).click();
       await page.getByLabelText("Code from the other device").fill("invalid-code");
@@ -243,7 +279,15 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       expect(relay.send).not.toHaveBeenCalled();
       await page.getByLabelText("Code from the other device").fill(code);
       await page.getByRole("button", { name: "Confirm pairing" }).click();
-      await expect.element(page.getByText("Waiting for the direct connection.")).toBeVisible();
+      await expect
+        .element(
+          page.getByText(
+            scenario === "TURN relay"
+              ? "Waiting for the TURN relay."
+              : "Waiting for the direct connection.",
+          ),
+        )
+        .toBeVisible();
       options?.onStateChange?.("connected");
       await expect.element(page.getByText("A turn is running.")).toBeVisible();
 
@@ -257,7 +301,18 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       });
       await expect.element(page.getByText("The other device requests a Stop.")).toBeVisible();
       expect(router.state.location.pathname).toBe("/settings/connections");
-      if (scenario !== "local review") {
+      if (scenario === "TURN relay") {
+        await expect.element(page.getByText("TURN relay active")).toBeVisible();
+        await page.getByRole("button", { name: "End session" }).click();
+        await expect.element(turnToggle).not.toBeChecked();
+        await turnToggle.click();
+        await expect.element(page.getByLabelText("TURN server host")).toHaveValue("");
+        await expect.element(page.getByLabelText("Temporary TURN username")).toHaveValue("");
+        await expect.element(page.getByLabelText("Temporary TURN password")).toHaveValue("");
+        await page.getByLabelText("Temporary TURN password").fill("synthetic-cancel");
+        await page.getByRole("button", { name: "Join a remote pilot" }).click();
+        await expect.element(turnToggle).not.toBeChecked();
+      } else if (scenario !== "local review") {
         if (scenario === "meeting privacy") {
           privacy.setProjectMeetingPrivacyHidden(publicProjectKey, true);
         } else {
@@ -287,6 +342,7 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
     } finally {
       await screen.unmount();
       auth.mockRestore();
+      mock.createOffer.mockReset();
       privacy.setMeetingPrivacyEnabled(false);
       privacy.clearMeetingPrivacyHiddenProjects();
       resetWsConnectionStateForTests();

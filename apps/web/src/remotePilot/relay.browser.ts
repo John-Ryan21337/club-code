@@ -6,6 +6,7 @@ import {
   createRemotePilotOffer,
   type RemotePilotRelay,
 } from "./relay";
+import { createRemotePilotPeerConfiguration } from "./relayConfiguration";
 
 const relays: RemotePilotRelay[] = [];
 
@@ -45,6 +46,39 @@ async function livePair() {
 }
 
 describe("remote pilot on real browser peers", () => {
+  it("accepts the TLS relay configuration and canonical candidate without gathering", () => {
+    const peer = new RTCPeerConnection(
+      createRemotePilotPeerConfiguration({
+        mode: "turn",
+        turn: { host: "turn.invalid", port: "5349", username: "temporary", password: "synthetic" },
+      }),
+    );
+    try {
+      expect(peer.getConfiguration().iceTransportPolicy).toBe("relay");
+      expect(peer.getConfiguration().iceServers?.map(({ urls }) => urls)).toEqual([
+        ["turns:turn.invalid:5349?transport=tcp"],
+      ]);
+      expect(peer.iceGatheringState).toBe("new");
+      const candidate = new RTCIceCandidate({
+        candidate: "candidate:123 1 udp 100 203.0.113.2 54321 typ relay",
+        sdpMid: "0",
+        sdpMLineIndex: 0,
+      });
+      expect(candidate.type).toBe("relay");
+      expect(candidate.relatedAddress).toBeNull();
+      peer.setConfiguration({
+        iceServers: [],
+        iceTransportPolicy: "relay",
+        iceCandidatePoolSize: 0,
+        bundlePolicy: "max-bundle",
+      });
+      expect(peer.getConfiguration().iceServers).toEqual([]);
+      expect(peer.iceGatheringState).toBe("new");
+    } finally {
+      peer.close();
+    }
+  });
+
   it("verifies both sides, delivers scoped messages, and retires a replayed frame", async () => {
     const addCandidate = vi.spyOn(RTCPeerConnection.prototype, "addIceCandidate");
     const send = vi.spyOn(RTCDataChannel.prototype, "send");

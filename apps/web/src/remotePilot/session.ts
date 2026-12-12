@@ -6,6 +6,7 @@ import {
   type RemotePilotRelay,
   type RemotePilotRelayOptions,
 } from "./relay";
+import { getRemotePilotPairingMessage, type RemotePilotTransport } from "./relayConfiguration";
 
 const AUTH_RECHECK_MS = 5_000;
 const AUTH_FRESHNESS_MS = 2 * AUTH_RECHECK_MS;
@@ -72,7 +73,12 @@ export function createRemotePilotSession(
   scope: PilotScope,
   deps: PilotDependencies,
   onChange: (view: PilotView) => void,
+  pendingTransport?: RemotePilotTransport,
 ) {
+  const turn = pendingTransport?.mode === "turn";
+  const reconnectMessage = turn
+    ? "The TURN relay closed or expired. Start again to reconnect."
+    : "The direct connection closed or expired. Start again to reconnect.";
   const lifetime = new AbortController();
   let started = false;
   let view = INITIAL_PILOT_VIEW;
@@ -102,6 +108,7 @@ export function createRemotePilotSession(
     clearInterval(authTimer);
     clearTimeout(stopTimer);
     unsubscribe?.();
+    pendingTransport = undefined;
     relay?.close();
     relay = null;
     authorization = null;
@@ -224,7 +231,7 @@ export function createRemotePilotSession(
       return;
     }
     if (!relay?.send(status)) {
-      close("The direct connection closed. Start again to reconnect.");
+      close(reconnectMessage);
       return;
     }
     update({ activity: status });
@@ -301,16 +308,19 @@ export function createRemotePilotSession(
       signal: lifetime.signal,
       isAuthorized,
       onMessage,
+      ...(pendingTransport ? { transport: pendingTransport } : {}),
       onStateChange: (state) => {
         if (lifetime.signal.aborted) return;
-        if (state === "closed") {
-          close("The direct connection closed or expired. Start again to reconnect.");
+        if (state === "closed" && relay) {
+          close(reconnectMessage);
         } else if (state === "connected") {
           update({ phase: "connected", verificationCode: null, signalingText: "", message: null });
           publishStatus();
         }
       },
     };
+    // The native peer owns the TURN configuration once transport setup starts.
+    pendingTransport = undefined;
     try {
       const result =
         scope.role === "host"
@@ -345,9 +355,12 @@ export function createRemotePilotSession(
         signalingText: "offer" in result ? result.offer : result.answer,
         verificationCode: relay.verificationCode,
       });
-    } catch {
+    } catch (error) {
       close(
-        "Club Code could not start the direct connection. Check the pairing text and try again.",
+        getRemotePilotPairingMessage(
+          error,
+          "Club Code could not start the connection. Check the pairing text and try again.",
+        ),
       );
     }
   }
@@ -369,10 +382,13 @@ export function createRemotePilotSession(
         if (relay && isAuthorized() && view.phase === "pairing") {
           update({ verificationCode: relay.verificationCode, message: null });
         }
-      } catch {
+      } catch (error) {
         if (!lifetime.signal.aborted)
           update({
-            message: "Club Code could not use that answer. Check the answer and try again.",
+            message: getRemotePilotPairingMessage(
+              error,
+              "Club Code could not use that answer. Check the answer and try again.",
+            ),
           });
       }
     },

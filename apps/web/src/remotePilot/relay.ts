@@ -1,4 +1,10 @@
 import {
+  createRemotePilotPeerConfiguration,
+  RemotePilotPairingError,
+  type RemotePilotConnectionMode,
+  type RemotePilotTransport,
+} from "./relayConfiguration";
+import {
   createRemotePilotKey,
   decodeRemotePilotFrame,
   decodeRemotePilotSdp,
@@ -26,7 +32,10 @@ export type RemotePilotRelayOptions = {
   onMessage: (message: RemotePilotMessage) => void;
   onStateChange?: (state: RemotePilotRelayState) => void;
   signal?: AbortSignal;
+  transport?: RemotePilotTransport;
 };
+
+type RelayLifecycle = Omit<RemotePilotRelayOptions, "transport">;
 
 export interface RemotePilotRelay {
   readonly state: RemotePilotRelayState;
@@ -48,7 +57,7 @@ const RECEIVE_BURST_LIMIT = 32;
 // cannot revive a retired owner's offer or reuse it on a new connection.
 const acceptedInvites = new Map<string, number>();
 
-function isAuthorized(options: RemotePilotRelayOptions): boolean {
+function isAuthorized(options: RelayLifecycle): boolean {
   try {
     return !options.signal?.aborted && options.isAuthorized();
   } catch {
@@ -65,7 +74,11 @@ function requireAuthorization(options: RemotePilotRelayOptions): void {
   }
 }
 
-async function gatherDescription(peer: RTCPeerConnection, signal: AbortSignal): Promise<string> {
+async function gatherDescription(
+  peer: RTCPeerConnection,
+  signal: AbortSignal,
+  mode: RemotePilotConnectionMode,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const finish = () => {
       globalThis.clearTimeout(timeout);
@@ -85,7 +98,11 @@ async function gatherDescription(peer: RTCPeerConnection, signal: AbortSignal): 
     };
     const timeout = globalThis.setTimeout(() => {
       finish();
-      reject(new Error("The browser did not find a direct connection in time."));
+      reject(
+        mode === "turn"
+          ? new RemotePilotPairingError("turn-timeout")
+          : new Error("The browser did not find a direct connection in time."),
+      );
     }, ICE_GATHER_TIMEOUT_MS);
     peer.addEventListener("icegatheringstatechange", check);
     signal.addEventListener("abort", cancel, { once: true });
@@ -99,12 +116,9 @@ function publicSignalSdp(signal: Offer | Answer): string {
   return description.sdp + candidates.map(({ candidate }) => `a=${candidate}\r\n`).join("");
 }
 
-function createPeer(): RTCPeerConnection {
-  return new RTCPeerConnection({
-    iceServers: [],
-    iceCandidatePoolSize: 0,
-    bundlePolicy: "max-bundle",
-  });
+function peerError(error: unknown, mode: RemotePilotConnectionMode, fallback: string): Error {
+  if (error instanceof RemotePilotPairingError) return error;
+  return mode === "turn" ? new RemotePilotPairingError("turn-failed") : new Error(fallback);
 }
 
 class PilotConnection implements RemotePilotRelay {
@@ -131,7 +145,8 @@ class PilotConnection implements RemotePilotRelay {
     private readonly side: RemotePilotSide,
     private readonly id: string,
     expiresAt: number,
-    private readonly options: RemotePilotRelayOptions,
+    private readonly mode: RemotePilotConnectionMode,
+    private readonly options: RelayLifecycle,
   ) {
     this.#expiresAt = expiresAt;
     // A fixed, explicitly negotiated channel gives either side exactly one
@@ -184,10 +199,11 @@ class PilotConnection implements RemotePilotRelay {
   async makeOffer() {
     await this.peer.setLocalDescription(await this.peer.createOffer());
     const offer: Offer = {
-      v: 1,
+      v: 2,
       id: this.id,
       expiresAt: this.#expiresAt,
-      sdp: await gatherDescription(this.peer, this.#operation.signal),
+      mode: this.mode,
+      sdp: await gatherDescription(this.peer, this.#operation.signal, this.mode),
       type: "offer",
     };
     offer.sdp = publicSignalSdp(offer);
@@ -203,10 +219,11 @@ class PilotConnection implements RemotePilotRelay {
     await this.peer.setRemoteDescription(remote.description);
     await this.peer.setLocalDescription(await this.peer.createAnswer());
     const answer: Answer = {
-      v: 1,
+      v: 2,
       id: this.id,
       expiresAt: this.#expiresAt,
-      sdp: await gatherDescription(this.peer, this.#operation.signal),
+      mode: this.mode,
+      sdp: await gatherDescription(this.peer, this.#operation.signal, this.mode),
       type: "answer",
       offerDigest: await hashRemotePilotSignal(offer),
     };
@@ -222,6 +239,7 @@ class PilotConnection implements RemotePilotRelay {
     this.#requireActive();
     if (!this.#offerDigest) throw new Error("This invitation cannot accept an answer.");
     const answer = decodeRemotePilotSignal(input, "answer", Date.now());
+    if (answer.mode !== this.mode) throw new RemotePilotPairingError("mode-mismatch");
     if (
       answer.id !== this.id ||
       answer.expiresAt !== this.#expiresAt ||
@@ -392,8 +410,26 @@ class PilotConnection implements RemotePilotRelay {
     this.options.signal?.removeEventListener("abort", this.close);
     this.#operation.abort();
     this.#channel.close();
+    discardRelayCredentials(this.peer, this.mode);
     this.peer.close();
     this.options.onStateChange?.("closed");
+  }
+}
+
+function discardRelayCredentials(peer: RTCPeerConnection, mode: RemotePilotConnectionMode): void {
+  if (mode !== "turn" || peer.signalingState === "closed") return;
+  try {
+    // Keep relay-only policy through teardown. Clearing the server list
+    // removes the session's credentials without gathering a new description.
+    peer.setConfiguration({
+      iceServers: [],
+      iceTransportPolicy: "relay",
+      iceCandidatePoolSize: 0,
+      bundlePolicy: "max-bundle",
+    });
+  } catch {
+    // Some browsers reject reconfiguration during closure. The caller still
+    // closes the native peer to release the allocation.
   }
 }
 
@@ -401,21 +437,28 @@ export async function createRemotePilotOffer(
   options: RemotePilotRelayOptions,
 ): Promise<{ relay: RemotePilotRelay; offer: string; offerDigest: string }> {
   requireAuthorization(options);
-  const peer = createPeer();
+  const { transport, ...lifecycle } = options;
+  const mode = transport?.mode ?? "direct";
+  let peer: RTCPeerConnection | undefined;
   let relay: PilotConnection | undefined;
   try {
+    peer = new RTCPeerConnection(createRemotePilotPeerConfiguration(transport));
     relay = new PilotConnection(
       peer,
       "host",
       createRemotePilotKey(),
       Date.now() + REMOTE_PILOT_INVITE_MS,
-      options,
+      mode,
+      lifecycle,
     );
     return { relay, ...(await relay.makeOffer()) };
-  } catch {
-    relay?.close();
-    peer.close();
-    throw new Error("Could not create a direct pairing invitation.");
+  } catch (error) {
+    if (relay) relay.close();
+    else if (peer) {
+      discardRelayCredentials(peer, mode);
+      peer.close();
+    }
+    throw peerError(error, mode, "Could not create a direct pairing invitation.");
   }
 }
 
@@ -424,8 +467,11 @@ export async function acceptRemotePilotOffer(
   options: RemotePilotRelayOptions,
 ): Promise<{ relay: RemotePilotRelay; answer: string; offerDigest: string; answerDigest: string }> {
   requireAuthorization(options);
+  const { transport, ...lifecycle } = options;
+  const mode = transport?.mode ?? "direct";
   const now = Date.now();
   const offer = decodeRemotePilotSignal(input, "offer", now);
+  if (offer.mode !== mode) throw new RemotePilotPairingError("mode-mismatch");
   const remote = decodeRemotePilotSdp(offer);
   for (const [id, expiry] of acceptedInvites) {
     if (expiry <= now) acceptedInvites.delete(id);
@@ -436,14 +482,17 @@ export async function acceptRemotePilotOffer(
   let peer: RTCPeerConnection | undefined;
   let relay: PilotConnection | undefined;
   try {
-    peer = createPeer();
-    relay = new PilotConnection(peer, "guest", offer.id, offer.expiresAt, options);
+    peer = new RTCPeerConnection(createRemotePilotPeerConfiguration(transport));
+    relay = new PilotConnection(peer, "guest", offer.id, offer.expiresAt, mode, lifecycle);
     return { relay, ...(await relay.makeAnswer(offer, remote)) };
-  } catch {
+  } catch (error) {
     // Retry an invitation only if no answer was ever issued for it.
     acceptedInvites.delete(offer.id);
-    relay?.close();
-    peer?.close();
-    throw new Error("Could not answer the pairing invitation.");
+    if (relay) relay.close();
+    else if (peer) {
+      discardRelayCredentials(peer, mode);
+      peer.close();
+    }
+    throw peerError(error, mode, "Could not answer the pairing invitation.");
   }
 }
