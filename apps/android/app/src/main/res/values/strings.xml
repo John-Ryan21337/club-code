@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Club Code</string>
+    <string name="pair_help">Copy a pairing link from Club Code Settings → WebUI. Use an HTTPS address with a valid certificate.</string>
+    <string name="pairing_link">Pairing link</string>
+    <string name="pair">Pair</string>
+    <string name="confirm_pair">Pair with %1$s?</string>
+    <string name="cancel">Cancel</string>
+    <string name="pairing">Checking the pairing link…</string>
+    <string name="checking_session">Checking the saved session…</string>
+    <string name="reconnect">Reconnect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="remote_pilot">Remote pilot</string>
+    <string name="forget">Forget server</string>
+    <string name="forget_warning">Remove the saved session and web data from this phone. To revoke the session on the server, use Settings → WebUI → Authorized clients on the host.</string>
+    <string name="local_disconnected">Disconnected. The saved session can reconnect.</string>
+    <string name="local_forgotten">Removed the saved session from this phone.</string>
+    <string name="invalid_link">Enter a Club Code HTTPS pairing link with one token.</string>
+    <string name="auth_rejected">Pairing failed. Create a new client pairing link on the host.</string>
+    <string name="session_expired">This session has ended. Create a new client pairing link on the host.</string>
+    <string name="invalid_server">The server did not return a supported Club Code response. Check the host address and settings.</string>
+    <string name="tls_error">The phone could not verify the server certificate. Check the host address and certificate.</string>
+    <string name="network_error">The phone could not reach the server. Check the network and try again.</string>
+    <string name="local_storage_error">The app could not update the saved session. Close the app and try again.</string>
+    <string name="page_load_error">Club Code did not load. Reconnect to try again.</string>
+    <string name="webview_error">Android WebView is unavailable. Install or update Android System WebView and try again.</string>
+    <string name="outside_link">This link is outside the paired Club Code server.</string>
+</resources>
