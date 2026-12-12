@@ -6251,6 +6251,70 @@ describe("ProviderRuntimeIngestion", () => {
     expect(await harness.run(readAccountingCursor)).toBe(10_000);
   });
 
+  it("keeps chat and its checkpoint moving when accounting fills, then resumes from a safe baseline", async () => {
+    const persistenceScope = await Effect.runPromise(Scope.make("sequential"));
+    onTestFinished(async () => {
+      await stopHarness();
+      await Effect.runPromise(Scope.close(persistenceScope, Exit.void));
+    });
+    const context = await Effect.runPromise(
+      Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(persistenceScope)),
+    );
+    const persistence = Layer.succeedContext(context);
+    const harness = await createHarness({ persistence });
+    harness.emit(accountingObservation(1, 50, 1_000));
+    await emitAccountingFence(harness, 1_001);
+
+    await harness.run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const settings = yield* ServerSettingsService;
+        yield* settings.updateSettings({ usageStatsEnabled: false });
+        yield* sql`
+          CREATE TRIGGER usage_accounting_fixture_failure
+          BEFORE INSERT ON usage_accounting_checkpoints
+          BEGIN SELECT RAISE(ABORT, 'synthetic usage storage outage'); END
+        `;
+      }),
+    );
+    harness.emit(accountingObservation(2, 100, 1_002));
+    await emitAccountingFence(harness, 1_003);
+    await harness.run(
+      Effect.flatMap(Effect.service(ServerSettingsService), (settings) =>
+        settings.updateSettings({ usageStatsEnabled: true }),
+      ),
+    );
+    for (let revision = 3; revision <= 130; revision += 1) {
+      harness.emit(accountingObservation(revision, revision + 100, 1_001 + revision));
+    }
+    await emitAccountingFence(harness, 9_000);
+    expect(await harness.run(readAccountingCursor)).toBe(9_000);
+    expect(await harness.run(readAccountingInput)).toEqual([50]);
+
+    await stopHarness();
+    const restarted = await createHarness({ persistence });
+    await restarted.run(recoverAccountingWrites);
+    restarted.emit(accountingObservation(130, 230, 1_131));
+    restarted.emit(accountingObservation(131, 300, 9_001));
+    restarted.emit(accountingObservation(132, 307, 9_002));
+    await emitAccountingFence(restarted, 10_500);
+    expect(await restarted.run(readAccountingInput)).toEqual([57]);
+    expect(await restarted.run(readAccountingCursor)).toBe(10_500);
+  });
+
+  it("releases the checkpoint after bounded accounting retries even if the failed row is the tail", async () => {
+    const harness = await createHarness();
+    harness.emit(accountingObservation(1, 50, 1_000));
+    await emitAccountingFence(harness, 1_001);
+    await harness.run(failSecondAccountingRevision);
+    harness.emit(accountingObservation(2, 100, 1_002));
+
+    await vi.waitFor(async () => expect(await harness.run(readAccountingCursor)).toBe(1_002), {
+      timeout: 4_000,
+    });
+    expect(await harness.run(readAccountingInput)).toEqual([50]);
+  });
+
   it("advances the daemon cursor when the accounting ledger reaches its safe token limit", async () => {
     const harness = await createHarness();
     await harness.run(

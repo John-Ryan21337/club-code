@@ -136,6 +136,8 @@ const ACCOUNTING_RETRY_INTERVAL = Duration.millis(500);
 const ACCOUNTING_RETRY_LIMIT = 3;
 const ACCOUNTING_RETRY_BATCH_SIZE = 8;
 const MAX_PENDING_ACCOUNTING_OBSERVATIONS = 128;
+const MAX_REBASELINED_ACCOUNTING_SCOPES = 1_024;
+const USAGE_ACCOUNTING_GAP_PROJECTOR = "provider-usage-accounting-gap";
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const STREAMED_MESSAGE_IDS_CACHE_CAPACITY = 20_000;
 const STREAMED_MESSAGE_IDS_TTL = Duration.minutes(120);
@@ -1099,6 +1101,11 @@ const make = Effect.gen(function* () {
   const serverSettingsService = yield* ServerSettingsService;
   const usageStatsRepository = yield* UsageStatsRepository;
   const pendingAccounting: PendingAccountingObservation[] = [];
+  const rebaselinedAccountingScopes = new Set<string>();
+  let accountingGapLoaded = false;
+  let persistedAccountingGap: number | undefined;
+  let pendingAccountingGap: number | undefined;
+  let nextAccountingGapWarningAt = 0;
   let scheduledAccountingRetry = false;
   let checkpointScheduled = false;
   let replayGap = false;
@@ -1109,6 +1116,38 @@ const make = Effect.gen(function* () {
   // This bounded set bridges the intentional gap between one turn completing
   // and the next goal turn starting, without manufacturing a Cafe prompt.
   const activeGoalThreadIds = new Set<string>();
+
+  const loadAccountingGap = Effect.gen(function* () {
+    if (accountingGapLoaded) return true;
+    const stored = yield* projectionStateRepository
+      .getByProjector({ projector: USAGE_ACCOUNTING_GAP_PROJECTOR })
+      .pipe(Effect.option);
+    if (Option.isNone(stored)) return false;
+    persistedAccountingGap = Option.map(stored.value, (state) => state.lastAppliedSequence).pipe(
+      Option.getOrUndefined,
+    );
+    accountingGapLoaded = true;
+    return true;
+  });
+
+  const persistAccountingGap = Effect.gen(function* () {
+    const cursor = pendingAccountingGap;
+    if (cursor === undefined) return true;
+    if (!(yield* loadAccountingGap)) return false;
+    if (persistedAccountingGap === undefined || cursor > persistedAccountingGap) {
+      const stored = yield* projectionStateRepository
+        .upsert({
+          projector: USAGE_ACCOUNTING_GAP_PROJECTOR,
+          lastAppliedSequence: cursor,
+          updatedAt: DateTime.formatIso(yield* DateTime.now),
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(stored)) return false;
+      persistedAccountingGap = cursor;
+    }
+    pendingAccountingGap = undefined;
+    return true;
+  });
   // A user interrupt is a cancellation barrier, even if an in-flight Codex
   // goal-accounting notification still reports the goal as active. Upstream
   // Codex pauses active goals on interrupt and does not reinterpret the
@@ -1138,6 +1177,9 @@ const make = Effect.gen(function* () {
           PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL
       )
         return;
+      // Record intentionally discarded accounting observations before journal
+      // retention can prune them behind the canonical cursor.
+      if (!(yield* persistAccountingGap)) return;
       yield* projectionStateRepository
         .upsert({
           projector: PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
@@ -1160,7 +1202,9 @@ const make = Effect.gen(function* () {
         );
     });
 
-  yield* Effect.addFinalizer(() => persistProviderDaemonCursor({ force: true }));
+  yield* Effect.addFinalizer(() =>
+    persistAccountingGap.pipe(Effect.andThen(persistProviderDaemonCursor({ force: true }))),
+  );
 
   const observeProviderDaemonCursor = (cursor: number) =>
     Effect.gen(function* () {
@@ -1172,33 +1216,76 @@ const make = Effect.gen(function* () {
     });
 
   const tryAccountingObservation = (observation: PendingAccountingObservation) =>
-    usageStatsRepository.recordAccountingSnapshot(observation.input).pipe(
-      Effect.as(true),
-      Effect.catchTag("UsageAccountingObservationRejected", ({ reason }) =>
-        Effect.as(
-          Effect.logWarning(
-            reason === "capacity"
-              ? "usage stats: accounting ledger reached its safe token limit"
-              : "usage stats: rejected invalid accounting observation",
+    Effect.gen(function* () {
+      if (!(yield* loadAccountingGap) || !(yield* persistAccountingGap)) return false;
+      const gap = persistedAccountingGap;
+      // Overlap replay cannot restore the original collection setting for
+      // discarded revisions or establish a fresh baseline from before the gap.
+      if (gap !== undefined && observation.cursor !== undefined && observation.cursor <= gap)
+        return true;
+
+      const { input } = observation;
+      const scope = `${input.provider}:${input.snapshot.scopeId}`;
+      const needsBaseline = gap !== undefined && !rebaselinedAccountingScopes.has(scope);
+      const result = yield* usageStatsRepository
+        .recordAccountingSnapshot(needsBaseline ? { ...input, enabled: false } : input)
+        .pipe(
+          Effect.as("written" as const),
+          Effect.catchTag("UsageAccountingObservationRejected", ({ reason }) =>
+            Effect.as(
+              Effect.logWarning(
+                reason === "capacity"
+                  ? "usage stats: accounting ledger reached its safe token limit"
+                  : "usage stats: rejected invalid accounting observation",
+              ),
+              "rejected" as const,
+            ),
           ),
-          true,
-        ),
-      ),
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(false),
-      ),
-    );
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.succeed("deferred" as const),
+          ),
+        );
+      if (needsBaseline && result === "written") {
+        // Forgetting a baseline can only cause the next sample to be
+        // watermark-only, so this cache remains bounded without overcounting.
+        if (rebaselinedAccountingScopes.size >= MAX_REBASELINED_ACCOUNTING_SCOPES) {
+          const oldest = rebaselinedAccountingScopes.values().next().value;
+          if (oldest !== undefined) rebaselinedAccountingScopes.delete(oldest);
+        }
+        rebaselinedAccountingScopes.add(scope);
+      }
+      return result !== "deferred";
+    });
+
+  const discardPendingAccounting = (cursor?: number) =>
+    Effect.gen(function* () {
+      let through = Math.max(pendingAccountingGap ?? 0, cursor ?? 0);
+      for (const observation of pendingAccounting) {
+        through = Math.max(through, observation.cursor ?? 0);
+      }
+      pendingAccountingGap = through;
+      pendingAccounting.length = 0;
+      rebaselinedAccountingScopes.clear();
+      recordProviderRuntimeIngestionGapSuspected();
+      const now = Date.now();
+      if (now >= nextAccountingGapWarningAt) {
+        nextAccountingGapWarningAt = now + 5_000;
+        yield* Effect.logWarning(
+          "usage stats: accounting observations skipped after a storage failure",
+        );
+      }
+    });
 
   const admitUsageAccounting = (
     event: Extract<ProviderRuntimeEvent, { type: "thread.usage-accounting.updated" }>,
   ) =>
     Effect.gen(function* () {
       const cursor = readProviderDaemonRuntimeEventCursor(event);
-      // An unavailable ledger may delay the watermark. Never drop an
-      // observation or accept later revisions across a permanently pinned gap.
-      while (pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS) {
-        yield* Effect.sleep(500);
-        yield* retryUsageAccounting;
+      if (pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS) {
+        yield* discardPendingAccounting(cursor);
+        return;
       }
 
       // Snapshot the collection choice before the first write. A retry of a
@@ -1228,7 +1315,7 @@ const make = Effect.gen(function* () {
       // Establish the replay barrier before yielding to SQLite. Later samples
       // wait behind this one so they cannot count across a failed watermark.
       pendingAccounting.push(observation);
-      if (pendingAccounting.length !== 1) return;
+      if (pendingAccounting.length !== 1 || Date.now() < nextAccountingRetry) return;
       if (yield* tryAccountingObservation(observation)) {
         pendingAccounting.shift();
       } else {
@@ -1245,8 +1332,7 @@ const make = Effect.gen(function* () {
         observation.retriesRemaining = Math.max(0, observation.retriesRemaining - 1);
         if (observation.retriesRemaining === 0) {
           nextAccountingRetry = Date.now() + 5_000;
-          observation.retriesRemaining = ACCOUNTING_RETRY_LIMIT;
-          yield* Effect.logWarning("usage stats: ledger still unavailable, retrying later");
+          yield* discardPendingAccounting();
         }
         break;
       }
@@ -1256,6 +1342,8 @@ const make = Effect.gen(function* () {
     if (afterRetry > beforeRetry) {
       recordProviderRuntimeIngestionCursor(afterRetry);
       yield* persistProviderDaemonCursor({ force: true });
+    } else if (pendingAccountingGap !== undefined) {
+      yield* persistAccountingGap;
     }
   }).pipe(
     Effect.ensuring(
@@ -3417,7 +3505,7 @@ const make = Effect.gen(function* () {
             Effect.suspend(() => {
               if (
                 scheduledAccountingRetry ||
-                pendingAccounting.length === 0 ||
+                (pendingAccounting.length === 0 && pendingAccountingGap === undefined) ||
                 Date.now() < nextAccountingRetry
               ) {
                 return Effect.void;
