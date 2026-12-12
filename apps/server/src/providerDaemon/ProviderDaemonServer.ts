@@ -1319,6 +1319,11 @@ export const runProviderDaemonServer = (
     let pendingSupervisorBridgeRecords = 0;
     let pendingSupervisorBridgeCursor = 0;
     let activeStreamCount = 0;
+    const nextJournalWarningAt = {
+      append: 0,
+      "supervisor-checkpoint": 0,
+      malformed: 0,
+    };
 
     if (shouldPersistSupervisorBridgeCursor) {
       const supervisorBridgeCursorRows = (yield* sql`
@@ -1345,25 +1350,28 @@ export const runProviderDaemonServer = (
     ): Effect.Effect<A | undefined, E> =>
       Effect.gen(function* () {
         let delayMs = JOURNAL_RETRY_INITIAL_MS;
-        let nextWarningAt = 0;
         for (;;) {
           const result = yield* Effect.exit(write);
           if (Exit.isSuccess(result)) return result.value;
           const { cause } = result;
           if (Cause.hasInterruptsOnly(cause)) return yield* Effect.failCause(cause);
+          const now = performance.now();
           if (
             discardMalformed &&
+            cause.reasons.length > 0 &&
             cause.reasons.every(
               (reason) =>
                 Cause.isDieReason(reason) && reason.defect instanceof ProviderDaemonJournalInvalidEvent,
             )
           ) {
-            yield* Effect.logWarning("provider daemon rejected an invalid runtime event");
+            if (now >= nextJournalWarningAt.malformed) {
+              nextJournalWarningAt.malformed = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
+              yield* Effect.logWarning("provider daemon rejected an invalid runtime event");
+            }
             return undefined;
           }
-          const now = performance.now();
-          if (now >= nextWarningAt) {
-            nextWarningAt = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
+          if (now >= nextJournalWarningAt[stage]) {
+            nextJournalWarningAt[stage] = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
             yield* Effect.logWarning("provider daemon journal write delayed; retrying in order", {
               stage,
               retryDelayMs: delayMs,

@@ -419,11 +419,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       ),
       Effect.tap((canonicalEvent) =>
         journalQueue
-          ? Queue.offer(
-              journalQueue,
-              isProviderAssistantCompletion(canonicalEvent)
-                ? canonicalEvent
-                : compactProviderRuntimeEvent(compactTurnDiffEventForJournal(canonicalEvent)).event,
+          ? Effect.asVoid(
+              Queue.offer(
+                journalQueue,
+                isProviderAssistantCompletion(canonicalEvent)
+                  ? canonicalEvent
+                  : compactProviderRuntimeEvent(compactTurnDiffEventForJournal(canonicalEvent))
+                      .event,
+              ),
             )
           : Effect.void,
       ),
