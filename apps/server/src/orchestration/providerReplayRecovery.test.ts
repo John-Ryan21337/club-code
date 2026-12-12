@@ -219,7 +219,10 @@ const makeHarness = Effect.gen(function* () {
     };
   });
 
-  return { seed, sweep: recovery.sweep, diagnostics: engine.diagnosticsSnapshot };
+  const sweep = recovery.collectTargets.pipe(
+    Effect.flatMap((targets) => recovery.repairTargets(targets, false)),
+  );
+  return { seed, sweep, diagnostics: engine.diagnosticsSnapshot };
 });
 
 describe("historical retained provider recovery", () => {

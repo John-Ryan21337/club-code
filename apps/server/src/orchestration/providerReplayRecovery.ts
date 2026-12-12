@@ -382,5 +382,5 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
         }
       }
     });
-  return { monitor };
+  return { monitor, collectTargets, repairTargets };
 });

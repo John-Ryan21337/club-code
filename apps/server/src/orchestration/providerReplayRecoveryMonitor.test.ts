@@ -2,9 +2,11 @@ import {
   EventId,
   type OrchestrationCommand,
   OrchestrationThreadShell,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderRuntimeEvent,
   type ProviderSession,
+  RuntimeItemId,
   ThreadId,
   TurnId,
 } from "@cafecode/contracts";
@@ -24,6 +26,7 @@ import { makeProviderReplayRecovery } from "./providerReplayRecovery.ts";
 
 const STARTED_AT = "2026-12-12T00:00:00.000Z";
 const COMPLETED_AT = "2026-12-12T00:01:00.000Z";
+const PROVIDER = ProviderDriverKind.make("codex");
 const INSTANCE = ProviderInstanceId.make("test-codex");
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(ProviderRuntimeEvent));
 const decodeShell = Schema.decodeUnknownSync(OrchestrationThreadShell);
@@ -70,7 +73,7 @@ function completion(thread: OrchestrationThreadShell) {
     eventId: EventId.make(`completion-${thread.id}`),
     threadId: thread.id,
     turnId: thread.latestTurn!.turnId,
-    provider: "codex",
+    provider: PROVIDER,
     providerInstanceId: INSTANCE,
     createdAt: COMPLETED_AT,
     payload: { state: "completed" },
@@ -153,7 +156,7 @@ it.effect(
       test.setSessions([
         {
           threadId: active.id,
-          provider: "codex",
+          provider: PROVIDER,
           providerInstanceId: INSTANCE,
           status: "running",
           activeTurnId: active.latestTurn!.turnId,
@@ -226,10 +229,10 @@ it.effect("retries aggregate evidence overflow in smaller batches", () => {
       const item = encodeEvent({
         type: "item.completed",
         eventId: EventId.make(`item-${thread.id}`),
-        itemId: `item-${thread.id}`,
+        itemId: RuntimeItemId.make(`item-${thread.id}`),
         threadId: thread.id,
         turnId: thread.latestTurn!.turnId,
-        provider: "codex",
+        provider: PROVIDER,
         providerInstanceId: INSTANCE,
         createdAt: COMPLETED_AT,
         payload: {
