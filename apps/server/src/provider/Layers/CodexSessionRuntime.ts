@@ -61,6 +61,13 @@ import { applyStderrWarningBudget, makeStderrWarningBudgetState } from "../stder
 
 import { buildCodexInitializeParams } from "./CodexProvider.ts";
 import { CODEX_LMSTUDIO_ROOT_ARGS } from "../codexLmStudioLaunch.ts";
+import {
+  CODEX_USAGE_ACCOUNTING_METHOD,
+  codexChildUsageMetadata,
+  makeCodexChildUsageAccounting,
+  makeCodexPrimaryUsageAccounting,
+} from "../codexChildUsageAccounting.ts";
+import { CodexResponseGenerationTracker } from "../codexResponseGeneration.ts";
 import { rewindCodexThreadWithClient } from "./CodexThreadRewind.ts";
 import type { ProviderAdapterRewindOutcomeUnknownError } from "../Errors.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
@@ -668,6 +675,7 @@ export type CodexServerNotification = {
   readonly method: string;
   readonly params: unknown;
   readonly emittedAtMs?: number;
+  readonly receivedMonotonicMs?: number;
 };
 
 export type CodexCompletedAgentMessageLedger = ReadonlyMap<string, true>;
@@ -730,11 +738,13 @@ function makeCodexServerNotification(
   method: string,
   params: unknown,
   emittedAtMs?: number,
+  receivedMonotonicMs?: number,
 ): CodexServerNotification {
   return {
     method,
     params,
     ...(emittedAtMs !== undefined ? { emittedAtMs } : {}),
+    ...(receivedMonotonicMs !== undefined ? { receivedMonotonicMs } : {}),
   };
 }
 
@@ -2958,6 +2968,11 @@ export const makeCodexSessionRuntime = (
     const approvalCorrelationsRef = yield* Ref.make(new Map<string, ApprovalCorrelation>());
     const pendingUserInputsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingUserInput>());
     const collabReceiverTurnsRef = yield* Ref.make(new Map<string, TurnId>());
+    const childUsageAccounting = makeCodexChildUsageAccounting();
+    const primaryUsageAccounting = makeCodexPrimaryUsageAccounting();
+    const responseGenerationTracker = new CodexResponseGenerationTracker();
+    let usageProviderThreadId: string | undefined;
+    let usageRewoundAtMs = -Infinity;
     const childConversationLivenessRef = yield* Ref.make(
       new Map<string, CodexChildConversationLiveness>(),
     );
@@ -4122,9 +4137,14 @@ export const makeCodexSessionRuntime = (
                   Option.match({
                     onNone: () => ({ providerThreadId, state: undefined }),
                     onSome: (response) => {
+                      if (response.thread.id !== providerThreadId) {
+                        return { providerThreadId, state: undefined };
+                      }
                       const status = readCodexSnapshotThreadStatusType(response.thread.status);
+                      const usageMetadata = codexChildUsageMetadata(response.thread);
                       return {
                         providerThreadId,
+                        ...(usageMetadata ? { usageMetadata } : {}),
                         state:
                           status === "active"
                             ? ("active" as const)
@@ -4160,6 +4180,15 @@ export const makeCodexSessionRuntime = (
         yield* aggregateLifecycleSemaphore.withPermits(1)(
           Effect.gen(function* () {
             const currentRoutes = yield* Ref.get(collabReceiverTurnsRef);
+            for (const result of results) {
+              if (
+                "usageMetadata" in result &&
+                result.usageMetadata &&
+                currentRoutes.get(result.providerThreadId) === turnId
+              ) {
+                childUsageAccounting.observeMetadata(result.usageMetadata, usageProviderThreadId);
+              }
+            }
             yield* Ref.update(childConversationLivenessRef, (current) => {
               const next = new Map(current);
               for (const result of results) {
@@ -4532,6 +4561,11 @@ export const makeCodexSessionRuntime = (
         const payload = notification.params;
         const route = readCodexNotificationRouteFields(notification);
         const rootProviderThreadId = yield* currentSessionProviderThreadId;
+        const sourceThreadId = readNotificationThreadId(notification);
+        const isRootNotification =
+          rootProviderThreadId !== undefined && rootProviderThreadId === sourceThreadId;
+        const isUsageRoot = isRootNotification && usageProviderThreadId === rootProviderThreadId;
+        const receivedMonotonicMs = notification.receivedMonotonicMs ?? -Infinity;
         if (!shouldForwardCodexRootGoalNotification(notification, rootProviderThreadId)) {
           return;
         }
@@ -4559,7 +4593,7 @@ export const makeCodexSessionRuntime = (
         );
 
         const observedAt = observation.observedAt;
-        yield* aggregateLifecycleSemaphore.withPermits(1)(
+        const accounting = yield* aggregateLifecycleSemaphore.withPermits(1)(
           Effect.gen(function* () {
             yield* Ref.set(collabReceiverTurnsRef, collabReceiverTurns);
             yield* Ref.update(childConversationLivenessRef, (current) =>
@@ -4570,8 +4604,42 @@ export const makeCodexSessionRuntime = (
                 observedAt,
               ),
             );
+            if (isUsageRoot && receivedMonotonicMs > usageRewoundAtMs) {
+              return primaryUsageAccounting.observe(notification.method, payload);
+            }
+            return childUsageAccounting.observe({
+              rootId: usageProviderThreadId,
+              routes: collabReceiverTurns,
+              method: notification.method,
+              payload,
+            });
           }),
         );
+
+        const responseGenerationMs =
+          isUsageRoot && receivedMonotonicMs > usageRewoundAtMs
+            ? responseGenerationTracker.observe(
+                {
+                  method: notification.method,
+                  params: payload,
+                  turnId: route.turnId ?? readNotificationTurnId(notification),
+                },
+                receivedMonotonicMs,
+              )
+            : undefined;
+        if (accounting) {
+          const usageTurnId = childRoute?.parentTurnId ?? readNotificationTurnId(notification);
+          yield* emitEvent(
+            {
+              kind: "notification",
+              threadId: options.threadId,
+              method: CODEX_USAGE_ACCOUNTING_METHOD,
+              ...(usageTurnId ? { turnId: usageTurnId } : {}),
+              payload: accounting,
+            },
+            observedAt,
+          );
+        }
 
         const aggregateCompletionDeferred =
           childRoute === undefined && notification.method === "turn/completed"
@@ -4597,7 +4665,11 @@ export const makeCodexSessionRuntime = (
           yield* recoverAggregateTurnFromLiveChildWork(notification, childRoute.parentTurnId);
           yield* finalizeAggregateCompletionIfIdle(childRoute.parentTurnId);
         }
-        if (childRoute?.suppressLifecycle) {
+        if (
+          childRoute?.suppressLifecycle ||
+          (notification.method === "thread/tokenUsage/updated" &&
+            (!isRootNotification || receivedMonotonicMs <= usageRewoundAtMs))
+        ) {
           return;
         }
         yield* markTurnStartNotification(notification, routedTurnId, observedAt);
@@ -4640,6 +4712,14 @@ export const makeCodexSessionRuntime = (
             ...(itemId ? { itemId } : {}),
             ...(requestId ? { requestId } : {}),
             ...(requestKind ? { requestKind } : {}),
+            ...(responseGenerationMs !== undefined ? { responseGenerationMs } : {}),
+            ...(childRoute &&
+            sourceThreadId &&
+            sourceThreadId.length <= 256 &&
+            notification.method === "item/completed" &&
+            readNotificationItemType(notification) === "agentMessage"
+              ? { childProviderThreadId: sourceThreadId }
+              : {}),
             ...(notification.method === "item/agentMessage/delta"
               ? { textDelta: readNotificationParamString(notification, "delta") ?? "" }
               : {}),
@@ -4651,7 +4731,10 @@ export const makeCodexSessionRuntime = (
 
     const handleRawNotification = (notification: CodexServerNotification) =>
       Effect.gen(function* () {
-        if (isCodexPrivateAccountNotification(notification.method)) {
+        if (
+          isCodexPrivateAccountNotification(notification.method) ||
+          notification.method === CODEX_USAGE_ACCOUNTING_METHOD
+        ) {
           return;
         }
         const observation = yield* observeNotification(notification);
@@ -4915,6 +4998,7 @@ export const makeCodexSessionRuntime = (
                 notification.method,
                 notification.params,
                 notification.emittedAtMs,
+                performance.now(),
               ),
             ).pipe(Effect.asVoid),
       ),
@@ -5094,6 +5178,11 @@ export const makeCodexSessionRuntime = (
       });
 
       const providerThreadId = opened.thread.id;
+      const freshUsage =
+        !readResumeCursorThreadId(options.resumeCursor) && !opened.thread.forkedFromId;
+      usageProviderThreadId = providerThreadId;
+      primaryUsageAccounting.bind(providerThreadId, opened.model, freshUsage);
+      responseGenerationTracker.reset(freshUsage);
       const activeSnapshotTurn = selectCodexActiveSnapshotTurn(opened.thread);
       const activeSnapshotTurnId = activeSnapshotTurn
         ? TurnId.make(activeSnapshotTurn.id)
@@ -5671,6 +5760,16 @@ export const makeCodexSessionRuntime = (
             providerThreadId,
             numTurns,
           });
+          if (response.thread.id === providerThreadId) {
+            const rewoundAtMs = performance.now();
+            yield* aggregateLifecycleSemaphore.withPermits(1)(
+              Effect.sync(() => {
+                usageRewoundAtMs = rewoundAtMs;
+                primaryUsageAccounting.resetAfterRewind(providerThreadId, response.thread.model);
+                responseGenerationTracker.reset();
+              }),
+            );
+          }
           yield* updateSession(sessionRef, {
             status: "ready",
             activeTurnId: undefined,

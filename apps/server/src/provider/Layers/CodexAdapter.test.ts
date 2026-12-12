@@ -2891,6 +2891,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         turnId: asTurnId("turn-1"),
         createdAt: "2026-01-01T00:00:00.000Z",
         method: "thread/tokenUsage/updated",
+        responseGenerationMs: 600,
         payload: {
           threadId: "thread-1",
           turnId: "turn-1",
@@ -2930,7 +2931,9 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         usedTokens: 126,
         totalProcessedTokens: 11_839,
         totalOutputTokens: 6,
+        totalInputTokens: 11_833,
         totalCachedInputTokens: 3_456,
+        totalReasoningOutputTokens: 0,
         maxTokens: 190_000,
         inputTokens: 120,
         cachedInputTokens: 0,
@@ -2946,7 +2949,56 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         lastReasoningOutputTokens: 0,
         compactsAutomatically: true,
         autoCompactTokenLimit: 180_000,
+        responseGeneration: { outputTokens: 6, durationMs: 600 },
       });
+    }),
+  );
+
+  it.effect("bridges anonymous Codex accounting separately from context-window usage", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
+        Effect.forkChild,
+      );
+      for (const role of ["primary", "child"] as const) {
+        yield* runtime.emit({
+          id: asEventId(`accounting-${role}`),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "cafecode/usageAccounting",
+          payload: {
+            role,
+            scopeId:
+              role === "primary"
+                ? "126b9029-0919-4892-bfe7-320f8e546be5"
+                : "4e1bd0c1-3fe4-4a0d-a9a9-f93f2f189c13",
+            revision: 1,
+            models: [
+              {
+                model: "gpt-6.2-sol",
+                inputTokens: 200,
+                cachedInputTokens: 70,
+                cacheWriteInputTokens: 20,
+                outputTokens: 50,
+                reasoningOutputTokens: 30,
+              },
+            ],
+            completeness: "partial",
+          },
+        });
+      }
+      const events = yield* Fiber.join(eventsFiber);
+      assert.deepEqual(
+        events.map(({ type }) => type),
+        ["thread.usage-accounting.updated", "thread.usage-accounting.updated"],
+      );
+      for (const [i, event] of events.entries()) {
+        if (event.type !== "thread.usage-accounting.updated") continue;
+        assert.equal(event.payload.role, i === 0 ? "primary" : "child");
+        assert.deepEqual(event.raw?.payload, { kind: "usage-accounting" });
+      }
     }),
   );
 

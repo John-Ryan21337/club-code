@@ -34,6 +34,7 @@ import {
   ThreadId,
   ProviderSendTurnInput,
   RuntimeTaskId,
+  UsageAccountingSnapshot,
 } from "@cafecode/contracts";
 import * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
@@ -83,6 +84,8 @@ import {
 } from "../CodexModelCatalog.ts";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import { codexSafetyBlockMessage, readCodexSafetyBlock } from "../CodexSafetyBlock.ts";
+import { CODEX_USAGE_ACCOUNTING_METHOD } from "../codexChildUsageAccounting.ts";
+import { makeResponseGenerationSample } from "../responseGenerationClock.ts";
 import {
   CodexResumeCursorSchema,
   CodexSessionRuntimeThreadIdMissingError,
@@ -616,6 +619,7 @@ function persistCodexTransportPolicy(
 function normalizeCodexTokenUsage(
   usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
   autoCompactTokenLimit: number,
+  responseGenerationMs?: number,
 ): ThreadTokenUsageSnapshot | undefined {
   const totalProcessedTokens = usage.total.totalTokens;
   const usedTokens = usage.last.totalTokens;
@@ -632,6 +636,8 @@ function normalizeCodexTokenUsage(
   const outputTokens = usage.last.outputTokens;
   const reasoningOutputTokens = usage.last.reasoningOutputTokens;
   const totalOutputTokens = usage.total.outputTokens;
+  // The runtime pairs the native last counters with the observed response.
+  const responseGeneration = makeResponseGenerationSample(outputTokens, responseGenerationMs);
 
   return {
     usedTokens,
@@ -639,6 +645,10 @@ function normalizeCodexTokenUsage(
       ? { totalProcessedTokens }
       : {}),
     ...(totalOutputTokens !== undefined ? { totalOutputTokens } : {}),
+    ...(usage.total.inputTokens !== undefined ? { totalInputTokens: usage.total.inputTokens } : {}),
+    ...(usage.total.reasoningOutputTokens !== undefined
+      ? { totalReasoningOutputTokens: usage.total.reasoningOutputTokens }
+      : {}),
     ...(totalCachedInputTokens !== undefined ? { totalCachedInputTokens } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -659,6 +669,7 @@ function normalizeCodexTokenUsage(
       : {}),
     compactsAutomatically: true,
     autoCompactTokenLimit,
+    ...(responseGeneration ? { responseGeneration } : {}),
   };
 }
 
@@ -1574,13 +1585,32 @@ function mapToRuntimeEvents(
     ];
   }
 
+  if (event.method === CODEX_USAGE_ACCOUNTING_METHOD) {
+    const accounting = readPayload(UsageAccountingSnapshot, event.payload);
+    return accounting
+      ? [
+          {
+            ...runtimeEventBase(event, canonicalThreadId, {
+              rawPayload: { kind: "usage-accounting" },
+            }),
+            type: "thread.usage-accounting.updated",
+            payload: accounting,
+          },
+        ]
+      : [];
+  }
+
   if (event.method === "thread/tokenUsage/updated") {
     const payload = readPayload(
       EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification,
       event.payload,
     );
     const normalizedUsage = payload
-      ? normalizeCodexTokenUsage(payload.tokenUsage, autoCompactTokenLimit)
+      ? normalizeCodexTokenUsage(
+          payload.tokenUsage,
+          autoCompactTokenLimit,
+          event.responseGenerationMs,
+        )
       : undefined;
     if (!normalizedUsage) {
       return [];
