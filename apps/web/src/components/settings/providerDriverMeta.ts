@@ -1,4 +1,7 @@
+import { SquareTerminalIcon } from "lucide-react";
 import {
+  ACP_CHAT_PROVIDER_LABELS,
+  AcpProviderSettings,
   ClaudeSettings,
   CodexSettings,
   OpenCodeSettings,
@@ -51,6 +54,12 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
     icon: OpenCodeIcon,
     settingsSchema: OpenCodeSettings,
   },
+  ...Object.entries(ACP_CHAT_PROVIDER_LABELS).map(([kind, label]) => ({
+    value: ProviderDriverKind.make(kind),
+    label,
+    icon: SquareTerminalIcon,
+    settingsSchema: AcpProviderSettings,
+  })),
 ];
 
 export const PROVIDER_CLIENT_DEFINITION_BY_VALUE: Partial<

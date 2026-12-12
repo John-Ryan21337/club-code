@@ -14,16 +14,30 @@
  */
 import {
   defaultInstanceIdForDriver,
+  isAcpChatProviderKind,
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderState,
 } from "@cafecode/contracts";
 
 import { formatProviderDriverKindLabel } from "./providerModels";
+
+export function needsAcpChatMode(
+  provider: ProviderDriverKind,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+): boolean {
+  return (
+    isAcpChatProviderKind(provider) &&
+    (runtimeMode !== "approval-required" || interactionMode !== "default")
+  );
+}
 
 /**
  * UI-facing projection of one configured provider instance. Carries the

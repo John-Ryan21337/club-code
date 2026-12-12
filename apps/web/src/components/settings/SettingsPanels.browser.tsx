@@ -3179,6 +3179,52 @@ describe("settings panels", () => {
     });
   });
 
+  it("adds Gemini only after the user configures an instance", async () => {
+    const updateSettings = vi.fn<LocalApi["server"]["updateSettings"]>().mockResolvedValue({
+      ...DEFAULT_SERVER_SETTINGS,
+    });
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        setClientSettings: vi.fn().mockResolvedValue(undefined),
+      },
+      server: { updateSettings },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    mounted = await render(
+      <AppAtomRegistryProvider>
+        <ProviderSettingsPanel />
+      </AppAtomRegistryProvider>,
+    );
+
+    for (const name of ["Gemini (Antigravity CLI)", "Grok Build", "Axiom"]) {
+      await expect
+        .element(page.getByRole("heading", { name, exact: true }))
+        .not.toBeInTheDocument();
+    }
+    await page.getByRole("button", { name: "Add provider instance" }).click();
+    await page.getByRole("radio", { name: "Gemini (Antigravity CLI)" }).click();
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByPlaceholder("e.g. Work").fill("Test");
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByLabelText("CLI executable").fill("/opt/agy/bin/agy");
+    await page.getByRole("button", { name: "Add instance" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        providerInstances: {
+          gemini_test: {
+            driver: ProviderDriverKind.make("gemini"),
+            enabled: true,
+            displayName: "Test",
+            config: { binaryPath: "/opt/agy/bin/agy" },
+          },
+        },
+      });
+    });
+  });
+
   it("keeps LM Studio setup open and reports a rejected settings write", async () => {
     const updateSettings = vi
       .fn<LocalApi["server"]["updateSettings"]>()

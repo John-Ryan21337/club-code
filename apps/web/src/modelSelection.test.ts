@@ -310,4 +310,26 @@ describe("instance-scoped model selection", () => {
       model: "openai/gpt-5.5",
     });
   });
+
+  it("keeps interactive ACP instances out of automatic text generation", () => {
+    const axiomId = ProviderInstanceId.make("axiom_work");
+    const providers = [
+      provider({
+        provider: ProviderDriverKind.make("axiom"),
+        instanceId: axiomId,
+        models: ["native-default"],
+      }),
+      provider({ instanceId: "codex", models: ["gpt-6-astra"] }),
+    ];
+    const settings: UnifiedSettings = {
+      ...settingsWithProviderInstances(),
+      textGenerationModelSelection: { instanceId: axiomId, model: "native-default" },
+    };
+    expect(resolveAppModelSelectionState(settings, providers)).toMatchObject({
+      instanceId: ProviderInstanceId.make("codex"),
+    });
+    expect(resolveAppModelSelectionForInstance(axiomId, settings, providers, null)).toBe(
+      "native-default",
+    );
+  });
 });

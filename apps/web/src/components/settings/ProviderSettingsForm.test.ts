@@ -12,6 +12,14 @@ import {
 } from "./ProviderSettingsForm";
 
 describe("ProviderSettingsForm helpers", () => {
+  it.each(["gemini", "grok", "axiom"])("shows an executable field for opt-in %s", (kind) => {
+    const definition = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make(kind)];
+    expect(definition).toBeDefined();
+    expect(deriveProviderSettingsFields(definition!)).toMatchObject([
+      { key: "binaryPath", label: "CLI executable", control: "text" },
+    ]);
+  });
+
   it("derives visible provider config fields from the client definition schema", () => {
     const codex = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make("codex")];
 

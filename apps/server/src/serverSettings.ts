@@ -14,6 +14,7 @@ import {
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
   DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   DEFAULT_SERVER_SETTINGS,
+  isAcpChatProviderKind,
   isProviderDriverKind,
   isRetiredProviderDriverKind,
   type ModelSelection,
@@ -251,7 +252,9 @@ function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings
   const selection = settings.textGenerationModelSelection;
   const instanceConfig = settings.providerInstances[selection.instanceId];
   if (instanceConfig !== undefined) {
-    return (instanceConfig.enabled ?? true) && !isRetiredProviderDriverKind(instanceConfig.driver)
+    return (instanceConfig.enabled ?? true) &&
+      !isRetiredProviderDriverKind(instanceConfig.driver) &&
+      !isAcpChatProviderKind(instanceConfig.driver)
       ? settings
       : fallbackTextGenerationProvider(settings);
   }
@@ -269,7 +272,12 @@ function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings
 
 function fallbackTextGenerationProvider(settings: ServerSettings): ServerSettings {
   const fallbackEntry = Object.entries(settings.providers).find(
-    ([provider, config]) => config.enabled && !isRetiredProviderDriverKind(provider),
+    ([provider, config]) =>
+      config.enabled &&
+      !isRetiredProviderDriverKind(provider) &&
+      !isAcpChatProviderKind(
+        settings.providerInstances[ProviderInstanceId.make(provider)]?.driver ?? provider,
+      ),
   );
   const fallback = fallbackEntry ? ProviderDriverKind.make(fallbackEntry[0]) : undefined;
   if (!fallback) {

@@ -20,6 +20,7 @@
  *
  * @module provider/builtInDrivers
  */
+import { makeAcpChatDriver } from "./Drivers/AcpChatDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "./Drivers/OpenCodeDriver.ts";
@@ -41,4 +42,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   CodexDriver,
   ClaudeDriver,
   OpenCodeDriver,
+  makeAcpChatDriver("gemini"),
+  makeAcpChatDriver("grok"),
+  makeAcpChatDriver("axiom"),
 ];

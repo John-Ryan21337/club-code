@@ -25,6 +25,7 @@ import {
   type UploadChatAttachment as OrchestrationUploadChatAttachment,
 } from "@cafecode/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@cafecode/client-runtime";
+import { needsAcpChatMode } from "../providerInstances";
 import {
   applyClaudePromptEffortPrefix,
   createModelSelection,
@@ -6090,6 +6091,10 @@ export default function ChatView(props: ChatViewProps) {
       prompt: promptForSend,
       imageCount: composerImages.length,
     });
+    if (hasSendableContent && needsAcpChatMode(ctxSelectedProvider, runtimeMode, interactionMode)) {
+      setThreadError(activeThread.id, "Use Supervised chat to send a message to this provider.");
+      return;
+    }
     if (
       shouldQueueDuringProviderHandoff({
         isSendBusy,

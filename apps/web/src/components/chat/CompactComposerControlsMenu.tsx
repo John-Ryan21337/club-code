@@ -1,4 +1,5 @@
 import {
+  isAcpChatProviderKind,
   type ProviderDriverKind,
   ProviderInteractionMode,
   type ProviderThreadGoalStatus,
@@ -102,7 +103,7 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
             <MenuDivider />
           </>
         ) : null}
-        {!isClaude ? (
+        {!isClaude && !isAcpChatProviderKind(props.provider) ? (
           <>
             <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">Access</div>
             <MenuRadioGroup

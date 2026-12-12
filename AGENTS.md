@@ -169,6 +169,13 @@ If a tradeoff is required, choose correctness, durability, and debuggability ove
 - Important files are `apps/server/src/provider/opencodeRuntime.ts`, `apps/server/src/provider/Drivers/OpenCodeDriver.ts`, `apps/server/src/provider/Layers/OpenCodeAdapter.ts`, `apps/server/src/provider/Layers/OpenCodeProvider.ts`, and `apps/server/src/textGeneration/OpenCodeTextGeneration.ts`.
 - The embedded-browser MCP bridge is intentionally unavailable to OpenCode until its runtime has a safe per-session injection path that does not persist the process bearer credential or broaden a grant beyond the exact thread/provider instance.
 
+## Opt-in ACP Chat Providers
+
+- Gemini uses the standalone Antigravity CLI (`agy`), Grok Build uses `grok`, and Axiom uses `axiomcli`. Add them as explicit instances in Settings → Providers. Set the absolute executable path and sign in through the provider CLI. Do not create default accounts, search for executables, install providers, or open a native session during status refresh.
+- Status refresh checks the configured file and leaves authentication and version unknown. The model picker offers the CLI default and configured model IDs. An explicit model ID must pass native session negotiation before the first prompt. Automatic text generation, paid usage controls, and account usage are unavailable on these instances.
+- Use Supervised chat. Grok uses its read-only sandbox and must fail closed when that sandbox cannot be enforced. Gemini and Axiom use their native permissions. The ACP client does not supply filesystem, terminal, or MCP capabilities. Only an explicit chat request can start an owned provider process.
+- The driver registration is in `apps/server/src/provider/Drivers/AcpChatDriver.ts`. The shared adapter and per-provider launch profiles are in `apps/server/src/provider/acp`. Qualify features and permissions with the exact native CLI and platform before extending this integration.
+
 ## Renderer Markdown Math
 
 - Chat messages render Markdown through `apps/web/src/components/ChatMarkdown.tsx`. Provider math output is intentionally normalized before Markdown parsing by `apps/web/src/lib/chatMarkdownMath.ts`: Codex commonly emits fenced `math`/`tex`/`latex` blocks, while Claude commonly emits `$...$`, `$$...$$`, `\(...\)`, `\[...\]`, and TeX macros in prose. Preserve all of those shapes when changing message rendering.

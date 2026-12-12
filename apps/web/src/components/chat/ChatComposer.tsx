@@ -13,6 +13,7 @@
   TurnId,
 } from "@cafecode/contracts";
 import {
+  isAcpChatProviderKind,
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -129,6 +130,7 @@ import { proposedPlanTitle } from "../../proposedPlan";
 import { getProviderInteractionModeToggle } from "../../providerModels";
 import {
   deriveProviderInstanceEntries,
+  needsAcpChatMode,
   resolveProviderDriverKindForInstanceSelection,
   sortProviderInstanceEntries,
   type ProviderInstanceEntry,
@@ -343,7 +345,7 @@ const ComposerFooterModeControls = memo(function ComposerFooterModeControls(prop
         </>
       ) : null}
 
-      {!isClaude ? (
+      {!isClaude && !isAcpChatProviderKind(props.provider) ? (
         <Select
           value={props.runtimeMode}
           onValueChange={(value) => props.onRuntimeModeChange(value!)}
@@ -1062,6 +1064,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       explicitSelectedInstanceId,
     ) ?? ProviderDriverKind.make("codex");
   const selectedProvider: ProviderDriverKind = lockedProvider ?? unlockedSelectedProvider;
+  const isAcpChatProvider = isAcpChatProviderKind(selectedProvider);
   const lockedContinuationGroupKey = useMemo((): string | null => {
     if (!lockedProvider || !activeThread) return null;
     const lockedInstanceId =
@@ -1212,12 +1215,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, [presentationProfiles]);
   const composerProviderControls = useMemo(
     () => ({
-      showInteractionModeToggle: getProviderInteractionModeToggle(
-        providerStatuses,
-        selectedProvider,
-      ),
+      showInteractionModeToggle:
+        !isAcpChatProvider && getProviderInteractionModeToggle(providerStatuses, selectedProvider),
     }),
-    [providerStatuses, selectedProvider],
+    [providerStatuses, isAcpChatProvider, selectedProvider],
   );
   const handleClaudePermissionModeChange = useCallback(
     (mode: ClaudePermissionMode) => {
@@ -3192,6 +3193,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onAcceptFile={acceptComposerCameraFile}
         onRequestSystemCamera={openComposerSystemCameraPicker}
       />
+      {needsAcpChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+        <div className="flex flex-wrap items-center gap-2 px-2 pb-1.5 text-xs text-muted-foreground">
+          <span>This provider requires Supervised chat.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            type="button"
+            onClick={() => {
+              handleRuntimeModeChange("approval-required");
+              handleInteractionModeChange("default");
+            }}
+          >
+            Use Supervised chat
+          </Button>
+        </div>
+      ) : null}
       <div
         className={cn(
           "group rounded-[22px] p-px transition-colors duration-200",
@@ -3694,24 +3711,40 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   threadTarget={composerDraftTarget}
                   paidUsagePolicy={selectedProviderStatus?.paidUsagePolicy}
                 />
+                {isAcpChatProvider &&
+                !needsAcpChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 px-2 text-xs text-muted-foreground"
+                    title={
+                      selectedProvider === "grok"
+                        ? "Grok Build uses read-only access."
+                        : "The provider CLI controls tool permissions."
+                    }
+                  >
+                    <LockIcon className="size-4" aria-hidden />
+                    Supervised
+                  </span>
+                ) : null}
                 {isComposerFooterCompact ? (
-                  <CompactComposerControlsMenu
-                    activePlan={showPlanSidebarToggle}
-                    provider={selectedProvider}
-                    interactionMode={interactionMode}
-                    planSidebarLabel={planSidebarLabel}
-                    planSidebarOpen={planSidebarOpen}
-                    runtimeMode={runtimeMode}
-                    showInteractionModeToggle={composerProviderControls.showInteractionModeToggle}
-                    showGoalControl={goalControlsSupported}
-                    goalStatus={activeThread?.goal?.status ?? null}
-                    traitsMenuContent={null}
-                    onToggleInteractionMode={cycleComposerInteractionMode}
-                    onClaudePermissionModeChange={handleClaudePermissionModeChange}
-                    onTogglePlanSidebar={togglePlanSidebar}
-                    onRuntimeModeChange={handleRuntimeModeChange}
-                    onOpenGoal={onOpenGoalDialog}
-                  />
+                  !isAcpChatProvider || showPlanSidebarToggle ? (
+                    <CompactComposerControlsMenu
+                      activePlan={showPlanSidebarToggle}
+                      provider={selectedProvider}
+                      interactionMode={interactionMode}
+                      planSidebarLabel={planSidebarLabel}
+                      planSidebarOpen={planSidebarOpen}
+                      runtimeMode={runtimeMode}
+                      showInteractionModeToggle={composerProviderControls.showInteractionModeToggle}
+                      showGoalControl={goalControlsSupported}
+                      goalStatus={activeThread?.goal?.status ?? null}
+                      traitsMenuContent={null}
+                      onToggleInteractionMode={cycleComposerInteractionMode}
+                      onClaudePermissionModeChange={handleClaudePermissionModeChange}
+                      onTogglePlanSidebar={togglePlanSidebar}
+                      onRuntimeModeChange={handleRuntimeModeChange}
+                      onOpenGoal={onOpenGoalDialog}
+                    />
+                  ) : null
                 ) : (
                   <>
                     <ComposerFooterModeControls
