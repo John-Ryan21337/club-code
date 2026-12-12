@@ -15,6 +15,8 @@
  *   (see tokenDelta.ts for the per-provider semantics), with a per-turn
  *   fallback on `turn.completed` for providers that report usage only in the
  *   terminal event.
+ * - daily accounting: dedicated cumulative provider observations settle directly
+ *   in SQLite with a replay checkpoint, independently of historical counters.
  * - generating time: per-thread accrual between `turn.started` and the turn's
  *   terminal event, advanced on every flush tick so concurrent sessions each
  *   contribute their own wall clock and long turns split across local days.
@@ -453,6 +455,20 @@ const makeUsageStatsService = Effect.gen(function* () {
         return Effect.void;
       }
 
+      case "thread.usage-accounting.updated":
+        return repository
+          .recordAccountingSnapshot({
+            day: localDayKey(Date.parse(event.createdAt)),
+            provider: event.provider,
+            enabled,
+            snapshot: event.payload,
+          })
+          .pipe(
+            Effect.catch(() =>
+              Effect.logWarning("usage stats: could not record accounting observation"),
+            ),
+          );
+
       case "thread.token-usage.updated": {
         return Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
@@ -712,7 +728,13 @@ const makeUsageStatsService = Effect.gen(function* () {
     liveState,
   );
 
-  const get: UsageStatsServiceShape["get"] = Effect.map(Clock.currentTimeMillis, (now) => {
+  const get: UsageStatsServiceShape["get"] = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const accountingDays = yield* repository.listAccountingDays.pipe(
+      Effect.catch(() =>
+        Effect.as(Effect.logWarning("usage stats: could not read accounting days"), undefined),
+      ),
+    );
     const state = liveState(now);
     const dayRows = Array.from(days.entries(), ([day, dayTotals]) => ({
       day,
@@ -728,7 +750,12 @@ const makeUsageStatsService = Effect.gen(function* () {
             (left, right) => (left.day < right.day ? -1 : 1),
           )
         : dayRows;
-    return { ...state, days: withLiveToday, tokenBreakdown: readTokenBreakdown() };
+    return {
+      ...state,
+      days: withLiveToday,
+      tokenBreakdown: readTokenBreakdown(),
+      ...(accountingDays === undefined ? {} : { accountingDays }),
+    };
   });
 
   yield* Effect.forkScoped(

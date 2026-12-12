@@ -212,6 +212,66 @@ function runningSession(
 }
 
 describe("UsageStatsService", () => {
+  it.effect(
+    "replays the durable accounting checkpoint after collection is disabled and the service rebuilds",
+    () =>
+      withHarness((harness) =>
+        Effect.gen(function* () {
+          const base = {
+            ...providerEventBase(THREAD_1, "accounting-1"),
+            type: "thread.usage-accounting.updated",
+          };
+          const observation = (revision: number, inputTokens: number) => ({
+            ...base,
+            eventId: "accounting-" + revision,
+            payload: {
+              scopeId: "66bd3439-7e2e-4a42-82f7-4eb8f162a31a",
+              revision,
+              role: "child",
+              completeness: "input-only",
+              models: [
+                {
+                  model: "sol",
+                  inputTokens,
+                  cachedInputTokens: 0,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 0,
+                  reasoningOutputTokens: 0,
+                },
+              ],
+            },
+          });
+
+          yield* harness.emitProvider(observation(1, 50));
+          yield* harness.setEnabled(false);
+          yield* harness.emitProvider(observation(2, 100));
+          const freshService = yield* harness.rebuildService;
+          yield* harness.setEnabled(true);
+          yield* harness.emitProvider(observation(2, 100));
+          yield* harness.emitProvider(observation(3, 125));
+
+          const detail = yield* freshService.get;
+          assert.deepStrictEqual(detail.accountingDays, [
+            {
+              day: localDayKey(Date.parse(base.createdAt)),
+              provider: CODEX,
+              role: "child",
+              model: "sol",
+              inputTokens: 75,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+            },
+          ]);
+          assert.deepStrictEqual(detail.days, []);
+          assert.deepStrictEqual(detail.tokenBreakdown, []);
+          const live = yield* freshService.snapshot;
+          assert.isFalse("accountingDays" in live);
+        }),
+      ),
+  );
+
   it.effect("counts user chat messages and persists them on flush", () =>
     withHarness((harness) =>
       Effect.gen(function* () {

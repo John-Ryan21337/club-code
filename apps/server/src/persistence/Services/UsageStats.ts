@@ -12,6 +12,8 @@
  */
 import {
   NonNegativeInt,
+  type UsageAccountingSnapshot,
+  type UsageStatsAccountingDayEntry,
   ProviderDriverKind,
   UsageStatsDayKey,
   UsageStatsModel,
@@ -71,6 +73,19 @@ export interface UsageStatsRepositoryShape {
   readonly flushDeltas: (
     deltas: UsageStatsFlushDeltas,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
+
+  readonly listAccountingDays: Effect.Effect<
+    ReadonlyArray<UsageStatsAccountingDayEntry>,
+    ProjectionRepositoryError
+  >;
+
+  /** Commit the cumulative checkpoint and its newly observed daily deltas together. */
+  readonly recordAccountingSnapshot: (input: {
+    readonly day: UsageStatsDayKey;
+    readonly provider: ProviderDriverKind;
+    readonly enabled: boolean;
+    readonly snapshot: UsageAccountingSnapshot;
+  }) => Effect.Effect<void, ProjectionRepositoryError>;
 }
 
 export class UsageStatsRepository extends Context.Service<
