@@ -2199,10 +2199,10 @@ export default function ChatView(props: ChatViewProps) {
   // The main Stop control is not the queue row's interrupt-and-submit action.
   // Keep recovered and ordinary queued input available, but prevent the queue
   // watchdog from converting a user cancellation into a fresh provider turn.
-  const manualStopBarrierByThreadKeyRef = useRef<Record<string, ManualStopBarrier>>({});
-  const [rateStoppedTurns, setRateStoppedTurns] = useState<ReadonlyMap<string, TurnId>>(
-    () => new Map(),
+  const [manualStopBarriers, setManualStopBarriers] = useState<Record<string, ManualStopBarrier>>(
+    {},
   );
+  const manualStopBarrierByThreadKeyRef = useRef(manualStopBarriers);
   const desktopDebugEnabled = useDesktopDebugEnabled();
   const [desktopDebugRevision, setDesktopDebugRevision] = useState(0);
   const lastDesktopDebugSnapshotPublishedAtMsRef = useRef(0);
@@ -2298,6 +2298,9 @@ export default function ChatView(props: ChatViewProps) {
           [threadKey]: barrier,
         };
       }
+      // The queue needs a synchronous guard. Render that same snapshot so speed
+      // suppression follows the guard without storing a second thread history.
+      setManualStopBarriers(manualStopBarrierByThreadKeyRef.current);
       if (desktopDebugEnabled) {
         setDesktopDebugRevision((revision) => revision + 1);
       }
@@ -3104,7 +3107,10 @@ export default function ChatView(props: ChatViewProps) {
   const isComposerConnecting = isConnecting || isProviderConnecting;
   const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
   const activeSession = activeThread?.session ?? null;
-  const rateStoppedTurnId = rateStoppedTurns.get(routeThreadKey);
+  const rateStoppedTurnId = activeThread
+    ? manualStopBarriers[followUpThreadMapKey(activeThread.environmentId, activeThread.id)]
+        ?.interruptedTurnId
+    : undefined;
   const generationRate = useMemo(
     () =>
       rateStoppedTurnId === activeLatestTurn?.turnId
@@ -7515,9 +7521,6 @@ export default function ChatView(props: ChatViewProps) {
     const api = readEnvironmentApi(environmentId);
     if (!api || !activeThread) return;
     const turnId = activeThread.session?.activeTurnId ?? undefined;
-    if (turnId) {
-      setRateStoppedTurns((current) => new Map(current).set(routeThreadKey, turnId));
-    }
     updateManualStopBarrier(activeThread.environmentId, activeThread.id, {
       environmentId: activeThread.environmentId,
       threadId: activeThread.id,
