@@ -14,7 +14,6 @@ import {
   CodexThreadAttachmentsInput,
   EventId,
   GROK_API_DRIVER_KIND,
-  ModelSelection,
   NonNegativeInt,
   ThreadId,
   type ProviderInteractionMode,
