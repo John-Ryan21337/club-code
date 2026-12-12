@@ -10,7 +10,7 @@ Use one benchmark process at a time. The default requests 120,000 publishes with
 
 The producer attempts the full workload with the fixture consumer disconnected. When a revision exposes retention statistics and reports a pending publish, the runner pauses the producer and spends its replay budget through the current snapshot. It writes the cursor actually delivered in a fixture receipt and the production ingestion checkpoint in one SQLite transaction, then resumes submitting the same inputs. The runner shares the original replay budget across these pressure episodes and the final catch-up. The result includes admitted event count, each observed pressure snapshot, and remaining lag. Publish timing includes the brief wait to observe pressure and excludes replay and its checkpoint writes.
 
-The default command-output fixture carries a Codex provider instance and matching native notification. Use `--legacy-events` with each revision to reproduce the measurements below, which used command-output fragments without that envelope.
+The default command-output fixture carries a Codex provider instance and matching native notification. The matched release comparison uses this default. Use `--legacy-events` only for the two older exploratory measurements, which used command-output fragments without that envelope.
 
 ## Compare revisions
 
@@ -48,7 +48,39 @@ The workload exercises the persistent journal and SQLite client in one process. 
 
 The runner writes its measurement JSON after the workload and before the SQLite scope closes. Use Node for production-runtime measurements. Deno 2.9.9 can run the isolated workload but fails to close the worker's parent message port after native SQLite close. Its worker runs exit with an error after printing the JSON and provide no evidence of a successful production shutdown. The output identifies the host runtime through the `deno` field.
 
-## Baseline measurement
+## Matched comparison on Node 24.18.0
+
+On December 12, 2026, the same Windows host ran the installed revision's source and the upgraded journal in separate fixtures, one at a time. Both used the harness from `7807867b`, the default event envelope and the same 120,000 inputs. Each run used its own SQLite database. The benchmark measures the journal directly. It excludes renderer work, provider calls and HTTP replay sampling. Other host workloads were not controlled.
+
+| Measure | Release `16246138` | Candidate `6153d957` |
+| --- | ---: | ---: |
+| Watched records verified | 0/3 | 3/3 |
+| Remaining cursor lag | 44,920 | 0 |
+| Replay | 5,080 in 20.021 s, incomplete | 113,333 in 8.658 s |
+| Writes/s | 236.68 | 206.92 |
+| Sampled write p95 | 15.35 ms | 10.97 ms |
+| Contended write | failed at 155.50 ms | succeeded in 84.90 ms |
+| Peak process RSS | 232.82 MiB | 318.85 MiB |
+| HTTP heartbeat p95 / failures | 962.24 ms / 10 | 3.43 ms / 0 |
+| Timer drift p95 | 292.41 ms | 1.09 ms |
+
+Release replay jumped from cursor 1 to 70,001. None of the three records at 2, 59,994 and 59,995 survived. In the candidate, admission paused at 53,334 and 106,667 publishes to let the reader commit protected work. Replay verified all three records and the durable checkpoint reached 120,000. Every skipped cursor matched the count of disposable command-output records. The initial lag at the first read was 119,999 on the release and 53,333 on the candidate. The workload is identical, but admission control changes when the reader must run. The single-run measurements show a throughput and memory cost for the reliability and responsiveness gains.
+
+The release's oversized search measured 36.894 ms at p95. An experimental partial index in that disposable database brought it to 0.040 ms. The candidate's indexed metadata lookup measured 0.0177 ms versus 4.594 ms with its metadata indexes disabled. Normal replay inspects only the next bounded page.
+
+## Application recovery
+
+From `apps/server`, set `CAFE_CODE_RUN_PROVIDER_FLOOD_E2E=1` for the test process and run the following command with an isolated temporary directory.
+
+```sh
+node ../../node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts --maxWorkers 1 integration/providerFloodRecovery.e2e.test.ts --disableConsoleIntercept
+```
+
+At `72d3cd4a`, the fixture disconnected the authenticated event stream, interleaved 100,000 command deltas with lifecycle events from five conversations and a child agent, and delayed SQLite during reconnect. The reader fell 100,014 cursors behind with 49,838 retained rows. It bypassed 47,484 retained disposable output fragments while replaying protected events. The projected model recovered in 2.305 seconds. Peak sampled snapshot time was 201 ms and sampled RSS grew by 294 MiB. This fixture groups 100 writes per transaction, so its 3,739 output records per second cannot be compared with the single-write journal rate.
+
+The test checks exact main, interrupted and child text, a single final projection per answer, the child detail view, still-running work, queued instructions, an approval and a user-input request. It rejects any outbound provider action. This is a synthetic service integration test. It uses neither production data nor an actual provider account.
+
+## Exploratory baseline measurement
 
 The `a00e5ae5` run used Windows and Node 24.18.0. It published 120,000 events at 332.5 events per second, with a sampled write p95 of 14.33 ms. The snapshot retained 50,000 records starting at cursor 70,001.
 
@@ -58,7 +90,7 @@ The contended write succeeded in 84.69 ms. Timer overshoot p95 was 1.20 ms, loop
 
 The oversized-row lookup selected the owner/cursor index and took 38.502 ms at p95. Adding the partial index took 37.39 ms. SQLite then selected it for the same bound query and the literal-threshold variant, at p95 values of 0.040 ms and 0.014 ms respectively. These are single-run samples from a synthetic retained journal.
 
-## Retention candidate measurement
+## Exploratory retention candidate measurement
 
 The `cd548f01` journal candidate ran on the same Windows host under Deno 2.9.9. It admitted all 120,000 events at 263.4 events per second, with a sampled write p95 of 5.39 ms. It reached the 50,000-row cap twice, at 53,334 and 106,667 admitted events. Each episode kept all 50,000 protected records eligible for replay while waiting for the durable checkpoint.
 
