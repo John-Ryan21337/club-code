@@ -1312,9 +1312,10 @@ describe("ProviderCommandReactor", () => {
             messageId,
           },
           turnId,
-          createdAt: steerCreatedAt,
+          // A later activity advances completedAt and masks the stale steer.
+          createdAt: completedAt,
         },
-        createdAt: steerCreatedAt,
+        createdAt: completedAt,
       }),
     );
     expect(
