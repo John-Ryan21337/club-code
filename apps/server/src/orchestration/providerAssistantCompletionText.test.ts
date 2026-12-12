@@ -9,6 +9,8 @@ import {
 } from "@cafecode/contracts";
 
 import {
+  assistantCompletionTextFromRuntimeEvent,
+  assistantCompletionTextUnavailable,
   completedAssistantTextDelta,
   isAuthoritativeCodexAssistantCompletion,
   prefixSafeAssistantRepairSuffix,
@@ -72,6 +74,15 @@ describe("native Codex completion recovery", () => {
         "assistant:item-1",
       ),
     ).toBe(false);
+  });
+
+  it("ignores oversized and historical preview text in the terminal fallback", () => {
+    const oversized: ProviderRuntimeEvent = {
+      ...valid,
+      payload: { ...valid.payload, assistantCompletion: { textStatus: "oversized" } },
+    };
+    expect(assistantCompletionTextUnavailable(oversized)).toBe(true);
+    expect(assistantCompletionTextFromRuntimeEvent(oversized)).toBeUndefined();
   });
 
   it("rejects compacted events even when the retained fields match", () => {

@@ -963,10 +963,34 @@ const ProviderRuntimeItemUpdatedEvent = Schema.Struct({
 });
 export type ProviderRuntimeItemUpdatedEvent = typeof ProviderRuntimeItemUpdatedEvent.Type;
 
+const NativeCodexAssistantCompletion = Schema.Struct({
+  threadId: TrimmedNonEmptyStringSchema,
+  turnId: TrimmedNonEmptyStringSchema,
+  itemId: TrimmedNonEmptyStringSchema,
+  phase: Schema.optional(Schema.Literals(["commentary", "partial_answer", "final_answer"])),
+  textSha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+});
+export type NativeCodexAssistantCompletion = typeof NativeCodexAssistantCompletion.Type;
+
+const AssistantCompletion = Schema.Union([
+  Schema.Struct({
+    textStatus: Schema.Literal("exact"),
+    nativeCodex: Schema.optional(NativeCodexAssistantCompletion),
+  }),
+  Schema.Struct({
+    textStatus: Schema.Literals(["oversized", "legacy-compacted"]),
+  }),
+]);
+
 const ProviderRuntimeItemCompletedEvent = Schema.Struct({
   ...ProviderRuntimeEventBase.fields,
   type: ItemCompletedType,
-  payload: ItemLifecyclePayload,
+  payload: Schema.Struct({
+    ...ItemLifecyclePayload.fields,
+    // Canonical transport metadata, derived from the native completion before
+    // dropping redundant bodies. The exact source text stays in detail.
+    assistantCompletion: Schema.optional(AssistantCompletion),
+  }),
 });
 export type ProviderRuntimeItemCompletedEvent = typeof ProviderRuntimeItemCompletedEvent.Type;
 
