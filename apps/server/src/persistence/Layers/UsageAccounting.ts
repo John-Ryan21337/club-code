@@ -28,7 +28,7 @@ const decodeSnapshot = Schema.decodeUnknownEffect(UsageAccountingSnapshot);
 const decodeSnapshotJson = Schema.decodeUnknownEffect(snapshotJson);
 const encodeSnapshotJson = Schema.encodeEffect(snapshotJson);
 const decodeDay = Schema.decodeUnknownEffect(UsageStatsDayKey);
-const rejectObservation = () => new UsageAccountingObservationRejected();
+const rejectObservation = () => new UsageAccountingObservationRejected({ reason: "invalid" });
 
 function optionalDelta(current: number | undefined, previous: number | undefined) {
   if (current === undefined && (previous ?? 0) > 0) {
@@ -206,7 +206,9 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
               if (rows.length === 0) {
                 return yield* Effect.fail(new Error("Accounting capacity row is missing."));
               }
-              return yield* Effect.fail(rejectObservation());
+              return yield* Effect.fail(
+                new UsageAccountingObservationRejected({ reason: "capacity" }),
+              );
             }
             const role = snapshot.role ?? "primary";
             for (const delta of deltas) {

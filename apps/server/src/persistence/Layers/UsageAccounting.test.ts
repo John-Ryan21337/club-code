@@ -190,18 +190,19 @@ it.effect("rolls back every row and the replay checkpoint if one model write fai
 
     // Even though this is an individually valid row for another day/driver,
     // accepting it would make total processed tokens unsafe to aggregate.
-    assert.isTrue(
-      Exit.isFailure(
-        yield* Effect.exit(
-          ledger.recordAccountingSnapshot({
-            ...observation,
-            day: NEXT_DAY,
-            provider: CLAUDE,
-            snapshot: snapshot([counters("sonnet", 1)], 1),
-          }),
+    const rejection = yield* ledger
+      .recordAccountingSnapshot({
+        ...observation,
+        day: NEXT_DAY,
+        provider: CLAUDE,
+        snapshot: snapshot([counters("sonnet", 1)], 1),
+      })
+      .pipe(
+        Effect.catchTag("UsageAccountingObservationRejected", (error) =>
+          Effect.succeed(error.reason),
         ),
-      ),
-    );
+      );
+    assert.strictEqual(rejection, "capacity");
     assert.lengthOf(yield* ledger.listAccountingDays(NEXT_DAY), 2);
   }).pipe(Effect.provide(layer)),
 );

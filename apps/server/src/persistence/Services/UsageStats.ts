@@ -51,7 +51,7 @@ export interface UsageStatsFlushDeltas {
 
 export class UsageAccountingObservationRejected extends Data.TaggedError(
   "UsageAccountingObservationRejected",
-) {}
+)<{ readonly reason: "invalid" | "capacity" }> {}
 
 export interface UsageStatsRepositoryShape {
   /**

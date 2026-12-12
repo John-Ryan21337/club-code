@@ -5536,7 +5536,12 @@ describe("ProviderRuntimeIngestion", () => {
     expect(checkpoint?.checkpointRef).toBe("provider-diff:evt-turn-diff-updated");
   });
 
-  function accountingObservation(revision: number, inputTokens: number, cursor: number) {
+  function accountingObservation(
+    revision: number,
+    inputTokens: number,
+    cursor: number,
+    scopeId = "ed7565a6-cc35-4cb2-82dd-ac01032cdc31",
+  ) {
     return attachProviderDaemonRuntimeEventCursor(
       {
         eventId: asEventId(`evt-accounting-${revision}-${cursor}`),
@@ -5545,7 +5550,7 @@ describe("ProviderRuntimeIngestion", () => {
         createdAt: "2026-01-01T12:00:00.000Z",
         type: "thread.usage-accounting.updated",
         payload: {
-          scopeId: "ed7565a6-cc35-4cb2-82dd-ac01032cdc31",
+          scopeId,
           revision,
           completeness: "complete",
           models: [
@@ -5693,6 +5698,18 @@ describe("ProviderRuntimeIngestion", () => {
     await emitAccountingFence(harness, 10_001);
     expect(await harness.run(readAccountingInput)).toEqual([75]);
     expect(await harness.run(readAccountingCursor)).toBe(10_000);
+  });
+
+  it("advances the daemon cursor when the accounting ledger reaches its safe token limit", async () => {
+    const harness = await createHarness();
+    harness.emit(accountingObservation(1, Number.MAX_SAFE_INTEGER, 1_000));
+    await emitAccountingFence(harness, 1_001);
+    expect(await harness.run(readAccountingInput)).toEqual([Number.MAX_SAFE_INTEGER]);
+
+    harness.emit(accountingObservation(1, 1, 2_000, "77536999-7c94-4d17-87ba-afa5cc6f169f"));
+    await emitAccountingFence(harness, 2_001);
+    expect(await harness.run(readAccountingInput)).toEqual([Number.MAX_SAFE_INTEGER]);
+    expect(await harness.run(readAccountingCursor)).toBe(2_000);
   });
 
   it("separates usage accounting from turn-scoped generation samples and reroutes", async () => {

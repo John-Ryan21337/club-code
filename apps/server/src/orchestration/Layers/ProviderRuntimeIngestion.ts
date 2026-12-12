@@ -1123,8 +1123,15 @@ const make = Effect.gen(function* () {
   const tryAccountingObservation = (observation: PendingAccountingObservation) =>
     usageStatsRepository.recordAccountingSnapshot(observation.input).pipe(
       Effect.as(true),
-      Effect.catchTag("UsageAccountingObservationRejected", () =>
-        Effect.as(Effect.logWarning("usage stats: rejected invalid accounting observation"), true),
+      Effect.catchTag("UsageAccountingObservationRejected", ({ reason }) =>
+        Effect.as(
+          Effect.logWarning(
+            reason === "capacity"
+              ? "usage stats: accounting ledger reached its safe token limit"
+              : "usage stats: rejected invalid accounting observation",
+          ),
+          true,
+        ),
       ),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(false),
