@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -314,6 +315,30 @@ const readCodexAuthEmail = Effect.fn("readCodexAuthEmail")(function* (
 
   const authJson = yield* fileSystem.readFileString(authPath).pipe(Effect.option);
   return Option.isSome(authJson) ? extractCodexAuthEmail(authJson.value) : undefined;
+});
+
+/** Private cache key for the effective credentials. Never store or report it outside this process. */
+export const readCodexAuthRevision = Effect.fn("readCodexAuthRevision")(function* (
+  codexSettings: CodexSettings,
+  environment: NodeJS.ProcessEnv,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const authPath = resolveCodexAuthFilePath({ path, codexSettings, environment });
+  if (!authPath) return undefined;
+  return yield* Effect.gen(function* () {
+    const limit = 256 * 1024;
+    const info = yield* fileSystem.stat(authPath);
+    if (info.type !== "File" || info.size > BigInt(limit)) return undefined;
+    const file = yield* fileSystem.open(authPath, { flag: "r" });
+    const bytes = yield* file.readAlloc(limit + 1);
+    return Option.isSome(bytes) && BigInt(bytes.value.length) === info.size
+      ? createHash("sha256").update(bytes.value).digest("hex")
+      : undefined;
+  }).pipe(
+    Effect.scoped,
+    Effect.orElseSucceed(() => undefined),
+  );
 });
 
 interface CodexUsageCredentials {
@@ -1313,6 +1338,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly homePath?: string;
   readonly cwd: string;
   readonly customModels?: ReadonlyArray<string>;
+  readonly catalogOnly?: boolean;
   readonly environment?: NodeJS.ProcessEnv;
 }) {
   // `~` is not shell-expanded when env vars are set via `child_process.spawn`,
@@ -1362,6 +1388,17 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       skills: [],
     } satisfies CodexAppServerProviderSnapshot;
   }
+  const listModels = requestAllCodexModels((cursor) =>
+    client.request("model/list", cursor ? { cursor } : {}),
+  );
+  if (input.catalogOnly) {
+    return {
+      account: accountResponse,
+      version,
+      models: appendCustomCodexModels(yield* listModels, input.customModels ?? []),
+      skills: [],
+    } satisfies CodexAppServerProviderSnapshot;
+  }
 
   const rateLimitsCheckedAt = DateTime.formatIso(yield* DateTime.now);
   const accountRateLimits =
@@ -1378,7 +1415,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       client.request("skills/list", {
         cwds: [input.cwd],
       }),
-      requestAllCodexModels((cursor) => client.request("model/list", cursor ? { cursor } : {})),
+      listModels,
     ],
     { concurrency: "unbounded" },
   );
@@ -2119,6 +2156,30 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       ...(accountStatus.message ? { message: accountStatus.message } : {}),
     },
   });
+});
+
+export const readCodexNativeModelCatalog = Effect.fn("readCodexNativeModelCatalog")(function* (
+  settings: CodexSettings,
+  environment: NodeJS.ProcessEnv,
+  cwd: string,
+) {
+  const result = yield* probeCodexAppServerProvider({
+    binaryPath: settings.binaryPath,
+    cwd,
+    modelProvider: settings.modelProvider,
+    homePath: settings.homePath,
+    customModels: settings.customModels,
+    catalogOnly: true,
+    environment,
+  }).pipe(
+    Effect.scoped,
+    Effect.timeoutOption(Duration.millis(AUTH_PROBE_TIMEOUT_MS)),
+    Effect.orElseSucceed(() => Option.none()),
+  );
+  if (Option.isNone(result)) return undefined;
+  const { account, models, version } = result.value;
+  if (!version || (!account.account && account.requiresOpenaiAuth)) return undefined;
+  return { models, version, auth: accountProbeStatus(account).auth };
 });
 
 export const checkCodexCliProviderStatus = Effect.fn("checkCodexCliProviderStatus")(function* (

@@ -63,7 +63,10 @@ import {
   reconcileInconclusiveProviderProbeStreak,
   retainConclusiveProviderState,
 } from "../providerProbePolicy.ts";
-import { isSameAuthenticatedProviderAccount } from "../providerAccountBinding.ts";
+import {
+  hasProviderAccountBindingChanged,
+  isSameAuthenticatedProviderAccount,
+} from "../providerAccountBinding.ts";
 
 /**
  * Status probes spawn provider-owned subprocesses and may read shared auth
@@ -124,6 +127,26 @@ export const mergeProviderSnapshot = (
 ): ServerProvider => {
   if (!previousProvider) {
     return nextProvider;
+  }
+  if (
+    previousProvider.driver === ProviderDriverKind.make("codex") &&
+    nextProvider.driver === previousProvider.driver &&
+    (previousProvider.modelCatalogSource === "native" ||
+      nextProvider.modelCatalogSource === "native")
+  ) {
+    const previousObservedAt =
+      previousProvider.probeDiagnostics?.lastFinishedAt ?? previousProvider.checkedAt;
+    const nextObservedAt = nextProvider.probeDiagnostics?.lastFinishedAt ?? nextProvider.checkedAt;
+    if (
+      nextObservedAt < previousObservedAt ||
+      (nextObservedAt === previousObservedAt &&
+        previousProvider.modelCatalogSource === "native" &&
+        nextProvider.modelCatalogSource !== "native" &&
+        nextProvider.version === previousProvider.version &&
+        !hasProviderAccountBindingChanged(previousProvider.auth, nextProvider.auth))
+    ) {
+      return previousProvider;
+    }
   }
 
   // A backend restart hydrates the last conclusive provider snapshot from the

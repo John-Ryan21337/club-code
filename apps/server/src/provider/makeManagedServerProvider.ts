@@ -180,7 +180,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
-  readonly checkProviderExplicit?: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly enrichExplicitRefresh?: (
+    snapshot: ServerProvider,
+  ) => Effect.Effect<
+    Pick<ServerProvider, "models" | "modelCatalogSource"> | undefined,
+    ServerSettingsError
+  >;
   readonly refreshAccountUsage?: (input: {
     readonly settings: Settings;
     readonly snapshot: ServerProvider;
@@ -284,7 +289,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const fullRefreshSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
     scope,
   );
-  const explicitRefreshSingleFlight = input.checkProviderExplicit
+  const explicitRefreshSingleFlight = input.enrichExplicitRefresh
     ? yield* makeSingleFlight<ServerProvider, ServerSettingsError>(scope)
     : fullRefreshSingleFlight;
   const accountUsageSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
@@ -400,7 +405,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
-    options?: { readonly forceRefresh?: boolean; readonly explicit?: boolean },
+    options?: { readonly forceRefresh?: boolean },
   ) {
     const forceRefresh = options?.forceRefresh === true;
     const previousSettings = yield* Ref.get(settingsRef);
@@ -410,9 +415,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     }
 
     const startedAtMs = yield* Clock.currentTimeMillis;
-    const probedSnapshot = yield* options?.explicit
-      ? (input.checkProviderExplicit ?? input.checkProvider)
-      : input.checkProvider;
+    const probedSnapshot = yield* input.checkProvider;
     const finishedAtMs = yield* Clock.currentTimeMillis;
     const previousSnapshot = yield* Ref.get(snapshotStateRef).pipe(
       Effect.map((state) => state.snapshot),
@@ -508,16 +511,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
     return nextSnapshot;
   });
-  const applySnapshot = (
-    nextSettings: Settings,
-    options?: { readonly forceRefresh?: boolean; readonly explicit?: boolean },
-  ) => snapshotMutationSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
+  const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
+    snapshotMutationSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
 
-  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (explicit = false) {
+  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
     const operation = input.getSettings.pipe(
-      Effect.flatMap((nextSettings) =>
-        applySnapshot(nextSettings, { forceRefresh: true, explicit }),
-      ),
+      Effect.flatMap((nextSettings) => applySnapshot(nextSettings, { forceRefresh: true })),
     );
     const externallyAdmittedOperation = waitsForExternalInitialRefresh
       ? operation.pipe(
@@ -529,9 +528,31 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           Effect.andThen(Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot))),
         )
       : operation;
-    const singleFlight = explicit ? explicitRefreshSingleFlight : fullRefreshSingleFlight;
-    return yield* singleFlight.run(externallyAdmittedOperation);
+    return yield* fullRefreshSingleFlight.run(externallyAdmittedOperation);
   });
+
+  const enrichExplicitRefresh = input.enrichExplicitRefresh;
+  const refreshSnapshotExplicitly = enrichExplicitRefresh
+    ? explicitRefreshSingleFlight.run(
+        refreshSnapshot().pipe(
+          Effect.andThen(
+            snapshotMutationSemaphore.withPermits(1)(
+              Effect.gen(function* () {
+                const state = yield* Ref.get(snapshotStateRef);
+                const catalog = yield* enrichExplicitRefresh(state.snapshot);
+                if (!catalog) return (yield* Ref.get(snapshotStateRef)).snapshot;
+                const snapshot = yield* Ref.modify(snapshotStateRef, (current) => {
+                  const snapshot = { ...current.snapshot, ...catalog };
+                  return [snapshot, { ...current, snapshot }];
+                });
+                yield* PubSub.publish(changesPubSub, snapshot);
+                return snapshot;
+              }),
+            ),
+          ),
+        ),
+      )
+    : undefined;
 
   const applyAccountUsageBase = Effect.fn("applyAccountUsage")(function* () {
     if (!input.refreshAccountUsage) {
@@ -748,9 +769,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       Effect.orDie,
     ),
     refresh: refreshSnapshot().pipe(Effect.tapError(Effect.logError), Effect.orDie),
-    ...(input.checkProviderExplicit
+    ...(refreshSnapshotExplicitly
       ? {
-          refreshExplicit: refreshSnapshot(true).pipe(
+          refreshExplicit: refreshSnapshotExplicitly.pipe(
             Effect.tapError(Effect.logError),
             Effect.orDie,
           ),

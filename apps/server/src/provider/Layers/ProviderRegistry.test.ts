@@ -1108,8 +1108,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           nativeProvider.models,
         );
         assert.deepStrictEqual(
-          mergeProviderSnapshot(nativeProvider, cloudProvider).models,
+          mergeProviderSnapshot(nativeProvider, {
+            ...cloudProvider,
+            checkedAt: "2026-04-14T00:00:01.000Z",
+          }).models,
           cloudProvider.models,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, cloudProvider),
+          nativeProvider,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, {
+            ...cloudProvider,
+            checkedAt: "2026-04-13T23:59:59.000Z",
+          }),
+          nativeProvider,
         );
       });
 

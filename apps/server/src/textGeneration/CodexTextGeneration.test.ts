@@ -291,6 +291,7 @@ function withFakeCodexSpawner<A, E, R>(
     stdinMustContain?: string;
     stdinMustNotContain?: string;
     allowPaidUsage?: boolean;
+    nativeFast?: boolean;
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -377,6 +378,21 @@ function withFakeCodexSpawner<A, E, R>(
       input.expectedOssBaseUrl === undefined
         ? undefined
         : { CODEX_OSS_BASE_URL: input.expectedOssBaseUrl },
+      Effect.succeed({
+        modelCatalogSource: "native",
+        models: [
+          {
+            slug: "gpt-5.4",
+            isCustom: false,
+            name: "GPT-5.4",
+            capabilities: {
+              optionDescriptors: input.nativeFast
+                ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
+                : [],
+            },
+          },
+        ],
+      }),
     ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     return yield* effectFn(textGeneration);
   }).pipe(Effect.scoped);
@@ -424,6 +440,7 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           requireReasoningEffort: "xhigh",
           stdinMustNotContain: "branch must be a short semantic git branch fragment",
           allowPaidUsage: true,
+          nativeFast: true,
         },
         (textGeneration) =>
           textGeneration.generateCommitMessage({
@@ -459,6 +476,27 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           stagedPatch: "diff --git a/README.md b/README.md",
           modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4", [
             { id: "reasoningEffort", value: "xhigh" },
+            { id: "fastMode", value: true },
+          ]),
+        }),
+    ),
+  );
+
+  it.effect("omits a saved Fast choice when the native model does not advertise it", () =>
+    withFakeCodexSpawner(
+      {
+        output: JSON.stringify({ subject: "Generate with Standard speed", body: "" }),
+        allowPaidUsage: true,
+        nativeFast: false,
+        forbidFastServiceTier: true,
+      },
+      (textGeneration) =>
+        textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-effect",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4", [
             { id: "fastMode", value: true },
           ]),
         }),

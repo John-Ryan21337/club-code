@@ -743,12 +743,13 @@ describe("makeManagedServerProvider", () => {
     ),
   );
 
-  it.effect("coalesces overlapping full refreshes into one provider check", () =>
+  it.effect("shares overlapping health probes and enriches only explicit refreshes", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const checkCalls = yield* Ref.make(0);
         const checkStarted = yield* Deferred.make<void>();
         const releaseCheck = yield* Deferred.make<void>();
+        const catalogReads = yield* Ref.make(0);
         const provider = yield* makeManagedServerProvider<TestSettings>({
           maintenanceCapabilities,
           getSettings: Effect.succeed({ enabled: true }),
@@ -760,25 +761,36 @@ describe("makeManagedServerProvider", () => {
             Effect.flatMap(() => Deferred.await(releaseCheck)),
             Effect.as(refreshedSnapshot),
           ),
+          enrichExplicitRefresh: () =>
+            Ref.update(catalogReads, (count) => count + 1).pipe(
+              Effect.as({ modelCatalogSource: "native", models: enrichedSnapshot.models }),
+            ),
           refreshInterval: "1 hour",
         });
 
         yield* Deferred.await(checkStarted);
-        const refreshes = yield* Effect.all([provider.refresh, provider.refresh], {
+        const refreshExplicit = provider.refreshExplicit!;
+        const refreshes = yield* Effect.all([provider.refresh, refreshExplicit, refreshExplicit], {
           concurrency: "unbounded",
         }).pipe(Effect.forkChild);
         yield* Effect.yieldNow;
 
-        // The initial background probe owns the single flight. Both manual
-        // callers wait on it instead of queueing two more CLI checks behind it.
         assert.strictEqual(yield* Ref.get(checkCalls), 1);
+        assert.strictEqual(yield* Ref.get(catalogReads), 0);
         yield* Deferred.succeed(releaseCheck, undefined);
 
+        const withModels = {
+          ...refreshedSnapshot,
+          modelCatalogSource: "native",
+          models: enrichedSnapshot.models,
+        };
         assert.deepStrictEqual(yield* Fiber.join(refreshes), [
           refreshedSnapshot,
-          refreshedSnapshot,
+          withModels,
+          withModels,
         ]);
         assert.strictEqual(yield* Ref.get(checkCalls), 1);
+        assert.strictEqual(yield* Ref.get(catalogReads), 1);
       }),
     ),
   );

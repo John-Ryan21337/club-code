@@ -259,6 +259,17 @@ const providerSessionDirectoryTestLayer = Layer.succeed(ProviderSessionDirectory
 });
 
 const validationRuntimeFactory = makeRuntimeFactory();
+const testFastModelCatalog = Effect.succeed({
+  modelCatalogSource: "native",
+  models: ["gpt-6-astra", "gpt-5.3-codex"].map((slug) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: createModelCapabilities({
+      optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
+    }),
+  })),
+} as const);
 it.effect("reads custom guidance into the Codex session without changing user input", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig;
@@ -297,6 +308,7 @@ const validationLayer = it.layer(
       const codexConfig = decodeCodexSettings({ allowPaidUsage: true });
       return yield* makeCodexAdapter(codexConfig, {
         makeRuntime: validationRuntimeFactory.factory,
+        loadNativeModelCatalog: testFastModelCatalog,
       });
     }),
   ).pipe(
@@ -814,6 +826,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
         return yield* makeCodexAdapter(codexConfig, {
           instanceId: customInstanceId,
           makeRuntime: customRuntimeFactory.factory,
+          loadNativeModelCatalog: testFastModelCatalog,
         });
       }),
     ).pipe(
