@@ -13,6 +13,7 @@ import {
   ProviderRuntimeEvent,
   ProviderSession,
   type ProviderSessionStartInput,
+  type ProviderSendTurnInput,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@cafecode/contracts";
@@ -45,6 +46,7 @@ import {
   ProviderAdapterPermissionModeChangePendingError,
   ProviderAdapterRequestError,
 } from "../../provider/Errors.ts";
+import { makeGrokAdapter } from "../../provider/grok/GrokAdapter.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -1885,6 +1887,126 @@ describe("ProviderCommandReactor", () => {
       );
     },
   );
+
+  it("keeps the same Grok API session for two supervised project turns without sending the workspace", async () => {
+    const instanceId = ProviderInstanceId.make("grokApi");
+    const modelSelection = { instanceId, model: "grok-fixture" };
+    const harness = await createHarness({ threadModelSelection: modelSelection });
+    const requests: string[] = [];
+    const adapter = await Effect.runPromise(
+      makeGrokAdapter({
+        instanceId,
+        enabled: true,
+        model: modelSelection.model,
+        resolveKey: async () => "xai-synthetic-fixture",
+        fetch: async (_url, init) => {
+          requests.push(String(init?.body));
+          const id = "response-" + requests.length;
+          const events = [
+            {
+              type: "response.created",
+              response: { id, status: "in_progress", store: false, output: [] },
+            },
+            {
+              type: "response.completed",
+              response: {
+                id,
+                status: "completed",
+                store: false,
+                output: [
+                  {
+                    type: "message",
+                    role: "assistant",
+                    content: [{ type: "output_text", text: "reply" }],
+                  },
+                ],
+              },
+            },
+          ];
+          const body = events
+            .map(
+              (event, sequence_number) =>
+                "event: " +
+                event.type +
+                "\ndata: " +
+                JSON.stringify({ ...event, sequence_number }) +
+                "\n\n",
+            )
+            .join("");
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        },
+      }).pipe(Scope.provide(scope!)),
+    );
+    harness.startSession.mockImplementation((_, input) =>
+      adapter.startSession(input as ProviderSessionStartInput).pipe(
+        Effect.tap((session) =>
+          Effect.sync(() => {
+            harness.runtimeSessions.push(session);
+          }),
+        ),
+        Effect.orDie,
+      ),
+    );
+    harness.sendTurn.mockImplementation((input) =>
+      adapter.sendTurn(input as ProviderSendTurnInput).pipe(Effect.orDie),
+    );
+    for (const text of ["first", "second"]) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("grok-" + text),
+          threadId: ThreadId.make("thread-1"),
+          message: { messageId: asMessageId("user-" + text), role: "user", text, attachments: [] },
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      const expectedCount = text === "first" ? 1 : 2;
+      await waitFor(
+        () => harness.startSession.mock.calls.length > 1 || requests.length >= expectedCount,
+      );
+      await harness.drain();
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(requests).toHaveLength(expectedCount);
+      await waitFor(
+        async () => (await Effect.runPromise(adapter.listSessions()))[0]?.status === "ready",
+      );
+      const session = (await harness.readModel()).threads[0]?.session;
+      if (!session?.activeTurnId) throw new Error("Missing projected turn.");
+      const reply = {
+        threadId: session.threadId,
+        messageId: asMessageId("assistant-" + text),
+        turnId: session.activeTurnId,
+        createdAt: new Date().toISOString(),
+      };
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...reply,
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("delta-" + text),
+          delta: "reply",
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          ...reply,
+          type: "thread.message.assistant.complete",
+          commandId: CommandId.make("complete-" + text),
+        }),
+      );
+      await harness.markThreadReady(session.threadId, new Date().toISOString());
+    }
+    expect(harness.runtimeSessions[0]?.cwd).toContain("provider-project");
+    expect(requests).toHaveLength(2);
+    expect(requests.join("")).not.toContain("provider-project");
+    expect(JSON.parse(requests[1]!).input).toEqual([
+      { role: "user", content: "first" },
+      { role: "assistant", content: "reply" },
+      { role: "user", content: "second" },
+    ]);
+  });
 
   it.each(["opencode", "grokApi"])(
     "scopes the first cross-provider turn to the context allowed for %s",
