@@ -58,7 +58,7 @@ it.each(["gemini", "grok", "axiom"] as const)(
                 driver: provider,
                 enabled: true,
                 config: { binaryPath: executable },
-                environment: [{ name: "OPENAI_API_KEY", value: "fixture-secret" }],
+                environment: [{ name: "OPENAI_API_KEY", value: "fixture-secret", sensitive: true }],
               },
             },
           });
