@@ -7,6 +7,7 @@ import { setImmediate as waitForEventLoopTurn } from "node:timers/promises";
 
 import {
   CODEX_SUBAGENT_THREAD_LIMIT_OPTION_ID,
+  GROK_API_DRIVER_KIND,
   type ChatAttachment,
   ModelSelection,
   type ProviderThreadGoal,
@@ -268,6 +269,7 @@ describe("ProviderCommandReactor", () => {
   async function createHarness(input?: {
     readonly baseDir?: string;
     readonly threadModelSelection?: ModelSelection;
+    readonly providerByInstance?: Readonly<Record<string, ProviderDriverKind>>;
     readonly missingProviderInstanceIds?: ReadonlySet<string>;
     readonly sessionModelSwitch?: "unsupported" | "in-session";
     readonly liveSteer?: "supported" | "unsupported";
@@ -547,9 +549,11 @@ describe("ProviderCommandReactor", () => {
             }),
           );
         }
-        const driverKind = ProviderDriverKind.make(
-          raw.startsWith("claude") ? "claudeAgent" : raw.startsWith("codex") ? "codex" : raw,
-        );
+        const driverKind =
+          input?.providerByInstance?.[raw] ??
+          ProviderDriverKind.make(
+            raw.startsWith("claude") ? "claudeAgent" : raw.startsWith("codex") ? "codex" : raw,
+          );
         return Effect.succeed({
           instanceId,
           driverKind,
@@ -1266,6 +1270,116 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
+  it.each(["recorded", "selected", "unresolved target", "unresolved binding"] as const)(
+    "ends an orphaned turn locally with a %s provider route and accepts a later manual send",
+    async (source) => {
+      const codexInstance = ProviderInstanceId.make("codex");
+      const paidInstance = ProviderInstanceId.make("paid_workspace");
+      const missingInstance = ProviderInstanceId.make("unknown_workspace");
+      const paidSelection = { instanceId: paidInstance, model: "grok-fixture" };
+      const desiredSelection =
+        source === "unresolved target"
+          ? { ...paidSelection, instanceId: missingInstance }
+          : source === "unresolved binding"
+            ? { instanceId: codexInstance, model: "gpt-5.2-codex" }
+            : paidSelection;
+      const recordedInstance =
+        source === "recorded"
+          ? paidInstance
+          : source === "unresolved binding"
+            ? missingInstance
+            : codexInstance;
+      const harness = await createHarness({
+        startReactor: false,
+        providerByInstance: { [paidInstance]: GROK_API_DRIVER_KIND },
+        missingProviderInstanceIds: new Set([missingInstance]),
+        threadModelSelection: desiredSelection,
+      });
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("orphaned-before-restart");
+      const createdAt = "2026-01-01T00:00:01.000Z";
+      const oldProvider =
+        source === "recorded" ? GROK_API_DRIVER_KIND : ProviderDriverKind.make("codex");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("old-paid-turn"),
+          threadId,
+          message: {
+            messageId: asMessageId("old-paid-message"),
+            role: "user",
+            text: "Prior message",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          modelSelection: desiredSelection,
+          createdAt,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("old-paid-session"),
+          threadId,
+          session: {
+            threadId,
+            providerName: oldProvider,
+            providerInstanceId: recordedInstance,
+            status: "running",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      harness.setProviderBinding({
+        threadId,
+        provider: oldProvider,
+        providerInstanceId: recordedInstance,
+        status: "running",
+        runtimeMode: "approval-required",
+        lastSeenAt: createdAt,
+      });
+      await harness.startReactor();
+      await harness.drain();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.session).toMatchObject({ status: "interrupted", activeTurnId: null });
+      expect(thread?.session?.lastError).toContain("Review the chat before sending a new message.");
+      expect(thread?.messages.map((message) => message.text)).toEqual(["Prior message"]);
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("manual-paid-turn"),
+          threadId,
+          message: {
+            messageId: asMessageId("manual-paid-message"),
+            role: "user",
+            text: "Manual send",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          modelSelection: paidSelection,
+          createdAt: "2026-01-01T00:00:02.000Z",
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      expect(harness.sendTurn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          threadId,
+          input: "Manual send",
+          modelSelection: paidSelection,
+        }),
+      );
+    },
+  );
+
   it("does not continue a projected running turn while its provider runtime is still live", async () => {
     const harness = await createHarness({ startReactor: false });
     const threadId = ThreadId.make("thread-1");
@@ -1328,6 +1442,43 @@ describe("ProviderCommandReactor", () => {
         (message) => message.text === "Club Code restarted, continue what you were doing",
       ),
     ).toBe(false);
+  });
+
+  it("rejects Auto Nudge for a custom Grok instance before opening a session", async () => {
+    const instanceId = ProviderInstanceId.make("paid_workspace");
+    const modelSelection = { instanceId, model: "grok-fixture" };
+    const harness = await createHarness({
+      providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
+      threadModelSelection: modelSelection,
+    });
+    const threadId = ThreadId.make("thread-1");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("paid-auto-nudge"),
+        threadId,
+        message: {
+          messageId: asMessageId("paid-auto-nudge"),
+          role: "user",
+          text: "Continue",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        modelSelection,
+        dispatchSource: "auto-nudge",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await waitFor(async () => {
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      return (
+        thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed") ===
+        true
+      );
+    });
+    expect(harness.startSession).not.toHaveBeenCalled();
+    expect(harness.sendTurn).not.toHaveBeenCalled();
   });
 
   it("skips restart recovery entirely when the provider session inventory is unavailable", async () => {
@@ -4000,6 +4151,81 @@ describe("ProviderCommandReactor", () => {
       turnId: "turn-from-session",
     });
   });
+
+  it.each(["grokApi", "gemini", "axiom"] as const)(
+    "keeps a stale explicit %s Stop from reaching the active successor",
+    async (driver) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.make("thread-1");
+      const instanceId = ProviderInstanceId.make("chat-workspace");
+      const provider = ProviderDriverKind.make(driver);
+      const staleTurnId = asTurnId("completed-turn");
+      const successorTurnId = asTurnId("successor-turn");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      harness.runtimeSessions.push({
+        provider,
+        providerInstanceId: instanceId,
+        status: "running",
+        runtimeMode: "approval-required",
+        threadId,
+        activeTurnId: successorTurnId,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("chat-successor-session"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: provider,
+            providerInstanceId: instanceId,
+            runtimeMode: "approval-required",
+            activeTurnId: successorTurnId,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("chat-stale-stop"),
+          threadId,
+          turnId: staleTurnId,
+          createdAt,
+        }),
+      );
+      await waitFor(async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        return (
+          thread?.activities.some(
+            (activity) =>
+              activity.kind === "provider.turn.interrupt.failed" && activity.turnId === staleTurnId,
+          ) === true
+        );
+      });
+      expect(harness.interruptTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.session).toMatchObject({ status: "running", activeTurnId: successorTurnId });
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("chat-successor-stop"),
+          threadId,
+          turnId: successorTurnId,
+          createdAt,
+        }),
+      );
+      await waitFor(() => harness.interruptTurn.mock.calls.length === 1);
+      expect(harness.interruptTurn).toHaveBeenCalledWith({ threadId, turnId: successorTurnId });
+    },
+  );
 
   it("routes live steer requests to providers that support steering", async () => {
     const harness = await createHarness({ liveSteer: "supported" });

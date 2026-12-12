@@ -3,6 +3,7 @@ import {
   CommandId,
   EventId,
   GROK_API_DRIVER_KIND,
+  isChatOnlyProviderKind,
   ManualFollowUpId,
   MessageId,
   type ModelSelection,
@@ -154,6 +155,8 @@ const STARTUP_REPAIR_RETRY_DELAY = Duration.seconds(15);
 const STARTUP_REPAIR_RETRY_LIMIT = 4;
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const DEFAULT_THREAD_TITLE = "New thread";
+const RESTART_RECOVERY_COMMAND_PREFIX = "server:restart-recovery:";
+const PAID_API_MANUAL_SEND_DETAIL = "Send a message manually to use the paid xAI API.";
 const RESTART_RECOVERY_PROMPT = "Club Code restarted, continue what you were doing";
 const RESTART_RECOVERY_DETAIL =
   "Club Code restarted while this provider turn was still projected as running, but no live provider runtime remained. Club Code started one durable continuation turn.";
@@ -789,6 +792,12 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
+  const resolveConfiguredDriver = (instanceId: ModelSelection["instanceId"]) =>
+    providerService.getInstanceInfo(instanceId).pipe(
+      Effect.map((instance) => instance.driverKind),
+      Effect.option,
+    );
+
   // A backend that restarts while the daemon is briefly busy (journal replay,
   // a large resume) must not lose its one chance to repair stale projections.
   // The inventory-dependent repairs record an unavailable inventory here and
@@ -1116,6 +1125,56 @@ const make = Effect.gen(function* () {
               });
               return;
             }
+            // A lost session may have reached xAI before Club Code recorded the result.
+            // Resolve the saved selection as well because it can differ from that session.
+            const recordedDriver = thread.session.providerName ?? binding?.provider;
+            const recordedInstanceId =
+              thread.session.providerInstanceId ?? binding?.providerInstanceId;
+            const target = yield* resolveConfiguredDriver(thread.modelSelection.instanceId);
+            const currentRecordedDriver =
+              recordedInstanceId === undefined
+                ? Option.fromNullishOr(recordedDriver)
+                : recordedInstanceId === thread.modelSelection.instanceId
+                  ? target
+                  : yield* resolveConfiguredDriver(recordedInstanceId);
+            const recordedGrok =
+              recordedDriver === GROK_API_DRIVER_KIND ||
+              binding?.provider === GROK_API_DRIVER_KIND ||
+              Option.contains(currentRecordedDriver, GROK_API_DRIVER_KIND);
+            const recordedRouteUnverified =
+              recordedDriver === undefined ||
+              !Option.contains(currentRecordedDriver, recordedDriver);
+            if (
+              recordedGrok ||
+              recordedRouteUnverified ||
+              Option.isNone(target) ||
+              target.value === GROK_API_DRIVER_KIND
+            ) {
+              const detail = recordedGrok
+                ? "The paid xAI request outcome is unknown after restart. Review the chat before sending a new message."
+                : "Club Code ended the interrupted turn. Review the chat before sending a new message.";
+              yield* setThreadSession({
+                threadId: thread.id,
+                session: {
+                  ...thread.session,
+                  status: "interrupted",
+                  activeTurnId: null,
+                  lastError: detail,
+                  updatedAt: recoveredAt,
+                },
+                createdAt: recoveredAt,
+              });
+              yield* appendProviderDiagnosticActivity({
+                threadId: thread.id,
+                kind: "runtime.restart-recovery",
+                summary: "Turn interrupted by restart",
+                detail,
+                turnId: interruptedTurnId,
+                createdAt: recoveredAt,
+                payload: { interruptedTurnId },
+              });
+              return;
+            }
             const recoveryKey = `${thread.id}:${interruptedTurnId}`;
 
             // Clear only the stale runtime marker. The deterministic command id
@@ -1143,7 +1202,7 @@ const make = Effect.gen(function* () {
             });
             yield* orchestrationEngine.dispatch({
               type: "thread.turn.start",
-              commandId: CommandId.make(`server:restart-recovery:${recoveryKey}`),
+              commandId: CommandId.make(`${RESTART_RECOVERY_COMMAND_PREFIX}${recoveryKey}`),
               threadId: thread.id,
               message: {
                 messageId: MessageId.make(`restart-recovery:${recoveryKey}`),
@@ -1683,7 +1742,7 @@ const make = Effect.gen(function* () {
     readonly thread?: OrchestrationThread;
     readonly project?: OrchestrationProjectShell;
     readonly providerSessionResolution?: ProviderSessionResolution;
-    readonly autoNudge?: boolean;
+    readonly automatic?: boolean;
   }) {
     const thread = input.thread ?? (yield* resolveThread(input.threadId));
     if (!thread) {
@@ -1771,11 +1830,11 @@ const make = Effect.gen(function* () {
             ? { interactionMode: input.interactionMode }
             : {}),
         });
-    if (input.autoNudge && ensuredSession.provider === GROK_API_DRIVER_KIND) {
+    if (input.automatic && ensuredSession.provider === GROK_API_DRIVER_KIND) {
       return yield* new ProviderAdapterRequestError({
         provider: GROK_API_DRIVER_KIND,
         method: "thread.turn.start",
-        detail: "Send a message manually to use the paid xAI API.",
+        detail: PAID_API_MANUAL_SEND_DETAIL,
       });
     }
     if (input.modelSelection !== undefined) {
@@ -2295,20 +2354,26 @@ const make = Effect.gen(function* () {
     // selection as a provider switch and stopped the running turn.
     const desiredModelSelection =
       event.payload.modelSelection ?? threadModelSelections.get(thread.id) ?? thread.modelSelection;
+    const automatic =
+      event.payload.dispatchSource === "auto-nudge" ||
+      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) === true;
+    const automaticTarget = automatic
+      ? yield* resolveConfiguredDriver(desiredModelSelection.instanceId)
+      : Option.none();
     if (
-      event.payload.dispatchSource === "auto-nudge" &&
-      runtimeActiveSession?.provider === GROK_API_DRIVER_KIND &&
-      runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId
+      automatic &&
+      (Option.contains(automaticTarget, GROK_API_DRIVER_KIND) ||
+        (runtimeActiveSession?.provider === GROK_API_DRIVER_KIND &&
+          runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId))
     ) {
-      yield* handleTurnStartFailure(
-        Cause.fail(
-          new ProviderAdapterRequestError({
-            provider: GROK_API_DRIVER_KIND,
-            method: "thread.turn.start",
-            detail: "Send a message manually to use the paid xAI API.",
-          }),
-        ),
-      );
+      yield* appendProviderFailureActivity({
+        threadId: event.payload.threadId,
+        kind: "provider.turn.start.failed",
+        summary: "Provider turn start failed",
+        detail: PAID_API_MANUAL_SEND_DETAIL,
+        turnId: null,
+        createdAt: event.payload.createdAt,
+      }).pipe(Effect.ensuring(releaseManualFollowUp()));
       return;
     }
     // A live runtime turn only justifies steering when it belongs to the exact
@@ -2654,7 +2719,7 @@ const make = Effect.gen(function* () {
       thread,
       ...(project !== undefined ? { project } : {}),
       providerSessionResolution,
-      autoNudge: event.payload.dispatchSource === "auto-nudge",
+      automatic,
     }).pipe(
       Effect.map(Option.some),
       Effect.catchCause((cause) => handleTurnStartFailure(cause).pipe(Effect.as(Option.none()))),
@@ -2808,6 +2873,16 @@ const make = Effect.gen(function* () {
           kind: "provider.turn.interrupt.failed",
           summary: "Claude turn interrupt expired",
           detail: "Claude no longer owns the requested turn.",
+          turnId: projectedTurnId,
+          createdAt: event.payload.createdAt,
+        });
+      }
+      if (runtimeSession && isChatOnlyProviderKind(runtimeSession.provider)) {
+        return yield* appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.turn.interrupt.failed",
+          summary: "Turn interrupt expired",
+          detail: "The requested turn is no longer active.",
           turnId: projectedTurnId,
           createdAt: event.payload.createdAt,
         });
