@@ -10,12 +10,13 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderDaemonEventRecord,
-  type ProviderRuntimeEvent,
+  ProviderRuntimeEvent,
   RuntimeTaskId,
   ThreadId,
   TurnId,
 } from "@cafecode/contracts";
-import { assert, describe, expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -32,8 +33,18 @@ import {
 } from "@cafecode/shared/providerPipelineDiagnostics";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 
-import { ProviderAdapterRegistry } from "../provider/Services/ProviderAdapterRegistry.ts";
+import { ServerConfig } from "../config.ts";
+import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
+import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { ProviderRuntimeIngestionLive } from "../orchestration/Layers/ProviderRuntimeIngestion.ts";
+import { RuntimeReceiptBusLive } from "../orchestration/Layers/RuntimeReceiptBus.ts";
+import { ProviderRuntimeIngestionService } from "../orchestration/Services/ProviderRuntimeIngestion.ts";
+import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
+import { ProviderAdapterRegistry } from "../provider/Services/ProviderAdapterRegistry.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
@@ -55,13 +66,20 @@ import {
 import { ProviderRuntimeInventoryLocalLive } from "./ProviderRuntimeInventory.ts";
 import {
   attachProviderDaemonRuntimeEventCursor,
+  isProviderDaemonQuarantineGap,
+  PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
   PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
 } from "./ProviderDaemonRuntimeCursor.ts";
+import { readProviderRuntimeIngestionProgress } from "./ProviderRuntimeIngestionProgress.ts";
+import { RemoteProviderServiceLive } from "./RemoteProviderService.ts";
 
 const TEST_TOKEN = "provider-daemon-test-token-000000000000000000000000";
 
 const decodeProviderDaemonHealth = Schema.decodeUnknownSync(ProviderDaemonHealth);
 const decodeProviderDaemonLiveness = Schema.decodeUnknownSync(ProviderDaemonLiveness);
+const decodeProviderRuntimeEventJson = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ProviderRuntimeEvent),
+);
 const encodeProviderDaemonHealthJson = Schema.encodeSync(
   Schema.fromJsonString(ProviderDaemonHealth),
 );
@@ -181,6 +199,51 @@ function journalRetryProbe() {
     ]),
   };
 }
+
+const testEndpoint = (port: number) => ({
+  httpBaseUrl: `http://127.0.0.1:${port}`,
+  transport: "tcp" as const,
+  token: TEST_TOKEN,
+});
+
+function remoteProviderTestLayer(role: "providerDaemon" | "providerSupervisor", port: number) {
+  const config = Layer.effect(
+    ServerConfig,
+    Effect.map(Effect.service(ServerConfig), (base) => ({ ...base, [role]: testEndpoint(port) })),
+  ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "provider-tail-test-" })));
+  return RemoteProviderServiceLive.pipe(
+    Layer.provideMerge(config),
+    Layer.provideMerge(NodeServices.layer),
+    // Give each hop its own client even though both use the same service layer.
+    Layer.fresh,
+  );
+}
+
+function readSuspectedGapCount(): number {
+  return readProviderRuntimeIngestionProgress({
+    cursor: 0,
+    lag: 0,
+    newestEventAgeMs: null,
+  }).suspectedGapCount;
+}
+
+const backendIngestionTestLayer = ProviderRuntimeIngestionLive.pipe(
+  Layer.provide(
+    OrchestrationEngineLive.pipe(
+      Layer.provide(OrchestrationProjectionPipelineLive),
+      Layer.provide(OrchestrationEventStoreLive),
+      Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+    ),
+  ),
+  Layer.provide(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provide(RuntimeReceiptBusLive),
+  Layer.provide(
+    Layer.succeed(RepositoryIdentityResolver, {
+      resolve: () => Effect.die("unexpected repository resolution"),
+    }),
+  ),
+  Layer.provide(mockServerSettingsLayer),
+);
 
 describe("ProviderDaemonServer", () => {
   it("reports active functional RPC count and oldest age without external reads", () => {
@@ -1319,6 +1382,100 @@ describe("ProviderDaemonServer", () => {
       }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
     }),
   );
+
+  it("checkpoints a quarantined supervisor tail through both event streams with no later events", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const supervisorPort = yield* startProviderDaemonServerOnEphemeralPort({
+          mode: "provider-supervisor",
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+        });
+        const [poison] = yield* sql<{ cursor: number }>`
+          INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+          VALUES ('provider-supervisor', '2026-08-27T00:00:00.000Z', '{"secret":"fixture-tail-private"')
+          RETURNING cursor
+        `;
+        const beforeGapCount = readSuspectedGapCount();
+
+        yield* Effect.gen(function* () {
+          const supervisor = testEndpoint(supervisorPort);
+          const daemonPort = yield* startProviderDaemonServerOnEphemeralPort({
+            token: TEST_TOKEN,
+            version: "0.0.0-test",
+            supervisorProcess: {
+              status: "spawned",
+              pid: process.pid,
+              httpBaseUrl: supervisor.httpBaseUrl,
+              transport: supervisor.transport,
+              markerPath: "unused-test-marker",
+              appVersion: "0.0.0-test",
+              protocolVersion: 1,
+              adoptedExistingProcess: false,
+              durationMs: 1,
+            },
+          });
+
+          yield* Effect.gen(function* () {
+            const ingestion = yield* ProviderRuntimeIngestionService;
+            yield* ingestion.start();
+
+            // Only the idle checkpoint writers can persist a single receipt.
+            const readCheckpoints = sql<{ projector: string; cursor: number }>`
+              SELECT projector, last_applied_sequence AS cursor
+              FROM projection_state
+              WHERE projector IN (
+                ${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR},
+                ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
+              )
+              ORDER BY projector
+            `;
+            const checkpoints = yield* Effect.promise(() =>
+              vi.waitFor(
+                async () => {
+                  const rows = await Effect.runPromise(readCheckpoints);
+                  expect(rows).toHaveLength(2);
+                  return rows;
+                },
+                { timeout: 4_000 },
+              ),
+            );
+            const rows = yield* sql<{ cursor: number; owner: string; eventJson: string }>`
+              SELECT cursor, owner_key AS owner, event_json AS "eventJson"
+              FROM provider_daemon_events
+              ORDER BY cursor
+            `;
+            const [source, forwarded] = rows;
+            expect(rows).toHaveLength(2);
+            expect(source?.owner).toBe("provider-supervisor");
+            expect(source?.cursor).toBe(poison?.cursor);
+            expect(forwarded?.owner).toBe("provider-daemon");
+            expect(forwarded?.eventJson).toBe(source?.eventJson);
+            expect(source?.eventJson).not.toContain("fixture-tail-private");
+            expect(
+              isProviderDaemonQuarantineGap(decodeProviderRuntimeEventJson(source?.eventJson)),
+            ).toBe(true);
+            expect(checkpoints).toEqual([
+              { projector: PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR, cursor: forwarded?.cursor },
+              { projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR, cursor: source?.cursor },
+            ]);
+            expect(readSuspectedGapCount()).toBe(beforeGapCount + 1);
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(
+              backendIngestionTestLayer.pipe(
+                Layer.provide(remoteProviderTestLayer("providerDaemon", daemonPort)),
+              ),
+            ),
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(remoteProviderTestLayer("providerSupervisor", supervisorPort)),
+        );
+      }).pipe(Effect.scoped, Effect.provide(providerDaemonServerTestLayer)),
+    );
+  });
 
   it.effect("retries the same supervisor checkpoint and flushes the remaining cursor", () =>
     Effect.gen(function* () {
