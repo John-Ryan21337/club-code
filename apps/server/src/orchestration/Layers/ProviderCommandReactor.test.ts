@@ -2124,6 +2124,10 @@ describe("ProviderCommandReactor", () => {
       await waitFor(
         async () => (await Effect.runPromise(adapter.listSessions()))[0]?.status === "ready",
       );
+      if (text === "second") break;
+      await waitFor(async () =>
+        Boolean((await harness.readModel()).threads[0]?.session?.activeTurnId),
+      );
       const session = (await harness.readModel()).threads[0]?.session;
       if (!session?.activeTurnId) throw new Error("Missing projected turn.");
       const reply = {
