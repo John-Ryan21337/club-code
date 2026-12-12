@@ -10,6 +10,8 @@ Use one benchmark process at a time. The default requests 120,000 publishes with
 
 The producer attempts the full workload with the fixture consumer disconnected. When a revision exposes retention statistics and reports a pending publish, the runner pauses the producer and spends its replay budget through the current snapshot. It writes the cursor actually delivered in a fixture receipt and the production ingestion checkpoint in one SQLite transaction, then resumes submitting the same inputs. The runner shares the original replay budget across these pressure episodes and the final catch-up. The result includes admitted event count, each observed pressure snapshot, and remaining lag. Publish timing includes the brief wait to observe pressure and excludes replay and its checkpoint writes.
 
+The default command-output fixture carries a Codex provider instance and matching native notification. Use `--legacy-events` with each revision to reproduce the measurements below, which used command-output fragments without that envelope.
+
 ## Compare revisions
 
 Extract the same files at each exact commit into distinct directories within the benchmark checkout. Link each archive's workspace packages to that archive so Node resolves its contracts and shared code from the same revision. The archive uses the benchmark checkout's installed third-party dependencies. Compare lockfiles first and use matching dependencies if they differ.

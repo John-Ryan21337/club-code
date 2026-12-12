@@ -15,6 +15,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EventId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RuntimeItemId,
   ThreadId,
   TurnId,
@@ -81,6 +82,7 @@ const args = parseArgs({
     events: { type: "string", default: "120000" },
     capacity: { type: "string", default: "50000" },
     "replay-ms": { type: "string", default: "20000" },
+    "legacy-events": { type: "boolean", default: false },
   },
 }).values;
 
@@ -112,6 +114,7 @@ const watchCursors = new Set([2, completionCursor - 1, completionCursor]);
 const ownerKey = "provider-daemon";
 const provider = ProviderDriverKind.make("codex");
 const otherProvider = ProviderDriverKind.make("claudeAgent");
+const providerInstanceId = ProviderInstanceId.make("codex");
 const targetThread = ThreadId.make("synthetic-focus-thread");
 const targetTurn = TurnId.make("synthetic-focus-turn");
 const targetItem = RuntimeItemId.make("synthetic-assistant-item");
@@ -119,6 +122,7 @@ const targetItem = RuntimeItemId.make("synthetic-assistant-item");
 function makeEvent(seq: number): ProviderRuntimeEvent {
   const target = seq === 1 || watchCursors.has(seq);
   const lane = seq % 16;
+  const commandOutput = !target && lane === 0;
   const base = {
     eventId: EventId.make(`pressure-${seq}`),
     provider: target || lane % 2 === 0 ? provider : otherProvider,
@@ -142,9 +146,23 @@ function makeEvent(seq: number): ProviderRuntimeEvent {
     };
   return {
     ...base,
+    ...(commandOutput && !args["legacy-events"]
+      ? {
+          providerInstanceId,
+          raw: {
+            source: "codex.app-server.notification",
+            method: "item/commandExecution/outputDelta",
+            payload: {
+              threadId: "native-synthetic-thread",
+              turnId: "native-synthetic-turn",
+              itemId: base.itemId,
+            },
+          },
+        }
+      : {}),
     type: "content.delta",
     payload: {
-      streamKind: target || lane !== 0 ? "assistant_text" : "command_output",
+      streamKind: commandOutput ? "command_output" : "assistant_text",
       delta: target
         ? "synthetic complete "
         : lane === 0 && seq % 128 === 0
@@ -531,6 +549,7 @@ async function main() {
                 platform: process.platform,
                 events: total,
                 capacity,
+                legacyEvents: args["legacy-events"],
                 ...summary,
                 responsiveness,
               }),
