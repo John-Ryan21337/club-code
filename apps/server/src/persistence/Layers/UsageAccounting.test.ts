@@ -183,7 +183,7 @@ it.effect("rejects a combined model outlier without changing the disabled waterm
       enabled: true,
       snapshot: snapshot([valid], 2),
     });
-    assert.deepStrictEqual(yield* ledger.listAccountingDays, [
+    assert.deepStrictEqual(yield* ledger.listAccountingDays(NEXT_DAY), [
       { ...valid, day: DAY, provider: CODEX, role: "primary" },
     ]);
   }).pipe(Effect.provide(layer)),
