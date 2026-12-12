@@ -512,7 +512,10 @@ export interface CodexSessionRuntimeShape {
   readonly steerTurn: (
     input: CodexSessionRuntimeSteerTurnInput,
   ) => Effect.Effect<ProviderTurnSteerResult, CodexSessionRuntimeError>;
-  readonly interruptTurn: (turnId?: TurnId) => Effect.Effect<void, CodexSessionRuntimeError>;
+  readonly interruptTurn: (
+    turnId: TurnId | undefined,
+    ownsSession: () => boolean,
+  ) => Effect.Effect<(() => boolean) | undefined, CodexSessionRuntimeError>;
   readonly getGoal: Effect.Effect<ProviderThreadGoal | null, CodexSessionRuntimeError>;
   readonly setGoal: (
     input: Omit<ProviderThreadGoalSetInput, "threadId">,
@@ -3115,6 +3118,14 @@ export const makeCodexSessionRuntime = (
       updatedAt: sessionCreatedAt,
     } satisfies ProviderSession;
     const sessionRef = yield* Ref.make<ProviderSession>(initialSession);
+    let latestStartedTurnId: TurnId | undefined;
+    let turnStartGeneration = 0;
+    const observeTurnStart = (turnId: TurnId) => {
+      if (latestStartedTurnId !== turnId) {
+        latestStartedTurnId = turnId;
+        turnStartGeneration += 1;
+      }
+    };
     const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
 
     const emitEvent = (
@@ -4801,9 +4812,11 @@ export const makeCodexSessionRuntime = (
           if (providerThreadId && payload.threadId !== providerThreadId) {
             return Effect.void;
           }
+          const turnId = TurnId.make(payload.turn.id);
+          observeTurnStart(turnId);
           return updateSession(sessionRef, {
             status: "running",
-            activeTurnId: TurnId.make(payload.turn.id),
+            activeTurnId: turnId,
           });
         }),
       ),
@@ -5333,6 +5346,7 @@ export const makeCodexSessionRuntime = (
             ),
           );
           const turnId = TurnId.make(response.turn.id);
+          observeTurnStart(turnId);
           yield* recordTurnStartObservation({
             providerThreadId,
             turnId,
@@ -5611,104 +5625,88 @@ export const makeCodexSessionRuntime = (
               : {}),
           } satisfies ProviderTurnSteerResult;
         }),
-      interruptTurn: (turnId) =>
+      interruptTurn: (turnId, ownsSession) =>
         Effect.gen(function* () {
+          if (turnId === undefined) return;
           const providerThreadId = yield* readProviderThreadId;
-          const session = yield* Ref.get(sessionRef);
-          const effectiveTurnId = turnId ?? session.activeTurnId;
-          if (!effectiveTurnId) {
-            return;
+          const effectiveTurnId = turnId;
+          const generation = turnStartGeneration;
+          // Keep a generation fence even after a later turn clears activeTurnId.
+          // The original turn's delayed start notification can still arrive.
+          const canFinishInterrupt = () => {
+            const session = Ref.getUnsafe(sessionRef);
+            return (
+              ownsSession() &&
+              !Ref.getUnsafe(closedRef) &&
+              currentProviderThreadId(session) === providerThreadId &&
+              (session.activeTurnId === undefined || session.activeTurnId === effectiveTurnId) &&
+              (turnStartGeneration === generation ||
+                (turnStartGeneration === generation + 1 && latestStartedTurnId === effectiveTurnId))
+            );
+          };
+          if (
+            !canFinishInterrupt() ||
+            (latestStartedTurnId !== undefined &&
+              latestStartedTurnId !== effectiveTurnId &&
+              Ref.getUnsafe(sessionRef).activeTurnId === undefined)
+          ) {
+            return () => false;
           }
-          const requestInterrupt = (targetTurnId: TurnId) =>
-            client.request("turn/interrupt", {
-              threadId: providerThreadId,
-              turnId: targetTurnId,
-            });
 
-          yield* requestInterrupt(effectiveTurnId).pipe(
-            Effect.catchIf(isCodexNoActiveTurnToInterruptError, () =>
-              Effect.gen(function* () {
-                const observedAt = yield* nowIso;
-                yield* updateSession(sessionRef, {
-                  status: "ready",
-                  activeTurnId: undefined,
-                });
-                yield* Effect.logWarning("codex.turnInterrupt.noActiveTurnReconciled", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  providerThreadId,
-                  requestedTurnId: effectiveTurnId,
-                  observedAt,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnInterrupt/noActiveTurnReconciled",
-                  turnId: effectiveTurnId,
-                  message:
-                    "Codex app-server reported no active turn for turn/interrupt; Club Code cleared the active-turn pointer.",
-                  payload: {
+          yield* client
+            .request("turn/interrupt", {
+              threadId: providerThreadId,
+              turnId: effectiveTurnId,
+            })
+            .pipe(
+              Effect.catchIf(isCodexNoActiveTurnToInterruptError, () =>
+                Effect.gen(function* () {
+                  const observedAt = yield* nowIso;
+                  if (!canFinishInterrupt()) return;
+                  yield* updateSession(sessionRef, {
+                    status: "ready",
+                    activeTurnId: undefined,
+                  });
+                  yield* Effect.logWarning("codex.turnInterrupt.noActiveTurnReconciled", {
+                    threadId: options.threadId,
+                    providerInstanceId: options.providerInstanceId ?? PROVIDER,
                     providerThreadId,
                     requestedTurnId: effectiveTurnId,
                     observedAt,
-                    semantics:
-                      "Codex app-server is authoritative for active turn ownership. A no-active interrupt means Cafe's cached active turn was stale and must not gate future input.",
-                  },
-                });
-                // Interrupt is idempotent from the user's perspective. Once
-                // app-server authoritatively reports no active turn and Cafe
-                // clears the stale pointer, propagating the response would only
-                // turn an already-satisfied stop into a failed command/toast.
-                return;
-              }),
-            ),
-            Effect.catchIf(isCodexSteerExpectedTurnMismatch, (error) =>
-              Effect.gen(function* () {
-                const actualTurnId = readCodexExpectedActiveTurnMismatchActualTurnId(error);
-                if (actualTurnId === undefined || actualTurnId === effectiveTurnId) {
-                  return yield* error;
-                }
-
-                const observedAt = yield* nowIso;
-                const diagnostics = {
-                  providerThreadId,
-                  requestedTurnId: effectiveTurnId,
-                  actualTurnId,
-                  observedAt,
-                  semantics:
-                    "Codex app-server reported that Cafe's interrupt target was stale. Upstream Codex TUI interrupts the current active task without depending on projected turn ids; Cafe mirrors that by retrying once with the server-reported active turn id.",
-                };
-                yield* Effect.logWarning("codex.turnInterrupt.retryAfterActiveTurnMismatch", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  ...diagnostics,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnInterrupt/retryAfterActiveTurnMismatch",
-                  turnId: actualTurnId,
-                  message:
-                    "Codex app-server reported a different active turn; Club Code retried turn/interrupt with that turn id.",
-                  payload: diagnostics,
-                });
-                yield* updateSession(sessionRef, {
-                  status: "running",
-                  activeTurnId: actualTurnId,
-                });
-                return yield* requestInterrupt(actualTurnId);
-              }),
-            ),
-          );
+                  });
+                  yield* emitEvent({
+                    kind: "notification",
+                    threadId: options.threadId,
+                    method: "codex.turnInterrupt/noActiveTurnReconciled",
+                    turnId: effectiveTurnId,
+                    message:
+                      "Codex app-server reported no active turn for turn/interrupt; Club Code cleared the active-turn pointer.",
+                    payload: {
+                      providerThreadId,
+                      requestedTurnId: effectiveTurnId,
+                      observedAt,
+                      semantics:
+                        "Codex app-server is authoritative for active turn ownership. A no-active interrupt means Cafe's cached active turn was stale and must not gate future input.",
+                    },
+                  });
+                  // Interrupt is idempotent from the user's perspective. Once
+                  // app-server authoritatively reports no active turn and Cafe
+                  // clears the stale pointer, propagating the response would only
+                  // turn an already-satisfied stop into a failed command/toast.
+                  return;
+                }),
+              ),
+            );
           // Upstream Codex TUI pauses an active goal when the user interrupts
           // the current task. Cafe awaits this update before its adapter may
           // retire the app-server process, otherwise a restart can revive a
           // goal the user explicitly stopped.
           yield* Effect.gen(function* () {
+            if (!canFinishInterrupt()) return;
             const response = yield* client.request("thread/goal/get", {
               threadId: providerThreadId,
             });
-            if (response.goal?.status !== "active") {
+            if (response.goal?.status !== "active" || !canFinishInterrupt()) {
               return;
             }
             yield* client.request("thread/goal/set", {
@@ -5717,27 +5715,30 @@ export const makeCodexSessionRuntime = (
             });
           }).pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("codex.goal.pause-after-interrupt-failed", {
-                threadId: options.threadId,
-                providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                cause: Cause.pretty(cause),
-              }).pipe(
-                Effect.andThen(
-                  emitEvent({
-                    kind: "notification",
+              canFinishInterrupt()
+                ? Effect.logWarning("codex.goal.pause-after-interrupt-failed", {
                     threadId: options.threadId,
-                    method: "thread/goal/pauseFailed",
-                    message:
-                      "Codex stopped the turn, but the active goal could not be paused. Cafe Code will resynchronize it on the next session start.",
-                    payload: {
-                      operation: "pause-after-user-interrupt",
-                      willRetryOnSessionStart: true,
-                    },
-                  }),
-                ),
-              ),
+                    providerInstanceId: options.providerInstanceId ?? PROVIDER,
+                    cause: Cause.pretty(cause),
+                  }).pipe(
+                    Effect.andThen(
+                      emitEvent({
+                        kind: "notification",
+                        threadId: options.threadId,
+                        method: "thread/goal/pauseFailed",
+                        message:
+                          "Codex stopped the turn, but the active goal could not be paused. Cafe Code will resynchronize it on the next session start.",
+                        payload: {
+                          operation: "pause-after-user-interrupt",
+                          willRetryOnSessionStart: true,
+                        },
+                      }),
+                    ),
+                  )
+                : Effect.void,
             ),
           );
+          return canFinishInterrupt;
         }),
       getGoal: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;

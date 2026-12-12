@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import * as Schema from "effect/Schema";
@@ -1125,6 +1126,104 @@ it("drains bounded chat stdout before retiring a child whose stderr already clos
     }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
   );
 });
+
+it.each(["original", "successor", "mismatch"] as const)(
+  "fences Codex goal pause after a delayed interrupt response (%s)",
+  async (mode) => {
+    const threadId = ThreadId.make("late-stop-club-thread");
+    const fixtureBinary = "codex-late-stop-peer";
+    const fixture = `
+      const input = require("node:readline").createInterface({ input: process.stdin });
+      const threadId = "late-stop-native-thread";
+      const mode = ${JSON.stringify(mode)};
+      const turn = { id: "turn-original", status: "inProgress", items: [], error: null };
+      const goal = { threadId, status: "active", objective: "Fixture goal", tokensUsed: 0,
+        timeUsedSeconds: 0, createdAt: 1713403200, updatedAt: 1713403200 };
+      const write = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+      const notify = (method, turn) => write({ method, params: { threadId, turn } });
+      let stopRequestId;
+      input.on("line", (line) => {
+        const request = JSON.parse(line);
+        const respond = (result) => write({ id: request.id, result });
+        switch (request.method) {
+          case "initialize":
+            respond({ userAgent: "fixture", codexHome: process.cwd(),
+              platformFamily: process.platform === "win32" ? "windows" : "unix", platformOs: process.platform });
+            break;
+          case "thread/start":
+            respond(${JSON.stringify(makeThreadOpenResponse("late-stop-native-thread"))});
+            break;
+          case "turn/interrupt":
+            if (request.params.turnId !== turn.id || stopRequestId !== undefined) throw new Error("wrong interrupt target");
+            stopRequestId = request.id;
+            notify("turn/started", turn);
+            break;
+          case "memory/status":
+            if (mode === "successor") {
+              const successor = { ...turn, id: "turn-successor" };
+              notify("turn/started", successor);
+              notify("turn/completed", { ...successor, status: "completed" });
+            }
+            if (mode === "mismatch") {
+              write({ id: stopRequestId, error: { code: -32602, message: "expected active turn id turn-original but found turn-successor" } });
+            } else {
+              write({ id: stopRequestId, result: {} });
+            }
+            respond({ v2ConsolidatedThreads: 0, v2Ready: false });
+            break;
+          case "thread/goal/get":
+            respond({ goal });
+            break;
+          case "thread/goal/set":
+            goal.status = request.params.status;
+            respond({ goal });
+            break;
+        }
+      });
+    `;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const childSpawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) && command.command === fixtureBinary
+            ? native.spawn(ChildProcess.make(process.execPath, ["-e", fixture], { shell: false }))
+            : native.spawn(command),
+        );
+        const runtime = yield* makeCodexSessionRuntime({
+          boundedHandoff: true,
+          binaryPath: fixtureBinary,
+          appServerCwd: tmpdir(),
+          cwd: tmpdir(),
+          threadId,
+          runtimeMode: "full-access",
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+        const started = yield* Deferred.make<void>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            event.method === "turn/started" ? Deferred.succeed(started, undefined) : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* runtime.start();
+        const interrupt = yield* runtime
+          .interruptTurn(TurnId.make("turn-original"), () => true)
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(started);
+        assert.ok(runtime.codexExperimental);
+        yield* runtime.codexExperimental({
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          action: { kind: "memoryStatus" },
+        });
+        const result = yield* Fiber.join(interrupt);
+        assert.equal(result._tag, mode === "mismatch" ? "Failure" : "Success");
+        if (result._tag === "Success") assert.equal(result.success?.(), mode === "original");
+        assert.equal((yield* runtime.getGoal)?.status, mode === "original" ? "paused" : "active");
+        yield* runtime.close;
+      }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+    );
+  },
+);
 
 describe("buildTurnStartParams", () => {
   it("includes plan collaboration mode when requested", () => {

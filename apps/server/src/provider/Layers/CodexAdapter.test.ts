@@ -38,11 +38,12 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
 import type { CodexAdapterShape } from "../Services/CodexAdapter.ts";
 import { ProviderJournalBackpressure } from "../providerRuntimeOutputSampling.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
@@ -100,7 +101,8 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   );
 
   public readonly interruptTurnImpl = vi.fn(
-    (_turnId?: TurnId): Promise<void> => Promise.resolve(undefined),
+    (_turnId: TurnId | undefined, _ownsSession: () => boolean): Promise<void> =>
+      Promise.resolve(undefined),
   );
 
   public readonly readThreadImpl = vi.fn(
@@ -151,8 +153,10 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     return Effect.promise(() => this.steerTurnImpl(input));
   }
 
-  interruptTurn(turnId?: TurnId) {
-    return Effect.promise(() => this.interruptTurnImpl(turnId));
+  interruptTurn(turnId: TurnId | undefined, ownsSession: () => boolean) {
+    return Effect.promise(() => this.interruptTurnImpl(turnId, ownsSession)).pipe(
+      Effect.as(ownsSession),
+    );
   }
 
   getGoal = Effect.succeed<ProviderThreadGoal | null>(null);
@@ -3574,6 +3578,72 @@ scopedLifecycleLayer("CodexAdapterLive scoped lifecycle", (it) => {
         initialFactoryCallCount + 2,
       );
     }),
+  );
+
+  it.effect.each([false, true])(
+    "processes the late Codex receipt only for the owning session (replacement=%s)",
+    (replaceSession) =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-interrupt-late");
+        const runtimeMode = "full-access" as const;
+        yield* adapter.startSession({ threadId, runtimeMode });
+        const original = scopedLifecycleRuntimeFactory.lastRuntime;
+        assert.ok(original);
+        const turn = yield* adapter.sendTurn({ threadId, input: "Original turn" });
+        const requestStarted = Promise.withResolvers<void>();
+        const nativeReceipt = Promise.withResolvers<void>();
+        const checkedOwnership = Promise.withResolvers<boolean>();
+        const originalClosed = Promise.withResolvers<void>();
+        original.interruptTurnImpl.mockImplementation(async (_turnId, ownsSession) => {
+          requestStarted.resolve();
+          await nativeReceipt.promise;
+          checkedOwnership.resolve(ownsSession());
+        });
+        original.closeImpl.mockImplementation(async () => {
+          originalClosed.resolve();
+          return undefined;
+        });
+
+        const stop = () => adapter.interruptTurn(threadId, turn.turnId).pipe(Effect.flip);
+        const first = yield* stop().pipe(Effect.forkChild);
+        yield* Effect.promise(() => requestStarted.promise);
+        yield* TestClock.adjust("10 seconds");
+        const duplicate = yield* stop().pipe(Effect.forkChild);
+        yield* TestClock.adjust("15 seconds");
+        for (const error of [
+          yield* Fiber.join(first),
+          yield* Fiber.join(duplicate),
+          yield* stop(),
+        ]) {
+          assert.ok(error instanceof ProviderAdapterRequestError);
+          assert.equal(error.detail, "Stop confirmation pending");
+        }
+        assert.equal(original.interruptTurnImpl.mock.calls.length, 1);
+        assert.equal(original.closeImpl.mock.calls.length, 0);
+        const newInput = yield* adapter
+          .sendTurn({ threadId, input: "New instructions" })
+          .pipe(Effect.flip);
+        assert.ok(newInput instanceof ProviderAdapterRequestError);
+        assert.equal(newInput.detail, "Stop confirmation pending");
+        assert.equal(original.sendTurnImpl.mock.calls.length, 1);
+
+        if (replaceSession) yield* adapter.startSession({ threadId, runtimeMode });
+        yield* TestClock.adjust("1 second");
+        nativeReceipt.resolve();
+        assert.equal(yield* Effect.promise(() => checkedOwnership.promise), !replaceSession);
+        yield* Effect.promise(() => originalClosed.promise);
+        assert.equal(original.closeImpl.mock.calls.length, 1);
+        assert.equal(yield* adapter.hasSession(threadId), replaceSession);
+        if (replaceSession) {
+          const successor = scopedLifecycleRuntimeFactory.lastRuntime;
+          assert.ok(successor);
+          assert.notEqual(successor, original);
+          assert.equal(successor.closeImpl.mock.calls.length, 0);
+          yield* adapter.sendTurn({ threadId, input: "Successor turn" });
+          yield* adapter.stopSession(threadId);
+        }
+      }),
   );
 });
 

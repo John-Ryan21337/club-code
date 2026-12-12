@@ -26,6 +26,7 @@ import {
   type ProviderRequestKind,
   ProviderThreadGoal,
   type ProviderThreadGoalSetInput,
+  type TurnId,
   type ThreadTokenUsageSnapshot,
   type ProviderUserInputAnswers,
   RuntimeItemId,
@@ -40,6 +41,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -217,6 +219,11 @@ interface CodexAdapterSessionContext {
   readonly runtime: CodexSessionRuntimeShape;
   readonly eventFiber: Fiber.Fiber<void, never>;
   readonly transportPolicyApplied: boolean;
+  pendingInterrupt?: {
+    readonly turnId: TurnId | undefined;
+    readonly deadline: number;
+    readonly result: Deferred.Deferred<void, ProviderAdapterError>;
+  };
   pendingTransportPolicyRetirement?: {
     readonly fallbackEventId: string;
     readonly observedAt: string;
@@ -2914,10 +2921,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     threadId: ThreadId,
     reason: string,
     diagnosticName: string,
+    canRetire?: () => boolean,
   ) {
     const session = sessions.get(threadId);
-    if (!session || session.stopped) {
-      return;
+    if (!session || session.stopped || canRetire?.() === false) {
+      return false;
     }
 
     session.stopped = true;
@@ -2937,16 +2945,28 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ),
       );
     }
+    return true;
   });
 
-  const retireExitedSession = (threadId: ThreadId, reason: string): Effect.Effect<void> =>
-    retireSession(threadId, reason, "codex.session.retired-after-runtime-exit");
+  const retireExitedSession = (
+    threadId: ThreadId,
+    reason: string,
+    runtime: CodexSessionRuntimeShape,
+  ): Effect.Effect<void> =>
+    retireSession(
+      threadId,
+      reason,
+      "codex.session.retired-after-runtime-exit",
+      () => sessions.get(threadId)?.runtime === runtime,
+    ).pipe(Effect.asVoid);
 
   const retireSessionAfterTransportFallback = (
     threadId: ThreadId,
     reason: string,
   ): Effect.Effect<void> =>
-    retireSession(threadId, reason, "codex.session.retired-after-transport-fallback");
+    retireSession(threadId, reason, "codex.session.retired-after-transport-fallback").pipe(
+      Effect.asVoid,
+    );
 
   const startSessionUnlocked: CodexAdapterShape["startSession"] = (input) =>
     Effect.scoped(
@@ -3229,6 +3249,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* retireExitedSession(
                 event.threadId,
                 event.message ?? `${event.method} received from Codex runtime`,
+                runtime,
               );
             }
           }).pipe(
@@ -3357,6 +3378,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             resolveCodexSubagentThreadLimit(input.modelSelection),
           )
         : input.input;
+    if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+    if (session.stopped || sessions.get(input.threadId) !== session) {
+      return yield* new ProviderAdapterSessionClosedError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+      });
+    }
     return yield* session.runtime
       .sendTurn({
         ...(turnInput !== undefined ? { input: turnInput } : {}),
@@ -3381,6 +3409,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
+    if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
     return yield* session.runtime
       .steerTurn({
         expectedTurnId: input.expectedTurnId,
@@ -3401,30 +3430,87 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     return session;
   });
 
-  const interruptTurn: CodexAdapterShape["interruptTurn"] = (threadId, turnId) =>
-    Effect.gen(function* () {
-      const session = yield* requireSession(threadId);
-      yield* session.runtime.interruptTurn(turnId);
-      // Codex app-server can remain superficially healthy after an interrupt:
-      // it may still ACK a later `turn/start` while never delivering the
-      // provider-side item stream for that new turn. Upstream Codex persists
-      // thread state independently of the app-server process, and
-      // ProviderService keeps the durable resume cursor in its session binding,
-      // so retiring the local process after a successful interrupt preserves
-      // the conversation while preventing a poisoned app-server stream from
-      // being reused for the user's next intent.
-      yield* retireSession(
+  const stopConfirmationPending = () =>
+    new ProviderAdapterRequestError({
+      provider: PROVIDER,
+      method: "turn/interrupt",
+      detail: "Stop confirmation pending",
+    });
+
+  const runInterrupt = Effect.fn("CodexAdapter.runInterrupt")(function* (
+    session: CodexAdapterSessionContext,
+    turnId: TurnId | undefined,
+  ) {
+    const { threadId } = session;
+    const ownsSession = () => !session.stopped && sessions.get(threadId) === session;
+    if (!ownsSession()) return yield* stopConfirmationPending();
+    const canRetire = yield* session.runtime
+      .interruptTurn(turnId, ownsSession)
+      .pipe(Effect.mapError((cause) => mapCodexRuntimeError(threadId, "turn/interrupt", cause)));
+    if (canRetire === undefined) return;
+    // Codex app-server can remain superficially healthy after an interrupt:
+    // it may still ACK a later `turn/start` while never delivering the
+    // provider-side item stream for that new turn. Upstream Codex persists
+    // thread state independently of the app-server process, and
+    // ProviderService keeps the durable resume cursor in its session binding,
+    // so retiring the local process after a successful interrupt preserves
+    // the conversation while preventing a poisoned app-server stream from
+    // being reused for the user's next intent.
+    const retired = yield* withSessionLifecycleLock(
+      threadId,
+      retireSession(
         threadId,
         "Codex turn interrupted; retiring app-server so the next turn resumes through a fresh process.",
         "codex.session.retired-after-turn-interrupt",
-      );
-    }).pipe(
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(threadId, "turn/interrupt", cause),
+        () => ownsSession() && canRetire(),
       ),
     );
+    if (!retired) return yield* stopConfirmationPending();
+  });
+
+  const interruptTurn: CodexAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
+    function* (threadId, turnId) {
+      const session = yield* requireSession(threadId);
+      const target = turnId ?? (yield* session.runtime.getSession).activeTurnId;
+      const flight = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const pending = session.pendingInterrupt;
+          if (pending !== undefined) {
+            if (pending.turnId !== target) return yield* stopConfirmationPending();
+            return pending;
+          }
+          const flight = {
+            turnId: target,
+            deadline: now + 25_000,
+            result: Deferred.makeUnsafe<void, ProviderAdapterError>(),
+          };
+          session.pendingInterrupt = flight;
+          // The caller may time out while Codex's receipt still waits behind
+          // stdout pressure. Keep the original goal pause and cleanup alive.
+          yield* runInterrupt(session, target).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                delete session.pendingInterrupt;
+              }).pipe(Effect.andThen(Deferred.done(flight.result, exit))),
+            ),
+            Effect.ignore,
+            Effect.interruptible,
+            Effect.forkIn(adapterScope),
+          );
+          return flight;
+        }),
+      );
+      const remaining = flight.deadline - (yield* Clock.currentTimeMillis);
+      if (remaining <= 0) return yield* stopConfirmationPending();
+      yield* Deferred.await(flight.result).pipe(
+        Effect.timeoutOrElse({
+          duration: remaining,
+          orElse: () => Effect.fail(stopConfirmationPending()),
+        }),
+      );
+    },
+  );
 
   const getGoal: NonNullable<CodexAdapterShape["getGoal"]> = (threadId) =>
     requireSession(threadId).pipe(
@@ -3468,20 +3554,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
   const setGoal: NonNullable<CodexAdapterShape["setGoal"]> = (input: ProviderThreadGoalSetInput) =>
-    requireSession(input.threadId).pipe(
-      Effect.flatMap((session) =>
-        session.runtime.setGoal({
+    Effect.gen(function* () {
+      const session = yield* requireSession(input.threadId);
+      if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+      return yield* session.runtime
+        .setGoal({
           ...(input.objective !== undefined ? { objective: input.objective } : {}),
           ...(input.status !== undefined ? { status: input.status } : {}),
           ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-        }),
-      ),
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(input.threadId, "thread/goal/set", cause),
-      ),
-    );
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            mapCodexRuntimeError(input.threadId, "thread/goal/set", cause),
+          ),
+        );
+    });
 
   const codexExperimental: NonNullable<CodexAdapterShape["codexExperimental"]> = (input) =>
     Effect.gen(function* () {
@@ -3521,14 +3608,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     });
 
   const clearGoal: NonNullable<CodexAdapterShape["clearGoal"]> = (threadId) =>
-    requireSession(threadId).pipe(
-      Effect.flatMap((session) => session.runtime.clearGoal),
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(threadId, "thread/goal/clear", cause),
-      ),
-    );
+    Effect.gen(function* () {
+      const session = yield* requireSession(threadId);
+      if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+      return yield* session.runtime.clearGoal.pipe(
+        Effect.mapError((cause) => mapCodexRuntimeError(threadId, "thread/goal/clear", cause)),
+      );
+    });
 
   const readThread: CodexAdapterShape["readThread"] = (threadId) =>
     requireSession(threadId).pipe(
