@@ -23,6 +23,7 @@ import {
   type RuntimeMode,
   RuntimeTaskId,
   ThreadId,
+  TurnId,
   ProviderInstanceId,
 } from "@cafecode/contracts";
 import { createModelSelection } from "@cafecode/shared/model";
@@ -190,6 +191,7 @@ class PendingReadClaudeQuery extends FakeClaudeQuery {
   });
   readerFinished = false;
   failClose = false;
+  readonly closing = Promise.withResolvers<void>();
   readonly retirementGate: Promise<void>;
   releaseRetirement!: () => void;
 
@@ -203,6 +205,7 @@ class PendingReadClaudeQuery extends FakeClaudeQuery {
 
   override readonly close = () => {
     this.closeCalls++;
+    this.closing.resolve();
     if (this.failClose) throw new Error("fixture close failure");
     this.releaseRead();
   };
@@ -7169,6 +7172,16 @@ describe("ClaudeAdapterLive", () => {
         ).pipe(Effect.forkChild);
         yield* Effect.promise(() => requestStarted.promise);
         if (report === "status before empty receipt") {
+          const overlappingSend = yield* Effect.flip(
+            adapter.sendTurn({
+              threadId: session.threadId,
+              input: "Concurrent send in the old mode.",
+              interactionMode: "default",
+            }),
+          );
+          assert.equal(overlappingSend._tag, "ProviderAdapterPermissionModeChangePendingError");
+          assert.deepEqual(harness.query.setPermissionModeCalls, ["plan"]);
+          assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
           const modeReported = yield* Stream.filter(
             adapter.streamEvents,
             (event) => event.raw?.method === "claude/system/status",
@@ -7209,6 +7222,54 @@ describe("ClaudeAdapterLive", () => {
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
       );
+    },
+  );
+
+  it.effect.each(["stop session", "interrupt turn"] as const)(
+    "honors %s while the unused Claude query is closing for a reopen",
+    (operation) => {
+      const query = new PendingReadClaudeQuery(true);
+      let creations = 0;
+      const layer = Layer.effect(
+        ClaudeAdapter,
+        makeClaudeAdapter(decodeClaudeSettings({}), {
+          createQuery: () => {
+            creations++;
+            return creations === 1 ? query : new FakeClaudeQuery();
+          },
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+        yield* Effect.promise(() => query.readStarted);
+        const change = yield* adapter
+          .sendTurn({ threadId: THREAD_ID, input: "Only plan.", interactionMode: "plan" })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.promise(() => query.closing.promise);
+        assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+        const staleInterrupt = yield* adapter
+          .interruptTurn(THREAD_ID, TurnId.make("already-finished"))
+          .pipe(Effect.flip);
+        assert.equal(staleInterrupt._tag, "ProviderAdapterRequestError");
+        const stop = yield* (
+          operation === "stop session"
+            ? adapter.stopSession(THREAD_ID)
+            : adapter.interruptTurn(THREAD_ID)
+        ).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        query.releaseRetirement();
+        yield* Fiber.join(stop);
+        assert.equal((yield* Fiber.join(change))._tag, "ProviderAdapterSessionClosedError");
+        assert.equal(creations, 1);
+        assert.equal(query.closeCalls, 1);
+        assert.deepEqual(query.interruptCalls, []);
+        assert.equal(yield* adapter.hasSession(THREAD_ID), false);
+      }).pipe(Effect.provide(layer));
     },
   );
 

@@ -4275,7 +4275,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   );
 });
 
-it.effect("restores pending turn-start metadata across projection pipeline restart", () =>
+it.effect("preserves pending turn metadata and the active Claude session across catch-up", () =>
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig;
     const persistenceLayer = makeSqlitePersistenceLive(dbPath);
@@ -4295,6 +4295,25 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
     const sourcePlanId = "plan-source";
     const turnStartedAt = "2026-02-26T14:00:00.000Z";
     const sessionSetAt = "2026-02-26T14:00:05.000Z";
+    const markedStart = (suffix: string, at: string) => ({
+      type: "thread.turn-start-requested" as const,
+      eventId: EventId.make(`evt-marked-start-${suffix}`),
+      aggregateKind: "thread" as const,
+      aggregateId: threadId,
+      occurredAt: at,
+      commandId: CommandId.make(`cmd-marked-start-${suffix}`),
+      causationEventId: null,
+      correlationId: CorrelationId.make(`cmd-marked-start-${suffix}`),
+      metadata: {},
+      payload: {
+        threadId,
+        messageId: MessageId.make(`follow-up-${suffix}`),
+        priorActiveTurnId: turnId,
+        runtimeMode: "full-access" as const,
+        interactionMode: "plan" as const,
+        createdAt: at,
+      },
+    });
 
     yield* Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
@@ -4330,6 +4349,7 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const sql = yield* SqlClient.SqlClient;
 
+      yield* eventStore.append(markedStart("before", "2026-02-26T14:00:04.000Z"));
       yield* eventStore.append({
         type: "thread.session-set",
         eventId: EventId.make("evt-restart-2"),
@@ -4345,7 +4365,7 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
           session: {
             threadId,
             status: "running",
-            providerName: "codex",
+            providerName: "claudeAgent",
             runtimeMode: "approval-required",
             activeTurnId: turnId,
             lastError: null,
@@ -4354,7 +4374,15 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
         },
       });
 
+      yield* eventStore.append(markedStart("after", "2026-02-26T14:00:06.000Z"));
       yield* projectionPipeline.bootstrap;
+
+      const sessions = yield* sql<{ readonly status: string; readonly activeTurnId: string }>`
+        SELECT status, active_turn_id AS "activeTurnId"
+        FROM projection_thread_sessions
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(sessions, [{ status: "running", activeTurnId: turnId }]);
 
       const pendingRows = yield* sql<{ readonly threadId: string }>`
         SELECT thread_id AS "threadId"

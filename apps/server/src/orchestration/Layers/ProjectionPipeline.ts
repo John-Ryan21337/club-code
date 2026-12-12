@@ -1789,6 +1789,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       "applyThreadSessionsProjection",
     )(function* (event, _attachmentSideEffects) {
       if (event.type === "thread.turn-start-requested") {
+        if (event.payload.priorActiveTurnId !== undefined) return;
         const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
           threadId: event.payload.threadId,
         });
@@ -2103,6 +2104,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     )(function* (event, _attachmentSideEffects) {
       switch (event.type) {
         case "thread.turn-start-requested": {
+          if (event.payload.priorActiveTurnId !== undefined) return;
           yield* projectionTurnRepository.replacePendingTurnStart({
             threadId: event.payload.threadId,
             messageId: event.payload.messageId,

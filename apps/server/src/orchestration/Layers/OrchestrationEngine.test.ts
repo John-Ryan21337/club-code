@@ -397,7 +397,7 @@ describe("OrchestrationEngine", () => {
     await system.dispose();
   });
 
-  it("routes a turn start on a projected active turn into a steer request", async () => {
+  it("retains a Claude send's modes until the exact active turn can be checked", async () => {
     const createdAt = now();
     const system = await createOrchestrationSystem();
     const { engine } = system;
@@ -477,20 +477,28 @@ describe("OrchestrationEngine", () => {
         Effect.map((chunk): OrchestrationEvent[] => Array.from(chunk)),
       ),
     );
-    expect(events.filter((event) => event.type === "thread.turn-steer-requested")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "thread.turn-steer-requested")).toHaveLength(0);
     const routedMessage = events.find(
       (event): event is Extract<OrchestrationEvent, { type: "thread.message-sent" }> =>
         event.type === "thread.message-sent" &&
         event.payload.messageId === "msg-start-routes-to-steer",
     );
-    expect(routedMessage?.payload.turnId).toBe(activeTurnId);
+    expect(routedMessage?.payload.turnId).toBeNull();
     expect(
       events.filter(
         (event): event is Extract<OrchestrationEvent, { type: "thread.turn-start-requested" }> =>
           event.type === "thread.turn-start-requested" &&
           event.payload.messageId === "msg-start-routes-to-steer",
       ),
-    ).toHaveLength(0);
+    ).toMatchObject([
+      {
+        payload: {
+          priorActiveTurnId: activeTurnId,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+        },
+      },
+    ]);
 
     await system.dispose();
   });

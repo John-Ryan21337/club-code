@@ -2134,18 +2134,22 @@ function applyEnvironmentOrchestrationEvent(
             : {}),
           runtimeMode: event.payload.runtimeMode,
           interactionMode: event.payload.interactionMode,
-          pendingSourceProposedPlan: event.payload.sourceProposedPlan,
-          session: {
-            provider: previousSession?.provider ?? ProviderDriverKind.make("codex"),
-            ...(previousSession?.providerInstanceId !== undefined
-              ? { providerInstanceId: previousSession.providerInstanceId }
-              : {}),
-            status: "connecting",
-            orchestrationStatus: "starting",
-            activeTurnId: undefined,
-            createdAt: previousSession?.createdAt ?? event.payload.createdAt,
-            updatedAt: event.payload.createdAt,
-          },
+          ...(event.payload.priorActiveTurnId !== undefined
+            ? {}
+            : {
+                pendingSourceProposedPlan: event.payload.sourceProposedPlan,
+                session: {
+                  provider: previousSession?.provider ?? ProviderDriverKind.make("codex"),
+                  ...(previousSession?.providerInstanceId !== undefined
+                    ? { providerInstanceId: previousSession.providerInstanceId }
+                    : {}),
+                  status: "connecting",
+                  orchestrationStatus: "starting",
+                  activeTurnId: undefined,
+                  createdAt: previousSession?.createdAt ?? event.payload.createdAt,
+                  updatedAt: event.payload.createdAt,
+                },
+              }),
           updatedAt: event.occurredAt,
         };
       });

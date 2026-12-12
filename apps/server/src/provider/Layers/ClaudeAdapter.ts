@@ -390,6 +390,7 @@ interface ClaudeSessionContext {
   readonly basePermissionMode: PermissionMode | undefined;
   currentPermissionMode: PermissionMode;
   nativePermissionModeRevision: number;
+  permissionModeChanging: boolean;
   currentApiModelId: string | undefined;
   selectedContextWindowTokens: number | undefined;
   resumeSessionId: string | undefined;
@@ -2318,6 +2319,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }) as ClaudeQueryRuntime);
 
   const sessions = new Map<ThreadId, ClaudeSessionContext>();
+  const pendingTurnStarts = new Map<
+    ThreadId,
+    { submitted: Deferred.Deferred<void>; stopped: boolean; closingQuery?: Deferred.Deferred<void> }
+  >();
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -5141,6 +5146,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ),
       );
       const existingContext = sessions.get(input.threadId);
+      const admission =
+        replaceIdleContext === undefined ? undefined : pendingTurnStarts.get(input.threadId);
       if (replaceIdleContext !== undefined) {
         if (
           existingContext !== replaceIdleContext ||
@@ -5154,7 +5161,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             detail: "Claude session changed before the permission mode could be applied.",
           });
         }
-        yield* stopSessionInternal(replaceIdleContext, { emitExitEvent: false });
+        const closingQuery = yield* Deferred.make<void>();
+        if (admission !== undefined) admission.closingQuery = closingQuery;
+        yield* stopSessionInternal(replaceIdleContext, { emitExitEvent: false }).pipe(
+          Effect.ensuring(Deferred.succeed(closingQuery, undefined)),
+        );
       } else if (existingContext) {
         yield* Effect.logWarning("claude.session.replacing", {
           threadId: input.threadId,
@@ -5816,6 +5827,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
+      if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
+        return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
+      }
       const queryRuntime = yield* Effect.try({
         try: () =>
           createQuery({
@@ -5868,6 +5882,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         basePermissionMode: permissionMode,
         currentPermissionMode: initialPermissionMode ?? "default",
         nativePermissionModeRevision: 0,
+        permissionModeChanging: false,
         currentApiModelId: apiModelId,
         selectedContextWindowTokens,
         resumeSessionId: existingResumeSessionId,
@@ -5894,6 +5909,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         stopped: false,
       };
       yield* Ref.set(contextRef, context);
+      if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
+        yield* Queue.shutdown(promptQueue);
+        yield* Effect.sync(() => queryRuntime.close());
+        return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
+      }
       sessions.set(threadId, context);
 
       const sessionStartedStamp = yield* makeEventStamp();
@@ -5971,7 +5991,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
-  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
+  const startTurn = Effect.fn("sendTurn")(function* (input: ProviderSendTurnInput) {
     let context = yield* requireSession(input.threadId);
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
@@ -6043,6 +6063,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // time; issuing a redundant setPermissionMode() before Claude Code has
     // attached the first streamed user message can fail with "No message
     // found" / "No conversation found" on current Claude Agent SDK releases.
+    if (context.turnState !== undefined || context.permissionModeChanging) {
+      return yield* new ProviderAdapterPermissionModeChangePendingError();
+    }
     if (
       desiredPermissionMode !== undefined &&
       desiredPermissionMode !== context.currentPermissionMode
@@ -6055,18 +6078,24 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             "Claude permission mode cannot be changed before the first streamed user prompt. Start the Claude session with the first turn's interaction mode instead.",
         });
       }
-      const observedModeRevision = context.nativePermissionModeRevision;
-      const receipt = yield* Effect.tryPromise({
-        try: () => context.query.setPermissionMode(desiredPermissionMode),
+      yield* Effect.tryPromise({
+        try: async () => {
+          const observedModeRevision = context.nativePermissionModeRevision;
+          context.permissionModeChanging = true;
+          try {
+            const receipt = await context.query.setPermissionMode(desiredPermissionMode);
+            if (receipt?.mode !== undefined) {
+              context.currentPermissionMode = receipt.mode;
+            } else if (context.nativePermissionModeRevision === observedModeRevision) {
+              // Prefer a native report that arrived during the request.
+              context.currentPermissionMode = desiredPermissionMode;
+            }
+          } finally {
+            context.permissionModeChanging = false;
+          }
+        },
         catch: (cause) => toRequestError(input.threadId, "turn/setPermissionMode", cause),
       });
-      if (receipt?.mode !== undefined) {
-        context.currentPermissionMode = receipt.mode;
-      } else if (context.nativePermissionModeRevision === observedModeRevision) {
-        // The legacy reply does not name a mode. Prefer a native report that
-        // arrived during the request over the requested-mode fallback.
-        context.currentPermissionMode = desiredPermissionMode;
-      }
     }
 
     const turnId = TurnId.make(yield* Random.nextUUIDv4);
@@ -6078,7 +6107,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       messageUuid: turnId,
     });
     const updatedAt = yield* nowIso;
-    if (context.stopped || sessions.get(input.threadId) !== context) {
+    if (
+      context.stopped ||
+      sessions.get(input.threadId) !== context ||
+      pendingTurnStarts.get(input.threadId)?.stopped
+    ) {
       return yield* new ProviderAdapterSessionClosedError({
         provider: PROVIDER,
         threadId: input.threadId,
@@ -6094,7 +6127,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         detail: `Claude reports permission mode '${context.currentPermissionMode}'. Select a supported mode and try again.`,
       });
     }
-    if (context.turnState !== undefined) {
+    if (context.turnState !== undefined || context.permissionModeChanging) {
       return yield* new ProviderAdapterPermissionModeChangePendingError();
     }
 
@@ -6127,6 +6160,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       providerRefs: {},
     });
 
+    if (pendingTurnStarts.get(input.threadId)?.stopped) {
+      if (context.turnState === turnState) yield* completeTurn(context, "interrupted");
+      return yield* new ProviderAdapterSessionClosedError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+      });
+    }
     context.promptLifecycleByUuid.set(turnId, "submitted");
     yield* Queue.offer(context.promptQueue, {
       type: "message",
@@ -6155,8 +6195,49 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     };
   });
 
+  const sendTurn: ClaudeAdapterShape["sendTurn"] = (input) =>
+    Effect.gen(function* () {
+      const submitted = yield* Deferred.make<void>();
+      return yield* Effect.acquireUseRelease(
+        Effect.suspend(() => {
+          if (pendingTurnStarts.has(input.threadId)) {
+            return Effect.fail(new ProviderAdapterPermissionModeChangePendingError());
+          }
+          pendingTurnStarts.set(input.threadId, { submitted, stopped: false });
+          return Effect.void;
+        }),
+        () => startTurn(input),
+        () =>
+          Effect.sync(() => {
+            pendingTurnStarts.delete(input.threadId);
+          }).pipe(Effect.andThen(Deferred.succeed(submitted, undefined))),
+      );
+    });
+
   const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
-    function* (threadId, _turnId) {
+    function* (threadId, turnId) {
+      const pending = pendingTurnStarts.get(threadId);
+      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
+      if (
+        turnId !== undefined &&
+        turnId !== activeTurnId &&
+        (activeTurnId !== undefined || pending !== undefined)
+      ) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/interrupt",
+          detail: "Claude no longer owns the requested turn.",
+        });
+      }
+      if (pending !== undefined) {
+        pending.stopped = true;
+        if (
+          activeTurnId === undefined ||
+          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
+        ) {
+          return;
+        }
+      }
       const context = yield* requireSession(threadId);
 
       // An explicit Stop always ends context-window recovery. Mark it cancelled
@@ -6368,7 +6449,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopSession: ClaudeAdapterShape["stopSession"] = Effect.fn("stopSession")(
     function* (threadId) {
-      const context = sessions.get(threadId) ?? (yield* requireSession(threadId));
+      const pending = pendingTurnStarts.get(threadId);
+      if (pending !== undefined) pending.stopped = true;
+      if (pending?.closingQuery !== undefined) yield* Deferred.await(pending.closingQuery);
+      const existing = sessions.get(threadId);
+      if (!existing && pending !== undefined) return;
+      const context = existing ?? (yield* requireSession(threadId));
       yield* stopSessionInternal(context, {
         emitExitEvent: true,
       });
@@ -6381,12 +6467,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const hasSession: ClaudeAdapterShape["hasSession"] = (threadId) =>
     Effect.sync(() => {
       const context = sessions.get(threadId);
-      return context !== undefined && !context.stopped;
+      return (context !== undefined && !context.stopped) || pendingTurnStarts.has(threadId);
     });
 
   const steerTurn: ClaudeAdapterShape["steerTurn"] = Effect.fn("steerTurn")(function* (
     input: ProviderSteerTurnInput,
   ) {
+    const pendingStart = pendingTurnStarts.get(input.threadId);
+    if (pendingStart !== undefined) yield* Deferred.await(pendingStart.submitted);
     const context = yield* requireSession(input.threadId);
     const turnState = context.turnState;
     const activeTurnId = context.session.activeTurnId ?? turnState?.turnId;
@@ -6400,6 +6488,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     if (activeTurnId !== input.expectedTurnId) {
+      if (input.interactionMode !== undefined || input.runtimeMode !== undefined) {
+        return yield* new ProviderAdapterPermissionModeChangePendingError();
+      }
       return yield* new ProviderAdapterRequestError({
         provider: PROVIDER,
         method: "turn/steer",

@@ -1226,6 +1226,45 @@ describe("incremental orchestration updates", () => {
     });
   });
 
+  it("retains the exact active Claude turn and its Stop target while considering a new mode", () => {
+    const thread = makeThread();
+    const activeTurnId = TurnId.make("claude-running");
+    const running = applyOrchestrationEvent(
+      makeState(thread),
+      makeEvent("thread.session-set", {
+        threadId: thread.id,
+        session: {
+          threadId: thread.id,
+          status: "running",
+          providerName: "claudeAgent",
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          runtimeMode: "full-access",
+          activeTurnId,
+          lastError: null,
+          updatedAt: "2026-02-27T00:00:00.000Z",
+        },
+      }),
+      localEnvironmentId,
+    );
+    const next = applyOrchestrationEvent(
+      running,
+      makeEvent("thread.turn-start-requested", {
+        threadId: thread.id,
+        messageId: MessageId.make("plan-next"),
+        priorActiveTurnId: activeTurnId,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        createdAt: "2026-02-27T00:00:01.000Z",
+      }),
+      localEnvironmentId,
+    );
+    const current = threadsOf(next)[0];
+    expect(current?.session).toBe(threadsOf(running)[0]?.session);
+    expect(current?.session?.activeTurnId).toBe(activeTurnId);
+    expect(current?.latestTurn?.turnId).toBe(activeTurnId);
+    expect(current?.interactionMode).toBe("plan");
+  });
+
   it("does not regress latestTurn when an older turn diff completes late", () => {
     const state = makeState(
       makeThread({
