@@ -212,6 +212,7 @@ describe("OrchestrationEngine", () => {
           getThreadCheckpointContext: () => Effect.succeed(Option.none()),
           getThreadShellById: () => Effect.succeed(Option.none()),
           getPostTerminalStaleSteerCandidateThreadIds: () => Effect.succeed([]),
+          getThreadAgentConversations: () => Effect.die("unused"),
           getThreadTurnActivityPage: () => Effect.die("unused"),
           getThreadTurnWorkLogPresence: () => Effect.die("unused"),
           getThreadDetailById: () => Effect.succeed(Option.none()),

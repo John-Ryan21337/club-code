@@ -53,6 +53,7 @@ import { ProjectionThreadProposedPlan } from "../../persistence/Services/Project
 import { ProjectionThreadSession } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionThread } from "../../persistence/Services/ProjectionThreads.ts";
 import { RepositoryIdentityResolver } from "../../project/Services/RepositoryIdentityResolver.ts";
+import { makeThreadAgentConversationQuery } from "../ThreadAgentConversations.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
   ProjectionSnapshotQuery,
@@ -1185,6 +1186,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT activity_id
           FROM projection_thread_activities
           WHERE thread_id = ${threadId}
+            AND kind != 'agent.conversation.reply'
           ORDER BY
             CASE WHEN sequence IS NULL THEN 0 ELSE 1 END DESC,
             sequence DESC,
@@ -1225,6 +1227,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
+          AND kind != 'agent.conversation.reply'
           AND summary != 'Checkpoint captured'
           AND (
             kind != 'tool.started'
@@ -1254,6 +1257,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             AND kind NOT IN ('context-window.updated', 'model.rerouted')
             AND kind != 'checkpoint.captured'
             AND kind != 'task.started'
+            AND kind != 'agent.conversation.reply'
             AND summary != 'Checkpoint captured'
             AND (
               kind != 'tool.started'
@@ -1293,6 +1297,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
+          AND kind != 'agent.conversation.reply'
           AND summary != 'Checkpoint captured'
           AND (
             kind != 'tool.started'
@@ -2856,6 +2861,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getThreadCheckpointContext,
     getThreadShellById,
     getPostTerminalStaleSteerCandidateThreadIds,
+    getThreadAgentConversations: makeThreadAgentConversationQuery(sql),
     getThreadTurnActivityPage,
     getThreadTurnWorkLogPresence,
     getThreadDetailById,

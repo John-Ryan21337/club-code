@@ -191,6 +191,9 @@ export interface WsRpcClient {
     readonly getDeletedShellSnapshot: RpcUnaryNoArgMethod<
       typeof ORCHESTRATION_WS_METHODS.getDeletedShellSnapshot
     >;
+    readonly getThreadAgentConversations: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.getThreadAgentConversations
+    >;
     readonly getThreadTurnActivityPage: RpcUnaryMethod<
       typeof ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage
     >;
@@ -428,6 +431,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         ),
       getDeletedShellSnapshot: () =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getDeletedShellSnapshot]({})),
+      getThreadAgentConversations: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.getThreadAgentConversations](input),
+        ),
       getThreadTurnActivityPage: (input) =>
         transport.request((client) =>
           client[ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage](input),

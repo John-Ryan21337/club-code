@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import {
   ApprovalRequestId,
   type AssistantDeliveryMode,
   CommandId,
+  EventId,
   MessageId,
   type OrchestrationEvent,
   type OrchestrationCommand,
@@ -2442,6 +2444,7 @@ const make = Effect.gen(function* () {
             }
           : undefined;
 
+      let childReply: OrchestrationThreadActivity | undefined;
       if (assistantCompletion) {
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
@@ -2492,6 +2495,23 @@ const make = Effect.gen(function* () {
               : {}),
           });
 
+          const childId = event.providerRefs?.childProviderThreadId;
+          if (turnId && event.provider === "codex" && childId) {
+            // Store a reference to the exact finalized reply under its existing
+            // parent turn. The transcript remains in the message projection.
+            const reference = createHash("sha256")
+              .update(JSON.stringify([thread.id, childId, assistantMessageId]))
+              .digest("hex");
+            childReply = {
+              id: EventId.make("agent-reply:" + reference),
+              tone: "info",
+              kind: "agent.conversation.reply",
+              summary: "Agent reply",
+              payload: { childId, messageId: assistantMessageId },
+              turnId,
+              createdAt: event.createdAt,
+            };
+          }
           if (turnId) {
             yield* forgetAssistantMessageId(thread.id, turnId, assistantMessageId);
           }
@@ -2669,7 +2689,8 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const activities = runtimeEventToActivities(event);
+      const workLogActivities = runtimeEventToActivities(event);
+      const activities = childReply ? [...workLogActivities, childReply] : workLogActivities;
       // Work-log appends are derived, best-effort projections of this runtime
       // event, and they are the last work an event performs. Isolating each
       // dispatch keeps one failing append from discarding the remaining ones
@@ -2678,7 +2699,10 @@ const make = Effect.gen(function* () {
         orchestrationEngine
           .dispatch({
             type: "thread.activity.append",
-            commandId: providerCommandId(event, "thread-activity-append", activity.id),
+            commandId:
+              activity === childReply
+                ? CommandId.make(childReply.id)
+                : providerCommandId(event, "thread-activity-append", activity.id),
             threadId: thread.id,
             activity,
             createdAt: activity.createdAt,

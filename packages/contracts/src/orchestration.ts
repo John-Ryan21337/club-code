@@ -45,6 +45,7 @@ export const ORCHESTRATION_WS_METHODS = {
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
   getDeletedShellSnapshot: "orchestration.getDeletedShellSnapshot",
   getThreadTurnWorkLogPresence: "orchestration.getThreadTurnWorkLogPresence",
+  getThreadAgentConversations: "orchestration.getThreadAgentConversations",
   getThreadTurnActivityPage: "orchestration.getThreadTurnActivityPage",
   hardDeleteThread: "orchestration.hardDeleteThread",
   repairAssistantMessageFromProviderJournal:
@@ -2068,6 +2069,71 @@ export const ProviderThreadAssistantMessagesRepairResult = Schema.Struct({
 export type ProviderThreadAssistantMessagesRepairResult =
   typeof ProviderThreadAssistantMessagesRepairResult.Type;
 
+export const AGENT_CONVERSATION_PAGE_SIZE = 20;
+export const AGENT_CONVERSATION_LABEL_LIMIT = 150;
+export const AGENT_CONVERSATION_ENTRY_LIMIT = 8_000;
+const AgentConversationId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
+
+export const AgentConversationKey = Schema.Struct({
+  provider: Schema.Literals(["codex", "claudeAgent"]),
+  id: AgentConversationId,
+});
+export type AgentConversationKey = typeof AgentConversationKey.Type;
+
+const AgentConversationCursor = Schema.Struct({
+  createdAt: IsoDateTime,
+  activityId: AgentConversationId,
+});
+export type AgentConversationCursor = typeof AgentConversationCursor.Type;
+
+const AgentConversationSource = Schema.Struct({
+  ...AgentConversationKey.fields,
+  activityId: AgentConversationId,
+});
+
+export const AgentConversationSummary = Schema.Struct({
+  ...AgentConversationSource.fields,
+  label: Schema.String.check(Schema.isMaxLength(AGENT_CONVERSATION_LABEL_LIMIT)),
+  turnId: Schema.NullOr(TurnId),
+  startedAt: IsoDateTime,
+});
+export type AgentConversationSummary = typeof AgentConversationSummary.Type;
+
+export const AgentConversationEntry = Schema.Struct({
+  id: AgentConversationId,
+  kind: Schema.Literals(["reply", "progress", "completed", "failed", "stopped"]),
+  text: Schema.String.check(Schema.isMaxLength(AGENT_CONVERSATION_ENTRY_LIMIT)),
+  createdAt: IsoDateTime,
+});
+export type AgentConversationEntry = typeof AgentConversationEntry.Type;
+
+export const GetThreadAgentConversationsInput = Schema.Struct({
+  projectId: ProjectId,
+  threadId: ThreadId,
+  child: Schema.optionalKey(AgentConversationSource),
+  before: Schema.optionalKey(AgentConversationCursor),
+});
+export type GetThreadAgentConversationsInput = typeof GetThreadAgentConversationsInput.Type;
+
+export const GetThreadAgentConversationsResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("list"),
+    children: Schema.Array(AgentConversationSummary).check(
+      Schema.isMaxLength(AGENT_CONVERSATION_PAGE_SIZE),
+    ),
+    nextBefore: Schema.NullOr(AgentConversationCursor),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("detail"),
+    entries: Schema.Array(AgentConversationEntry).check(
+      Schema.isMaxLength(AGENT_CONVERSATION_PAGE_SIZE),
+    ),
+    nextBefore: Schema.NullOr(AgentConversationCursor),
+  }),
+  Schema.Struct({ kind: Schema.Literal("unavailable") }),
+]);
+export type GetThreadAgentConversationsResult = typeof GetThreadAgentConversationsResult.Type;
+
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
@@ -2096,6 +2162,10 @@ export const OrchestrationRpcSchemas = {
   repairThreadAssistantMessages: {
     input: ProviderThreadAssistantMessagesRepairInput,
     output: ProviderThreadAssistantMessagesRepairResult,
+  },
+  getThreadAgentConversations: {
+    input: GetThreadAgentConversationsInput,
+    output: GetThreadAgentConversationsResult,
   },
   getThreadTurnActivityPage: {
     input: OrchestrationThreadTurnActivityPageInput,

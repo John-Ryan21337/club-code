@@ -665,6 +665,15 @@ export const WsOrchestrationRepairThreadAssistantMessagesRpc = Rpc.make(
   },
 );
 
+export const WsOrchestrationGetThreadAgentConversationsRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+  {
+    payload: OrchestrationRpcSchemas.getThreadAgentConversations.input,
+    success: OrchestrationRpcSchemas.getThreadAgentConversations.output,
+    error: OrchestrationGetSnapshotError,
+  },
+);
+
 export const WsOrchestrationGetThreadTurnActivityPageRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage,
   {
@@ -832,6 +841,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationHardDeleteThreadRpc,
   WsOrchestrationRepairAssistantMessageFromProviderJournalRpc,
   WsOrchestrationRepairThreadAssistantMessagesRpc,
+  WsOrchestrationGetThreadAgentConversationsRpc,
   WsOrchestrationGetThreadTurnActivityPageRpc,
   WsOrchestrationGetThreadTurnWorkLogPresenceRpc,
   WsOrchestrationSubscribeShellRpc,

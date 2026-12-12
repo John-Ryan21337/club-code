@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { setImmediate as waitForEventLoopTurn } from "node:timers/promises";
 
 import {
+  type GetThreadAgentConversationsInput,
   type OrchestrationCommand,
   OrchestrationReadModel,
   ProviderDriverKind,
@@ -403,6 +404,8 @@ describe("ProviderRuntimeIngestion", () => {
     return {
       engine,
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
+      readAgentConversations: (input: GetThreadAgentConversationsInput) =>
+        Effect.runPromise(snapshotQuery.getThreadAgentConversations(input)),
       emit: provider.emit,
       setProviderSession: provider.setSession,
       receiptBus,
@@ -1712,6 +1715,27 @@ describe("ProviderRuntimeIngestion", () => {
       turnId,
     });
 
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-child-spawn"),
+      provider: ProviderDriverKind.make("codex"),
+      threadId,
+      createdAt: now,
+      turnId,
+      payload: {
+        itemType: "collab_agent_tool_call",
+        data: {
+          threadId: "provider-root-thread",
+          item: {
+            type: "subAgentActivity",
+            kind: "started",
+            agentThreadId: "provider-child-thread",
+            agentPath: "/root/reviewer",
+          },
+        },
+      },
+    });
+
     const emitDelta = (input: {
       readonly eventId: string;
       readonly providerThreadId: string;
@@ -1797,6 +1821,9 @@ describe("ProviderRuntimeIngestion", () => {
         providerRefs: {
           providerTurnId: "provider-parent-turn",
           providerItemId: completion.itemId,
+          ...(completion.itemId === childItemId
+            ? { childProviderThreadId: completion.providerThreadId }
+            : {}),
         },
         raw: {
           source: "codex.app-server.notification",
@@ -1837,6 +1864,17 @@ describe("ProviderRuntimeIngestion", () => {
 
     expect(root?.text).toBe("Understood");
     expect(child?.text).toBe("Child progress");
+
+    await harness.drain();
+    const agent = await harness.readAgentConversations({
+      projectId: asProjectId("project-1"),
+      threadId,
+      child: { provider: "codex", id: "provider-child-thread", activityId: "evt-child-spawn" },
+    });
+    expect(agent).toMatchObject({
+      kind: "detail",
+      entries: [{ kind: "reply", text: "Child progress" }],
+    });
   });
 
   it("deduplicates replayed streaming provider runtime events", async () => {

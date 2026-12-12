@@ -1244,6 +1244,13 @@ function providerRefsFromEvent(
   event: ProviderEvent,
 ): ProviderRuntimeEvent["providerRefs"] | undefined {
   const refs: Record<string, string> = {};
+  if (
+    "childProviderThreadId" in event &&
+    typeof event.childProviderThreadId === "string" &&
+    /^[\w.:-]{1,256}$/u.test(event.childProviderThreadId)
+  ) {
+    refs.childProviderThreadId = event.childProviderThreadId;
+  }
   if (event.turnId) refs.providerTurnId = event.turnId;
   if (event.itemId) refs.providerItemId = event.itemId;
   if (event.requestId) refs.providerRequestId = event.requestId;
