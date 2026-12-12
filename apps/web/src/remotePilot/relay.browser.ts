@@ -28,7 +28,10 @@ async function livePair() {
     onMessage: onGuestMessage,
   });
   relays.push(guest.relay);
-  await host.relay.acceptAnswer(guest.answer);
+  expect(guest.offerDigest).toBe(host.offerDigest);
+  expect(host.offerDigest).toMatch(/^[0-9a-f]{64}$/);
+  expect(await host.relay.acceptAnswer(guest.answer)).toBe(guest.answerDigest);
+  expect(guest.answerDigest).toMatch(/^[0-9a-f]{64}$/);
   const code = host.relay.verificationCode;
   if (!code) throw new Error("Missing verification code.");
   return {

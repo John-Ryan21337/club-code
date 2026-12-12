@@ -143,7 +143,20 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
     );
     const publicProjectKey = meetingPrivacyProjectKey({ environmentId, cwd: workspaceRoot });
     recordWsConnectionOpened();
-    const auth = vi.spyOn(window, "fetch").mockImplementation(async (input) => {
+    const offerDigest = "a".repeat(64);
+    const answerDigest = "b".repeat(64);
+    const auth = vi.spyOn(window, "fetch").mockImplementation(async (input, options) => {
+      if (input === new URL("/api/auth/remote-pilot", window.location.origin).toString()) {
+        expect(options).toMatchObject({
+          method: "POST",
+          mode: "same-origin",
+          credentials: "same-origin",
+        });
+        const proof = JSON.parse(String(options?.body));
+        expect(proof.offerDigest).toBe(offerDigest);
+        if (proof.action === "check") expect(proof.answerDigest).toBe(answerDigest);
+        return new Response(null, { status: 204 });
+      }
       if (input !== new URL("/api/auth/session", window.location.origin).toString())
         throw new Error("Unexpected request.");
       return Response.json({
@@ -163,6 +176,7 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
       },
       acceptAnswer: vi.fn(async () => {
         offerAccepted = true;
+        return answerDigest;
       }),
       confirmPairing: vi.fn((value: string) => value === code),
       send: vi.fn<(message: RemotePilotMessage) => boolean>(() => true),
@@ -170,7 +184,7 @@ it.each(["local review", "meeting privacy", "project removal"] as const)(
     } satisfies RemotePilotRelay;
     mock.createOffer.mockImplementation(async (nextOptions: RemotePilotRelayOptions) => {
       options = nextOptions;
-      return { relay, offer: "test-offer" };
+      return { relay, offer: "test-offer", offerDigest };
     });
 
     const root = createRootRoute();

@@ -11,6 +11,7 @@ import {
   INITIAL_PILOT_VIEW,
   type PilotActivity,
   type PilotAuthorization,
+  type PilotProofRequest,
 } from "./session";
 
 const transport = vi.hoisted(() => ({ create: vi.fn(), join: vi.fn() }));
@@ -21,6 +22,8 @@ vi.mock("./relay", async (importOriginal) => ({
 }));
 
 const CODE = "1234-5678-90ab-cdef-1234-5678";
+const OFFER_DIGEST = "a".repeat(64);
+const ANSWER_DIGEST = "b".repeat(64);
 
 function fixture(role: "host" | "viewer" = "host") {
   let activity: PilotActivity = { phase: "running", turnIdentity: "private-provider-turn-a" };
@@ -30,28 +33,38 @@ function fixture(role: "host" | "viewer" = "host") {
     expiresAt: Date.now() + 60_000,
   };
   let available = true;
+  let proofAvailable = true;
   let relayOptions: RemotePilotRelayOptions | undefined;
   let onScopeChange: (() => void) | undefined;
   let view = INITIAL_PILOT_VIEW;
   const openConversation = vi.fn();
   const unsubscribe = vi.fn();
   const checkAuthorization = vi.fn(async () => authorization);
+  const changeProof = vi.fn(
+    async (request: PilotProofRequest) =>
+      request.action === "open" || request.action === "close" || proofAvailable,
+  );
   const send = vi.fn<(message: RemotePilotMessage) => boolean>(() => true);
   const relay = {
     state: "pairing",
-    verificationCode: CODE,
-    acceptAnswer: vi.fn(async () => {}),
+    verificationCode: role === "viewer" ? CODE : null,
+    acceptAnswer: vi.fn(async () => ANSWER_DIGEST),
     confirmPairing: vi.fn((code: string) => code === CODE),
     send,
     close: vi.fn(),
   } satisfies RemotePilotRelay;
   transport.create.mockImplementation(async (options: RemotePilotRelayOptions) => {
     relayOptions = options;
-    return { relay, offer: "test-offer" };
+    return { relay, offer: "test-offer", offerDigest: OFFER_DIGEST };
   });
   transport.join.mockImplementation(async (_offer: string, options: RemotePilotRelayOptions) => {
     relayOptions = options;
-    return { relay, answer: "test-answer" };
+    return {
+      relay,
+      answer: "test-answer",
+      offerDigest: OFFER_DIGEST,
+      answerDigest: ANSWER_DIGEST,
+    };
   });
   const session = createRemotePilotSession(
     role === "host"
@@ -59,6 +72,7 @@ function fixture(role: "host" | "viewer" = "host") {
       : { role, offer: "test-offer" },
     {
       checkAuthorization,
+      changeProof,
       isScopeAvailable: () => available,
       observeScope: (callback) => {
         onScopeChange = callback;
@@ -75,6 +89,7 @@ function fixture(role: "host" | "viewer" = "host") {
     openConversation,
     unsubscribe,
     checkAuthorization,
+    changeProof,
     get view() {
       return view;
     },
@@ -85,6 +100,9 @@ function fixture(role: "host" | "viewer" = "host") {
     },
     setAuth(next: PilotAuthorization | null) {
       authorization = next;
+    },
+    revokePeer() {
+      proofAvailable = false;
     },
     disconnect() {
       available = false;
@@ -97,6 +115,12 @@ function fixture(role: "host" | "viewer" = "host") {
       relayOptions?.onMessage(message);
     },
   };
+}
+
+async function pair(host: ReturnType<typeof fixture>) {
+  await host.session.acceptAnswer("test-answer");
+  await host.session.confirmPairing(CODE);
+  host.connect();
 }
 
 afterEach(() => {
@@ -115,8 +139,7 @@ describe("remote pilot session", () => {
     });
     expect(host.view.stopPending).toBe(false);
     expect(host.send).not.toHaveBeenCalled();
-    await host.session.confirmPairing(CODE);
-    host.connect();
+    await pair(host);
     const status = host.view.activity;
     expect(status).toMatchObject({
       phase: "running",
@@ -144,7 +167,7 @@ describe("remote pilot session", () => {
   it("expires a pending request if the active turn changes before local review", async () => {
     const host = fixture();
     await host.session.start();
-    host.connect();
+    await pair(host);
     const original = host.view.activity;
     if (original?.phase !== "running") throw new Error("Expected a running turn");
     const requestId = createRemotePilotKey();
@@ -180,7 +203,7 @@ describe("remote pilot session", () => {
 
     const host = fixture();
     await host.session.start();
-    host.connect();
+    await pair(host);
     host.setAuth(null);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(host.view).toMatchObject({
@@ -194,6 +217,7 @@ describe("remote pilot session", () => {
 
     const viewer = fixture("viewer");
     await viewer.session.start();
+    await viewer.session.confirmPairing(CODE);
     viewer.connect();
     viewer.disconnect();
     expect(viewer.view.phase).toBe("closed");
@@ -204,6 +228,7 @@ describe("remote pilot session", () => {
     vi.useFakeTimers();
     const viewer = fixture("viewer");
     await viewer.session.start();
+    await viewer.session.confirmPairing(CODE);
     viewer.connect();
     const turnKey = createRemotePilotKey();
     viewer.receive({ type: "status", phase: "running", canRequestStop: true, turnKey });
@@ -219,5 +244,31 @@ describe("remote pilot session", () => {
     viewer.session.requestStop();
     expect(viewer.send).toHaveBeenCalledOnce();
     viewer.session.close();
+  });
+
+  it("requires the exact viewer proof and closes when only that proof is revoked", async () => {
+    vi.useFakeTimers();
+    const host = fixture();
+    await host.session.start();
+    await host.session.confirmPairing(CODE);
+    expect(host.relay.confirmPairing).not.toHaveBeenCalled();
+    await pair(host);
+    expect(host.changeProof).toHaveBeenCalledWith(
+      { action: "check", offerDigest: OFFER_DIGEST, answerDigest: ANSWER_DIGEST },
+      expect.any(AbortSignal),
+    );
+    expect(host.view.activity?.phase).toBe("running");
+    host.revokePeer();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(host.view.phase).toBe("closed");
+    expect(host.relay.close).toHaveBeenCalledOnce();
+  });
+
+  it("withholds the answer when the viewer's server has no matching offer", async () => {
+    const viewer = fixture("viewer");
+    viewer.revokePeer();
+    await viewer.session.start();
+    expect(viewer.view).toMatchObject({ phase: "closed", signalingText: "" });
+    expect(viewer.relay.confirmPairing).not.toHaveBeenCalled();
   });
 });

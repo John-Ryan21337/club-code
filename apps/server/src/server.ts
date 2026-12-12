@@ -114,6 +114,7 @@ import {
   authSessionRouteLayer,
   authWebSocketTokenRouteLayer,
 } from "./auth/http.ts";
+import { remotePilotProofRouteLayer } from "./auth/remotePilotProof.ts";
 import { ServerSecretStoreLive } from "./auth/Layers/ServerSecretStore.ts";
 import { researchRoutesLayer } from "./research/http.ts";
 import { ServerAuthLive } from "./auth/Layers/ServerAuth.ts";
@@ -361,6 +362,7 @@ const baseRoutesLayer = Layer.mergeAll(
   authPairingCredentialRouteLayer,
   authSessionRouteLayer,
   authWebSocketTokenRouteLayer,
+  remotePilotProofRouteLayer,
   attachmentsRouteLayer,
   workspaceDownloadRouteLayer,
 );

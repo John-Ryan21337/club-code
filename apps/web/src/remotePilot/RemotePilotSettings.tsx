@@ -28,7 +28,7 @@ export function RemotePilotSettings({ isOwner }: { isOwner: boolean }) {
     <SettingsSection id="remote-pilot" title="Remote pilot">
       <SettingsRow
         title="Share live conversation status"
-        description="Pair two devices on a private network. The host chooses one conversation and reviews Stop requests in Club Code."
+        description="Sign in on both devices to the same Club Code server. Pair on a private network to share one conversation’s status and review Stop requests."
         control={
           <Button
             variant="outline"

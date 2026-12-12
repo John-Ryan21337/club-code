@@ -31,7 +31,7 @@ export type RemotePilotRelayOptions = {
 export interface RemotePilotRelay {
   readonly state: RemotePilotRelayState;
   readonly verificationCode: string | null;
-  acceptAnswer(answer: string): Promise<void>;
+  acceptAnswer(answer: string): Promise<string>;
   confirmPairing(code: string): boolean;
   send(message: RemotePilotMessage): boolean;
   close(): void;
@@ -181,7 +181,7 @@ class PilotConnection implements RemotePilotRelay {
     return this.#code;
   }
 
-  async makeOffer(): Promise<string> {
+  async makeOffer() {
     await this.peer.setLocalDescription(await this.peer.createOffer());
     const offer: Offer = {
       v: 1,
@@ -193,10 +193,10 @@ class PilotConnection implements RemotePilotRelay {
     offer.sdp = publicSignalSdp(offer);
     this.#offerDigest = await hashRemotePilotSignal(offer);
     this.#requireActive();
-    return JSON.stringify(offer);
+    return { offer: JSON.stringify(offer), offerDigest: this.#offerDigest };
   }
 
-  async makeAnswer(offer: Offer, remote: ReturnType<typeof decodeRemotePilotSdp>): Promise<string> {
+  async makeAnswer(offer: Offer, remote: ReturnType<typeof decodeRemotePilotSdp>) {
     this.#remoteDescription = remote;
     // No remote candidates are installed yet. The guest needs the clean
     // description to gather an answer and show the verification code.
@@ -211,13 +211,14 @@ class PilotConnection implements RemotePilotRelay {
       offerDigest: await hashRemotePilotSignal(offer),
     };
     answer.sdp = publicSignalSdp(answer);
+    const answerDigest = await hashRemotePilotSignal(answer);
     const code = await remotePilotVerificationCode(answer);
     this.#requireActive();
     this.#code = code;
-    return JSON.stringify(answer);
+    return { answer: JSON.stringify(answer), offerDigest: answer.offerDigest, answerDigest };
   }
 
-  async acceptAnswer(input: string): Promise<void> {
+  async acceptAnswer(input: string): Promise<string> {
     this.#requireActive();
     if (!this.#offerDigest) throw new Error("This invitation cannot accept an answer.");
     const answer = decodeRemotePilotSignal(input, "answer", Date.now());
@@ -232,10 +233,12 @@ class PilotConnection implements RemotePilotRelay {
     // Consume before awaiting the digest. Concurrent pastes cannot replace a
     // peer whose answer is already being checked by the operator.
     this.#offerDigest = null;
+    const answerDigest = await hashRemotePilotSignal(answer);
     const code = await remotePilotVerificationCode(answer);
     this.#requireActive();
     this.#remoteDescription = remote;
     this.#code = code;
+    return answerDigest;
   }
 
   confirmPairing(code: string): boolean {
@@ -396,7 +399,7 @@ class PilotConnection implements RemotePilotRelay {
 
 export async function createRemotePilotOffer(
   options: RemotePilotRelayOptions,
-): Promise<{ relay: RemotePilotRelay; offer: string }> {
+): Promise<{ relay: RemotePilotRelay; offer: string; offerDigest: string }> {
   requireAuthorization(options);
   const peer = createPeer();
   let relay: PilotConnection | undefined;
@@ -408,7 +411,7 @@ export async function createRemotePilotOffer(
       Date.now() + REMOTE_PILOT_INVITE_MS,
       options,
     );
-    return { relay, offer: await relay.makeOffer() };
+    return { relay, ...(await relay.makeOffer()) };
   } catch {
     relay?.close();
     peer.close();
@@ -419,7 +422,7 @@ export async function createRemotePilotOffer(
 export async function acceptRemotePilotOffer(
   input: string,
   options: RemotePilotRelayOptions,
-): Promise<{ relay: RemotePilotRelay; answer: string }> {
+): Promise<{ relay: RemotePilotRelay; answer: string; offerDigest: string; answerDigest: string }> {
   requireAuthorization(options);
   const now = Date.now();
   const offer = decodeRemotePilotSignal(input, "offer", now);
@@ -435,7 +438,7 @@ export async function acceptRemotePilotOffer(
   try {
     peer = createPeer();
     relay = new PilotConnection(peer, "guest", offer.id, offer.expiresAt, options);
-    return { relay, answer: await relay.makeAnswer(offer, remote) };
+    return { relay, ...(await relay.makeAnswer(offer, remote)) };
   } catch {
     // Retry an invitation only if no answer was ever issued for it.
     acceptedInvites.delete(offer.id);

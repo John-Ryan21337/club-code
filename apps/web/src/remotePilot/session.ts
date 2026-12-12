@@ -35,9 +35,18 @@ type PilotScope =
 
 interface PilotDependencies {
   readonly checkAuthorization: (signal: AbortSignal) => Promise<PilotAuthorization | null>;
+  readonly changeProof: (request: PilotProofRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly isScopeAvailable: () => boolean;
   readonly observeScope: (onChange: () => void) => () => void;
 }
+
+export type PilotProofRequest =
+  | { readonly action: "open" | "close"; readonly offerDigest: string }
+  | {
+      readonly action: "claim" | "renew" | "check";
+      readonly offerDigest: string;
+      readonly answerDigest: string;
+    };
 
 export interface PilotView {
   readonly phase: "starting" | "pairing" | "connected" | "closed";
@@ -71,6 +80,9 @@ export function createRemotePilotSession(
   let authorization: PilotAuthorization | null = null;
   let authorizationFreshUntil = 0;
   let authorizationCheck: Promise<boolean> | null = null;
+  let offerDigest: string | null = null;
+  let answerDigest: string | null = null;
+  let proofFreshUntil = 0;
   let authTimer: ReturnType<typeof setInterval> | undefined;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -93,6 +105,7 @@ export function createRemotePilotSession(
     relay?.close();
     relay = null;
     authorization = null;
+    if (offerDigest) void deps.changeProof({ action: "close", offerDigest }).catch(() => false);
     pending = null;
     sharedTurn = null;
     view = INITIAL_PILOT_VIEW;
@@ -104,6 +117,8 @@ export function createRemotePilotSession(
       !lifetime.signal.aborted &&
       authorization !== null &&
       Date.now() < Math.min(authorization.expiresAt, authorizationFreshUntil) &&
+      ((!view.confirmed && view.phase !== "connected") ||
+        (answerDigest !== null && Date.now() < proofFreshUntil)) &&
       deps.isScopeAvailable()
     );
   }
@@ -113,7 +128,7 @@ export function createRemotePilotSession(
     authorizationCheck = deps
       .checkAuthorization(lifetime.signal)
       .catch(() => null)
-      .then((result) => {
+      .then(async (result) => {
         if (lifetime.signal.aborted) return false;
         if (
           !result ||
@@ -130,6 +145,20 @@ export function createRemotePilotSession(
         }
         authorization = result;
         authorizationFreshUntil = Date.now() + AUTH_FRESHNESS_MS;
+        if (offerDigest && answerDigest) {
+          const active = await deps
+            .changeProof(
+              { action: scope.role === "host" ? "check" : "renew", offerDigest, answerDigest },
+              lifetime.signal,
+            )
+            .catch(() => false);
+          if (lifetime.signal.aborted) return false;
+          if (!active) {
+            close("Club Code could not verify both sign-ins on this server. Start again.");
+            return false;
+          }
+          proofFreshUntil = Date.now() + AUTH_FRESHNESS_MS;
+        }
         return true;
       })
       .finally(() => {
@@ -293,6 +322,24 @@ export function createRemotePilotSession(
         return;
       }
       relay = result.relay;
+      offerDigest = result.offerDigest;
+      const registered = await deps.changeProof(
+        "offer" in result
+          ? { action: "open", offerDigest }
+          : { action: "claim", offerDigest, answerDigest: result.answerDigest },
+        lifetime.signal,
+      );
+      if (lifetime.signal.aborted) return;
+      if (!registered || !isAuthorized()) {
+        close(
+          "Club Code could not verify this invitation. Sign in to the host’s Club Code server.",
+        );
+        return;
+      }
+      if ("answer" in result) {
+        answerDigest = result.answerDigest;
+        proofFreshUntil = Date.now() + AUTH_FRESHNESS_MS;
+      }
       update({
         phase: "pairing",
         signalingText: "offer" in result ? result.offer : result.answer,
@@ -317,7 +364,8 @@ export function createRemotePilotSession(
       )
         return;
       try {
-        await relay.acceptAnswer(answer);
+        answerDigest = await relay.acceptAnswer(answer);
+        if (!(await refreshAuthorization()) || Date.now() >= proofFreshUntil) return;
         if (relay && isAuthorized() && view.phase === "pairing") {
           update({ verificationCode: relay.verificationCode, message: null });
         }
@@ -329,7 +377,14 @@ export function createRemotePilotSession(
       }
     },
     async confirmPairing(code: string) {
-      if (view.phase !== "pairing" || view.confirmed || !(await refreshAuthorization())) return;
+      if (
+        view.phase !== "pairing" ||
+        view.confirmed ||
+        !answerDigest ||
+        !(await refreshAuthorization()) ||
+        Date.now() >= proofFreshUntil
+      )
+        return;
       if (relay?.confirmPairing(code.trim().toLowerCase())) {
         update({ confirmed: true, message: null });
       } else if (!lifetime.signal.aborted) {

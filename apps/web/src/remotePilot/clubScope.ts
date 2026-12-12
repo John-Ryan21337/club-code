@@ -9,7 +9,7 @@ import { selectEnvironmentState, useStore } from "~/store";
 import type { Project } from "~/types";
 import { useUiStateStore } from "~/uiStateStore";
 
-import type { PilotActivity, PilotAuthorization } from "./session";
+import type { PilotActivity, PilotAuthorization, PilotProofRequest } from "./session";
 
 const AUTH_REQUEST_TIMEOUT_MS = 4_000;
 
@@ -51,6 +51,7 @@ async function checkAuthorization(
 export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: ThreadId) {
   const connection = readEnvironmentConnection(environmentId);
   const url = resolvePrimaryEnvironmentHttpUrl("/api/auth/session");
+  const proofUrl = resolvePrimaryEnvironmentHttpUrl("/api/auth/remote-pilot");
   function readThread() {
     if (threadId === undefined) return undefined;
     const environment = selectEnvironmentState(useStore.getState(), environmentId);
@@ -100,6 +101,21 @@ export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: Thre
 
   return {
     checkAuthorization: (signal: AbortSignal) => checkAuthorization(url, signal),
+    async changeProof(request: PilotProofRequest, signal?: AbortSignal) {
+      const timeout = AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS);
+      const response = await fetch(proofUrl, {
+        method: "POST",
+        mode: "same-origin",
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        keepalive: request.action === "close",
+      });
+      return response.status === 204;
+    },
     isScopeAvailable,
     readActivity,
     observeScope(listener: () => void) {
