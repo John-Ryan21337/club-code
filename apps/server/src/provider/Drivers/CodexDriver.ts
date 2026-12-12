@@ -385,6 +385,20 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
           ),
           Effect.orElseSucceed(() => undefined),
         );
+      const getPersistentEffortFallbackCatalog = Effect.gen(function* () {
+        const status = yield* Ref.get(latestModelCatalog);
+        if (status?.auth.status === "unauthenticated") return undefined;
+        // A temporary model/list failure can use successful discovery for the
+        // same credentials unless status has observed a different CLI version.
+        // Paid tiers keep their separate fresh-catalog requirement.
+        const cached = yield* nativeCatalogReader.getCachedCatalog;
+        if (cached && (!status?.version || cached.version === status.version)) {
+          return { models: cached.models, modelCatalogSource: "native" } as const;
+        }
+        // Lightweight status publishes the shipped fallback only for a known
+        // compatible version. A native status from older credentials is untrusted.
+        return status?.modelCatalogSource === "native" ? undefined : status;
+      });
 
       // `makeCodexAdapter` and `makeCodexTextGeneration` have `never` error
       // channels at construction time — their failure modes are all on the
@@ -397,16 +411,17 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         prepareRuntimeHome: refreshCodexShadowHome,
         getModelCatalog: Ref.get(latestModelCatalog),
         loadNativeModelCatalog,
+        getPersistentEffortFallbackCatalog,
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
-      const textGeneration = yield* makeCodexTextGeneration(
-        effectiveConfig,
-        effectiveEnvironment,
-        refreshCodexShadowHome.pipe(
+      const textGeneration = yield* makeCodexTextGeneration(effectiveConfig, effectiveEnvironment, {
+        instanceId,
+        loadNativeModelCatalog: refreshCodexShadowHome.pipe(
           Effect.andThen(loadNativeModelCatalog),
           Effect.orElseSucceed(() => undefined),
         ),
-      );
+        getPersistentEffortFallbackCatalog,
+      });
 
       // Build a managed snapshot whose settings never change — mutations come
       // in as instance rebuilds from the registry rather than in-place

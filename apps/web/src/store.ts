@@ -45,7 +45,7 @@ import {
 } from "./types";
 import { resolveEnvironmentHttpUrl } from "./environments/runtime";
 import { sanitizeThreadErrorMessage } from "./rpc/transportError";
-import { getThreadFromEnvironmentState } from "./threadDerivation";
+import { clearDerivedThreadCache, getThreadFromEnvironmentState } from "./threadDerivation";
 const isProviderDriverKindValue = Schema.is(ProviderDriverKind);
 
 export interface EnvironmentState {
@@ -575,6 +575,7 @@ function latestTurnsEqual(
     left.requestedAt === right.requestedAt &&
     left.startedAt === right.startedAt &&
     left.completedAt === right.completedAt &&
+    left.recovered === right.recovered &&
     left.assistantMessageId === right.assistantMessageId &&
     sourceProposedPlansEqual(left.sourceProposedPlan, right.sourceProposedPlan)
   );
@@ -1221,6 +1222,11 @@ function buildLatestTurn(params: {
     completedAt: params.completedAt,
     assistantMessageId: params.assistantMessageId,
     ...(resolvedPlan ? { sourceProposedPlan: resolvedPlan } : {}),
+    ...(params.previous?.turnId === params.turnId &&
+    params.previous.recovered &&
+    params.state !== "running"
+      ? { recovered: true as const }
+      : {}),
   };
 }
 
@@ -1735,11 +1741,75 @@ export function syncServerThreadDetail(
 ): AppState {
   const environmentState = getStoredEnvironmentState(state, environmentId);
   const previousThread = getThreadFromEnvironmentState(environmentState, thread.id);
+  const nextThread = mapThread(thread, environmentId);
+  const sidebar = environmentState.sidebarThreadSummaryById[thread.id];
+  if (
+    previousThread?.updatedAt &&
+    !Object.hasOwn(environmentState.messageIdsByThreadId, thread.id) &&
+    thread.updatedAt <= previousThread.updatedAt &&
+    sidebar?.branch === thread.branch &&
+    sidebar.worktreePath === thread.worktreePath &&
+    (previousThread.branch !== thread.branch || previousThread.worktreePath !== thread.worktreePath)
+  ) {
+    // The detail cache can reopen while the optimistic workspace choice is
+    // still ahead of the sidebar projection. Hydrate content without reverting
+    // that choice to the older workspace. Newer server updates still win.
+    nextThread.branch = previousThread.branch;
+    nextThread.worktreePath = previousThread.worktreePath;
+    if (previousThread.worktreePath !== thread.worktreePath) {
+      nextThread.session = previousThread.session;
+    }
+  }
   return commitEnvironmentState(
     state,
     environmentId,
-    writeThreadState(environmentState, mapThread(thread, environmentId), previousThread),
+    writeThreadState(environmentState, nextThread, previousThread),
   );
+}
+
+export function evictServerThreadDetail(
+  state: AppState,
+  threadId: ThreadId,
+  environmentId: EnvironmentId,
+): AppState {
+  const environmentState = getStoredEnvironmentState(state, environmentId);
+  if (
+    !Object.hasOwn(environmentState.messageIdsByThreadId, threadId) &&
+    !Object.hasOwn(environmentState.activityIdsByThreadId, threadId) &&
+    !Object.hasOwn(environmentState.turnDiffIdsByThreadId, threadId)
+  ) {
+    return state;
+  }
+
+  const { [threadId]: _removedMessageIds, ...messageIdsByThreadId } =
+    environmentState.messageIdsByThreadId;
+  const { [threadId]: _removedMessages, ...messageByThreadId } = environmentState.messageByThreadId;
+  const { [threadId]: _removedActivityIds, ...activityIdsByThreadId } =
+    environmentState.activityIdsByThreadId;
+  const { [threadId]: _removedActivities, ...activityByThreadId } =
+    environmentState.activityByThreadId;
+  const { [threadId]: _removedTurnDiffIds, ...turnDiffIdsByThreadId } =
+    environmentState.turnDiffIdsByThreadId;
+  const { [threadId]: _removedTurnDiffs, ...turnDiffSummaryByThreadId } =
+    environmentState.turnDiffSummaryByThreadId;
+
+  const shell = environmentState.threadShellById[threadId];
+  if (shell) {
+    // The derived Thread cache is keyed by this long-lived shell.
+    clearDerivedThreadCache(shell);
+  }
+
+  // Plans can be referenced by another thread. Keep those alongside the shell
+  // and control data while releasing the transcript, work log, and diff cache.
+  return commitEnvironmentState(state, environmentId, {
+    ...environmentState,
+    messageIdsByThreadId,
+    messageByThreadId,
+    activityIdsByThreadId,
+    activityByThreadId,
+    turnDiffIdsByThreadId,
+    turnDiffSummaryByThreadId,
+  });
 }
 
 function applyEnvironmentOrchestrationEvent(
@@ -1883,7 +1953,14 @@ function applyEnvironmentOrchestrationEvent(
       const sourceThread = getThreadFromEnvironmentState(state, event.payload.sourceThreadId);
       const targetThread = getThreadFromEnvironmentState(state, event.payload.targetThreadId);
       const targetSummary = state.sidebarThreadSummaryById[event.payload.targetThreadId];
-      if (!sourceThread || !targetThread || !targetSummary) {
+      // A shell-only source cannot supply the duplicate's transcript. Its
+      // persisted server snapshot supplies the content when the copy opens.
+      if (
+        !sourceThread ||
+        !Object.hasOwn(state.messageIdsByThreadId, event.payload.sourceThreadId) ||
+        !targetThread ||
+        !targetSummary
+      ) {
         return state;
       }
       const nextThread = cloneThreadContextForDuplicate({
@@ -2185,11 +2262,53 @@ function applyEnvironmentOrchestrationEvent(
     case "thread.message.assistant-repair-applied":
       return applyThreadMessageAssistantRepairAppliedEvent(state, event);
 
+    case "thread.session-terminal-reconciled":
+      return updateThreadState(state, event.payload.threadId, (thread) => {
+        const { turnId, session, expectedSessionUpdatedAt, completedAt, state } = event.payload;
+        const latestTurn = thread.latestTurn;
+        const previousSession = thread.session;
+        if (
+          latestTurn?.turnId !== turnId ||
+          (previousSession?.activeTurnId !== undefined &&
+            (previousSession.activeTurnId !== turnId ||
+              previousSession.updatedAt !== expectedSessionUpdatedAt ||
+              previousSession.provider !== session.providerName ||
+              previousSession.providerInstanceId !== session.providerInstanceId)) ||
+          (previousSession?.activeTurnId === undefined &&
+            previousSession != null &&
+            (previousSession.updatedAt > completedAt ||
+              (previousSession.updatedAt === completedAt &&
+                (previousSession.orchestrationStatus === "starting" ||
+                  previousSession.orchestrationStatus === "stopped"))))
+        ) {
+          return thread;
+        }
+        return {
+          ...thread,
+          session: mergeSessionSnapshot(previousSession, mapSession(session)),
+          latestTurn: { ...latestTurn, state, completedAt, recovered: true },
+          messages: thread.messages.map((message) =>
+            message.role === "assistant" && message.turnId === turnId && message.streaming
+              ? { ...message, streaming: false, completedAt }
+              : message,
+          ),
+          updatedAt: maxIso(thread.updatedAt ?? null, event.occurredAt),
+        };
+      });
+
     case "thread.session-set":
       return updateThreadState(state, event.payload.threadId, (thread) => {
         const previousSession = thread.session;
         const incomingSession = mapSession(event.payload.session);
-        if (shouldIgnoreStaleSessionSet(thread, incomingSession)) {
+        const reopensRecoveredTurn =
+          event.payload.terminalTurnRecovery === "live-provider-continuation" &&
+          thread.latestTurn?.recovered === true &&
+          incomingSession.activeTurnId === thread.latestTurn.turnId &&
+          previousSession !== null &&
+          incomingSession.provider === previousSession.provider &&
+          incomingSession.providerInstanceId === previousSession.providerInstanceId &&
+          incomingSession.updatedAt >= previousSession.updatedAt;
+        if (!reopensRecoveredTurn && shouldIgnoreStaleSessionSet(thread, incomingSession)) {
           return thread;
         }
         const previousActiveTurnId = thread.session?.activeTurnId ?? null;
@@ -2311,7 +2430,8 @@ function applyEnvironmentOrchestrationEvent(
           )
           .slice(-MAX_THREAD_CHECKPOINTS);
         const latestTurn =
-          thread.latestTurn === null || thread.latestTurn.turnId === event.payload.turnId
+          thread.latestTurn === null ||
+          (thread.latestTurn.turnId === event.payload.turnId && !thread.latestTurn.recovered)
             ? (() => {
                 const preserveRunningForMissingProviderDiff =
                   event.payload.status === "missing" &&
@@ -2787,6 +2907,7 @@ interface AppStore extends AppState {
     environmentId: EnvironmentId,
   ) => void;
   syncServerThreadDetail: (thread: OrchestrationThread, environmentId: EnvironmentId) => void;
+  evictServerThreadDetail: (threadId: ThreadId, environmentId: EnvironmentId) => void;
   applyOrchestrationEvent: (event: OrchestrationEvent, environmentId: EnvironmentId) => void;
   applyOrchestrationEvents: (
     events: ReadonlyArray<OrchestrationEvent>,
@@ -2811,6 +2932,8 @@ export const useStore = create<AppStore>((set) => ({
     set((state) => syncServerShellSnapshot(state, snapshot, environmentId)),
   syncServerThreadDetail: (thread, environmentId) =>
     set((state) => syncServerThreadDetail(state, thread, environmentId)),
+  evictServerThreadDetail: (threadId, environmentId) =>
+    set((state) => evictServerThreadDetail(state, threadId, environmentId)),
   applyOrchestrationEvent: (event, environmentId) =>
     set((state) => applyOrchestrationEvent(state, event, environmentId)),
   applyOrchestrationEvents: (events, environmentId) =>

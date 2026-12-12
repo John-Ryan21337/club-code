@@ -1,4 +1,8 @@
-import type { ServerProvider, ServerProviderVersionAdvisory } from "@cafecode/contracts";
+import {
+  GROK_API_DRIVER_KIND,
+  type ServerProvider,
+  type ServerProviderVersionAdvisory,
+} from "@cafecode/contracts";
 import { compareSemverVersions } from "@cafecode/shared/semver";
 
 /**
@@ -45,6 +49,9 @@ export function getProviderSummary(provider: ServerProvider | undefined) {
     };
   }
   if (!provider.installed) {
+    if (provider.driver === GROK_API_DRIVER_KIND) {
+      return { headline: "Setup required", detail: provider.message ?? null };
+    }
     return {
       headline: "Not found",
       detail: provider.message ?? "CLI not detected on PATH.",

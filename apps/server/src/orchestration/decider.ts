@@ -26,6 +26,7 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import { projectEvent } from "./projector.ts";
+import { canReconcileTerminalSession } from "./terminalSessionReconciliation.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
@@ -110,7 +111,9 @@ function isAutoNudgeInvalidatingProviderActivityKind(kind: string): boolean {
   // they are projection/checkpoint bookkeeping rather than transcript or
   // provider-work movement. Both can legitimately land after terminalization
   // and must not suppress a settled completion-triggered send.
-  return kind !== "context-window.updated" && kind !== "checkpoint.captured";
+  return (
+    kind !== "context-window.updated" && kind !== "model.rerouted" && kind !== "checkpoint.captured"
+  );
 }
 
 function threadHasPostCompletionProviderActivity(
@@ -829,6 +832,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (
         targetThread.latestTurn === null ||
         targetThread.latestTurn.state !== "completed" ||
+        targetThread.latestTurn.recovered === true ||
         targetThread.latestTurn.completedAt === null ||
         targetThread.latestTurn.turnId !== command.completedTurnId
       ) {
@@ -1198,10 +1202,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           `Manual follow-up '${command.followUpId}' does not exist on thread '${command.threadId}'.`,
         );
       }
-      if (item.status === "handoff") {
+      if (item.status === "handoff" && command.dismissActivationCommandId === undefined) {
         return yield* rejectManualFollowUpCommand(
           command,
           `Manual follow-up '${command.followUpId}' already has an unresolved provider handoff and cannot be cancelled.`,
+        );
+      }
+      if (
+        command.dismissActivationCommandId !== undefined &&
+        (item.status !== "handoff" ||
+          item.activationCommandId !== command.dismissActivationCommandId)
+      ) {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          `Manual follow-up '${command.followUpId}' no longer has the selected provider handoff.`,
         );
       }
       const cancelledEvent: Omit<OrchestrationEvent, "sequence"> = {
@@ -1315,6 +1329,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
 
       const unsettled = threadHasUnsettledTurnStart(targetThread);
+      if (
+        command.activationMode === "automatic-after-settlement" &&
+        targetThread.latestTurn?.recovered === true
+      ) {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          "The recovered turn cannot start a queued follow-up automatically. The queued follow-up remains pending.",
+        );
+      }
       if (unsettled && command.activationMode === "automatic-after-settlement") {
         return yield* rejectManualFollowUpCommand(
           command,
@@ -1421,6 +1444,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 interactionMode: head.dispatch.interactionMode,
                 ...(sourceProposedPlan !== undefined ? { sourceProposedPlan } : {}),
                 dispatchSource: "user",
+                manualSend: true,
                 manualFollowUpId: head.id,
                 manualFollowUpActivationCommandId: command.commandId,
                 createdAt: command.createdAt,
@@ -1675,6 +1699,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.dispatchSource !== undefined
             ? { dispatchSource: command.dispatchSource }
             : {}),
+          ...(command.automaticRecovery === true ? {} : { manualSend: true as const }),
           createdAt: command.createdAt,
         },
       };
@@ -2002,12 +2027,63 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       };
     }
 
-    case "thread.session.set": {
-      yield* requireThread({
+    case "thread.session.reconcile-terminal": {
+      const thread = yield* requireThreadNotArchived({
         readModel,
         command,
         threadId: command.threadId,
       });
+      if (
+        thread.session === null ||
+        thread.deletedAt !== null ||
+        thread.goal?.status === "active" ||
+        thread.manualFollowUps.some((item) => item.status === "handoff") ||
+        !canReconcileTerminalSession(thread, command)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The running turn changed or has pending work.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.completedAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.session-terminal-reconciled",
+        payload: {
+          threadId: command.threadId,
+          turnId: command.turnId,
+          expectedSessionUpdatedAt: command.expectedSessionUpdatedAt,
+          completedAt: command.completedAt,
+          state: command.state,
+          session: {
+            ...thread.session,
+            status: command.state === "completed" ? "ready" : command.state,
+            activeTurnId: null,
+            updatedAt: command.completedAt,
+          },
+        },
+      };
+    }
+
+    case "thread.session.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      if (
+        command.expectedPendingTurnStart !== undefined &&
+        (thread.session?.status !== "starting" || thread.session.activeTurnId !== null)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The pending turn start has changed.",
+        });
+      }
       return {
         ...withEventBase({
           aggregateKind: "thread",
@@ -2082,11 +2158,31 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.message.assistant.complete": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      const expected = command.expectedRepairSession;
+      if (
+        expected &&
+        (command.expectedAssistantProjection === undefined ||
+          thread.session === null ||
+          thread.session.threadId !== expected.threadId ||
+          thread.session.providerInstanceId !== expected.providerInstanceId ||
+          thread.session.providerName !== expected.providerName ||
+          thread.session.activeTurnId !== expected.activeTurnId ||
+          thread.session.updatedAt !== expected.updatedAt ||
+          thread.session.status !== expected.status ||
+          thread.latestTurn?.turnId !== command.turnId ||
+          thread.deletedAt !== null ||
+          thread.archivedAt !== null)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The session changed before assistant reconciliation.",
+        });
+      }
       return {
         ...withEventBase({
           aggregateKind: "thread",

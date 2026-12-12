@@ -10,17 +10,22 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderDaemonEventRecord,
-  type ProviderRuntimeEvent,
+  ProviderRuntimeEvent,
   RuntimeTaskId,
   ThreadId,
   TurnId,
 } from "@cafecode/contracts";
-import { assert, describe, expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { EventEmitter } from "node:events";
 import {
   resetProviderPipelineDiagnosticsForTest,
@@ -28,8 +33,18 @@ import {
 } from "@cafecode/shared/providerPipelineDiagnostics";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 
-import { ProviderAdapterRegistry } from "../provider/Services/ProviderAdapterRegistry.ts";
+import { ServerConfig } from "../config.ts";
+import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
+import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { ProviderRuntimeIngestionLive } from "../orchestration/Layers/ProviderRuntimeIngestion.ts";
+import { RuntimeReceiptBusLive } from "../orchestration/Layers/RuntimeReceiptBus.ts";
+import { ProviderRuntimeIngestionService } from "../orchestration/Services/ProviderRuntimeIngestion.ts";
+import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
+import { ProviderAdapterRegistry } from "../provider/Services/ProviderAdapterRegistry.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
@@ -49,11 +64,22 @@ import {
   type ProviderDaemonPersistentEventJournal,
 } from "./EventJournal.ts";
 import { ProviderRuntimeInventoryLocalLive } from "./ProviderRuntimeInventory.ts";
+import {
+  attachProviderDaemonRuntimeEventCursor,
+  isProviderDaemonQuarantineGap,
+  PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
+  PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
+} from "./ProviderDaemonRuntimeCursor.ts";
+import { readProviderRuntimeIngestionProgress } from "./ProviderRuntimeIngestionProgress.ts";
+import { RemoteProviderServiceLive } from "./RemoteProviderService.ts";
 
 const TEST_TOKEN = "provider-daemon-test-token-000000000000000000000000";
 
 const decodeProviderDaemonHealth = Schema.decodeUnknownSync(ProviderDaemonHealth);
 const decodeProviderDaemonLiveness = Schema.decodeUnknownSync(ProviderDaemonLiveness);
+const decodeProviderRuntimeEventJson = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ProviderRuntimeEvent),
+);
 const encodeProviderDaemonHealthJson = Schema.encodeSync(
   Schema.fromJsonString(ProviderDaemonHealth),
 );
@@ -133,6 +159,7 @@ const mockServerSettingsLayer = Layer.succeed(ServerSettingsService, {
   start: Effect.void,
   ready: Effect.void,
   getSettings: Effect.die("unexpected getSettings"),
+  readGrokApiCredentials: () => Effect.die("unexpected readGrokApiCredentials"),
   updateSettings: () => Effect.die("unexpected updateSettings"),
   streamChanges: Stream.empty,
 });
@@ -157,6 +184,67 @@ async function waitForStreamProgress(predicate: () => boolean): Promise<void> {
   throw new Error("timed out waiting for stream progress");
 }
 
+function journalRetryProbe() {
+  let signaled = false;
+  return {
+    wait: Effect.promise(() => waitForStreamProgress(() => signaled)),
+    layer: Logger.layer([
+      Logger.make(({ message }) => {
+        if (
+          String(message).startsWith("provider daemon journal write delayed; retrying in order")
+        ) {
+          signaled = true;
+        }
+      }),
+    ]),
+  };
+}
+
+const testEndpoint = (port: number) => ({
+  httpBaseUrl: `http://127.0.0.1:${port}`,
+  transport: "tcp" as const,
+  token: TEST_TOKEN,
+});
+
+function remoteProviderTestLayer(role: "providerDaemon" | "providerSupervisor", port: number) {
+  const config = Layer.effect(
+    ServerConfig,
+    Effect.map(Effect.service(ServerConfig), (base) => ({ ...base, [role]: testEndpoint(port) })),
+  ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "provider-tail-test-" })));
+  return RemoteProviderServiceLive.pipe(
+    Layer.provideMerge(config),
+    Layer.provideMerge(NodeServices.layer),
+    // Give each hop its own client even though both use the same service layer.
+    Layer.fresh,
+  );
+}
+
+function readSuspectedGapCount(): number {
+  return readProviderRuntimeIngestionProgress({
+    cursor: 0,
+    lag: 0,
+    newestEventAgeMs: null,
+  }).suspectedGapCount;
+}
+
+const backendIngestionTestLayer = ProviderRuntimeIngestionLive.pipe(
+  Layer.provide(
+    OrchestrationEngineLive.pipe(
+      Layer.provide(OrchestrationProjectionPipelineLive),
+      Layer.provide(OrchestrationEventStoreLive),
+      Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+    ),
+  ),
+  Layer.provide(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provide(RuntimeReceiptBusLive),
+  Layer.provide(
+    Layer.succeed(RepositoryIdentityResolver, {
+      resolve: () => Effect.die("unexpected repository resolution"),
+    }),
+  ),
+  Layer.provide(mockServerSettingsLayer),
+);
+
 describe("ProviderDaemonServer", () => {
   it("reports active functional RPC count and oldest age without external reads", () => {
     assert.deepEqual(providerDaemonActiveRpcLiveness(new Map(), 1_000), {
@@ -177,31 +265,48 @@ describe("ProviderDaemonServer", () => {
     );
   });
 
-  it("waits for drain and rejects close for a slow daemon event response", async () => {
+  it("waits for the frame callback even when the response never emits drain", async () => {
     class FakeSlowResponse extends EventEmitter {
       writes: string[] = [];
-      write(line: string): boolean {
+      completeWrite: ((error?: Error | null) => void) | undefined;
+      write(line: string, callback: (error?: Error | null) => void): boolean {
         this.writes.push(line);
+        this.completeWrite = callback;
         return false;
       }
     }
 
-    const draining = new FakeSlowResponse();
-    const drainPromise = writeProviderDaemonStreamLine(
-      draining as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+    const response = new FakeSlowResponse();
+    const result = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
       "record\n",
     );
     let settled = false;
-    void drainPromise.then(() => {
-      settled = true;
-    });
+    const observed = result.then(
+      () => {
+        settled = true;
+        return null;
+      },
+      (error: unknown) => error,
+    );
     await Promise.resolve();
     assert.isFalse(settled);
-    draining.emit("drain");
-    await drainPromise;
-    assert.deepEqual(draining.writes, ["record\n"]);
+    try {
+      response.completeWrite?.();
+      await Promise.resolve();
+      assert.isTrue(settled);
+      assert.deepEqual(response.writes, ["record\n"]);
+      assert.equal(response.listenerCount("drain"), 0);
+      assert.equal(response.listenerCount("close"), 0);
+      assert.equal(response.listenerCount("error"), 0);
+    } finally {
+      response.emit("close");
+      await observed;
+    }
+  });
 
-    const closing = new FakeSlowResponse();
+  it("rejects a pending daemon event write when the response closes", async () => {
+    const closing = Object.assign(new EventEmitter(), { write: () => false });
     const closePromise = writeProviderDaemonStreamLine(
       closing as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
       "record\n",
@@ -213,7 +318,48 @@ describe("ProviderDaemonServer", () => {
     closing.emit("close");
     const closeError = await closeResult;
     assert.instanceOf(closeError, Error);
-    assert.match(closeError.message, /closed before drain/u);
+    assert.match(closeError.message, /closed before the write completed/u);
+    assert.equal(closing.listenerCount("close"), 0);
+    assert.equal(closing.listenerCount("error"), 0);
+  });
+
+  it.each(["callback", "error", "throw"])("cleans up a failed daemon write (%s)", async (mode) => {
+    const cause = new Error("write failed");
+    const response = Object.assign(new EventEmitter(), {
+      write: (_line: string, callback: (error?: Error | null) => void) => {
+        if (mode === "throw") throw cause;
+        if (mode === "callback") callback(cause);
+        // A native callback error can also be followed by the same error
+        // event, before control returns to the promise consumer.
+        response.emit("error", cause);
+        return false;
+      },
+    });
+    const write = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+      "record\n",
+    );
+
+    await expect(write).rejects.toBe(cause);
+    expect(response.listenerCount("close")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+  });
+
+  it("does not write a frame to a response that is already closed", async () => {
+    const response = Object.assign(new EventEmitter(), {
+      closed: true,
+      write: () => {
+        throw new Error("unexpected write");
+      },
+    });
+    const write = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+      "record\n",
+    );
+
+    await expect(write).rejects.toThrow("closed before the write completed");
+    expect(response.listenerCount("close")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
   });
 
   it("filters replay/live overlap before it can overflow the finite live queue", async () => {
@@ -299,15 +445,20 @@ describe("ProviderDaemonServer", () => {
     ).toEqual(Array.from({ length: 305 }, (_, index) => index + 1));
     expect(cleanupCount).toBe(1);
     expect(liveListener).toBeNull();
+    expect(request.listenerCount("aborted")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+    expect(response.listenerCount("close")).toBe(0);
   });
 
-  it("cleans up the HTTP stream when replay-boundary acquisition fails", async () => {
+  it.each(["headers", "replay boundary"])("cleans up if %s fails", async (stage) => {
     class FakeRequest extends EventEmitter {}
     class FakeResponse extends EventEmitter {
       destroyed = false;
       writableEnded = false;
       readonly destroyCauses: unknown[] = [];
-      writeHead(): void {}
+      writeHead(): void {
+        if (stage === "headers") throw new Error("header write failed");
+      }
       write(): boolean {
         return true;
       }
@@ -332,11 +483,12 @@ describe("ProviderDaemonServer", () => {
       snapshot: Effect.die("unexpected snapshot"),
       startupMaintenance: Effect.void,
     } satisfies ProviderDaemonPersistentEventJournal;
+    const request = new FakeRequest();
     const response = new FakeResponse();
     let cleanupCount = 0;
 
     await handleProviderDaemonEventStream(
-      new FakeRequest() as unknown as Parameters<typeof handleProviderDaemonEventStream>[0],
+      request as unknown as Parameters<typeof handleProviderDaemonEventStream>[0],
       response as unknown as Parameters<typeof handleProviderDaemonEventStream>[1],
       journal,
       0,
@@ -350,6 +502,9 @@ describe("ProviderDaemonServer", () => {
     expect(response.destroyed).toBe(true);
     expect(response.destroyCauses).toHaveLength(1);
     expect(response.destroyCauses[0]).toBeInstanceOf(Error);
+    expect(request.listenerCount("aborted")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+    expect(response.listenerCount("close")).toBe(0);
   });
 
   it("unsubscribes when the response closes during replay-boundary acquisition", async () => {
@@ -439,16 +594,18 @@ describe("ProviderDaemonServer", () => {
       readonly cursors: number[] = [];
       readonly destroyCauses: unknown[] = [];
       gated = false;
+      completeWrite: ((error?: Error | null) => void) | undefined;
       writeHead(): void {}
-      write(line: string): boolean {
+      write(line: string, callback: (error?: Error | null) => void): boolean {
         this.cursors.push((JSON.parse(line) as ProviderDaemonEventRecord).cursor);
-        // While gated, report a full socket buffer and withhold `drain` so
-        // the writer stalls exactly like a slow backend consumer.
-        return !this.gated;
+        if (!this.gated) return true;
+        this.completeWrite = callback;
+        return false;
       }
       release(): void {
         this.gated = false;
-        this.emit("drain");
+        this.completeWrite?.();
+        this.completeWrite = undefined;
       }
       end(): void {
         this.writableEnded = true;
@@ -1175,12 +1332,275 @@ describe("ProviderDaemonServer", () => {
         );
 
         assert.isAtLeast(health.eventCursor, 1);
+        assert.isAbove(health.journalRetention?.rowLimit ?? 0, 0);
+        assert.isAbove(health.journalRetention?.byteLimit ?? 0, 0);
+        assert.isAbove(health.journalRetention?.retainedBytes ?? 0, 0);
         assert.equal(
           health.runtimeEvents?.recentTurnTimings[0]?.threadId,
           "thread-journal-resilience",
         );
         assert.equal(health.runtimeEvents?.recentTurnTimings[0]?.turnId, "turn-journal-resilience");
       }).pipe(Effect.scoped, Effect.provide(layer));
+    }),
+  );
+
+  it.effect("holds the head event during a transient SQLite append failure", () =>
+    Effect.gen(function* () {
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const observed: EventId[] = [];
+      const retry = journalRetryProbe();
+      const layer = makeProviderDaemonServerTestLayer({
+        ...mockProviderService,
+        streamEvents: Stream.fromEffectRepeat(Queue.take(queue)),
+      });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TEMP TRIGGER fail_head_append
+          BEFORE INSERT ON provider_daemon_events
+          WHEN json_extract(NEW.event_json, '$.eventId') = 'stream-event-1'
+          BEGIN
+            SELECT RAISE(FAIL, 'fixture append failure');
+          END
+        `;
+        yield* startProviderDaemonServerOnEphemeralPort({
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+          onRuntimeEventJournaled: (event) => observed.push(event.eventId),
+        });
+        yield* Queue.offerAll(queue, [makeDaemonRecord(1).event, makeDaemonRecord(2).event]);
+        yield* retry.wait;
+        assert.deepEqual(observed, []);
+        assert.deepEqual(yield* sql`SELECT cursor FROM provider_daemon_events`, []);
+
+        yield* sql`DROP TRIGGER fail_head_append`;
+        yield* TestClock.adjust("250 millis");
+        yield* Effect.promise(() => waitForStreamProgress(() => observed.length === 2));
+        assert.deepEqual(observed, [asEventId("stream-event-1"), asEventId("stream-event-2")]);
+        const rows = yield* sql`SELECT cursor FROM provider_daemon_events ORDER BY cursor`;
+        assert.lengthOf(rows, 2);
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
+    }),
+  );
+
+  it("checkpoints a quarantined supervisor tail through both event streams with no later events", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const supervisorPort = yield* startProviderDaemonServerOnEphemeralPort({
+          mode: "provider-supervisor",
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+        });
+        const [poison] = yield* sql<{ cursor: number }>`
+          INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+          VALUES ('provider-supervisor', '2026-08-27T00:00:00.000Z', '{"secret":"fixture-tail-private"')
+          RETURNING cursor
+        `;
+        const beforeGapCount = readSuspectedGapCount();
+
+        yield* Effect.gen(function* () {
+          const supervisor = testEndpoint(supervisorPort);
+          const daemonPort = yield* startProviderDaemonServerOnEphemeralPort({
+            token: TEST_TOKEN,
+            version: "0.0.0-test",
+            supervisorProcess: {
+              status: "spawned",
+              pid: process.pid,
+              httpBaseUrl: supervisor.httpBaseUrl,
+              transport: supervisor.transport,
+              markerPath: "unused-test-marker",
+              appVersion: "0.0.0-test",
+              protocolVersion: 1,
+              adoptedExistingProcess: false,
+              durationMs: 1,
+            },
+          });
+
+          yield* Effect.gen(function* () {
+            const ingestion = yield* ProviderRuntimeIngestionService;
+            yield* ingestion.start();
+
+            // Only the idle checkpoint writers can persist a single receipt.
+            const readCheckpoints = sql<{ projector: string; cursor: number }>`
+              SELECT projector, last_applied_sequence AS cursor
+              FROM projection_state
+              WHERE projector IN (
+                ${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR},
+                ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
+              )
+              ORDER BY projector
+            `;
+            const checkpoints = yield* Effect.promise(() =>
+              vi.waitFor(
+                async () => {
+                  const rows = await Effect.runPromise(readCheckpoints);
+                  expect(rows).toHaveLength(2);
+                  return rows;
+                },
+                { timeout: 4_000 },
+              ),
+            );
+            const rows = yield* sql<{ cursor: number; owner: string; eventJson: string }>`
+              SELECT cursor, owner_key AS owner, event_json AS "eventJson"
+              FROM provider_daemon_events
+              ORDER BY cursor
+            `;
+            const [source, forwarded] = rows;
+            expect(rows).toHaveLength(2);
+            expect(source?.owner).toBe("provider-supervisor");
+            expect(source?.cursor).toBe(poison?.cursor);
+            expect(forwarded?.owner).toBe("provider-daemon");
+            expect(forwarded?.eventJson).toBe(source?.eventJson);
+            expect(source?.eventJson).not.toContain("fixture-tail-private");
+            expect(
+              isProviderDaemonQuarantineGap(decodeProviderRuntimeEventJson(source?.eventJson)),
+            ).toBe(true);
+            expect(checkpoints).toEqual([
+              { projector: PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR, cursor: forwarded?.cursor },
+              { projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR, cursor: source?.cursor },
+            ]);
+            expect(readSuspectedGapCount()).toBe(beforeGapCount + 1);
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(
+              backendIngestionTestLayer.pipe(
+                Layer.provide(remoteProviderTestLayer("providerDaemon", daemonPort)),
+              ),
+            ),
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(remoteProviderTestLayer("providerSupervisor", supervisorPort)),
+        );
+      }).pipe(Effect.scoped, Effect.provide(providerDaemonServerTestLayer)),
+    );
+  });
+
+  it.effect("checkpoints durable supervisor coverage while a later daemon append waits", () =>
+    Effect.gen(function* () {
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const observed: EventId[] = [];
+      const retry = journalRetryProbe();
+      const layer = makeProviderDaemonServerTestLayer({
+        ...mockProviderService,
+        streamEvents: Stream.fromEffectRepeat(Queue.take(queue)),
+      });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TEMP TRIGGER fail_next_append
+          BEFORE INSERT ON provider_daemon_events
+          WHEN json_extract(NEW.event_json, '$.eventId') = 'stream-event-2'
+          BEGIN
+            SELECT RAISE(FAIL, 'fixture append failure');
+          END
+        `;
+        yield* startProviderDaemonServerOnEphemeralPort({
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+          supervisorProcess: {
+            status: "spawned",
+            pid: process.pid,
+            httpBaseUrl: "http://127.0.0.1:1",
+            transport: "tcp",
+            markerPath: "unused-test-marker",
+            appVersion: "0.0.0-test",
+            protocolVersion: 1,
+            adoptedExistingProcess: false,
+            durationMs: 1,
+          },
+          onRuntimeEventJournaled: (event) => observed.push(event.eventId),
+        });
+        yield* Queue.offerAll(queue, [
+          attachProviderDaemonRuntimeEventCursor(makeDaemonRecord(1).event, 101),
+          attachProviderDaemonRuntimeEventCursor(makeDaemonRecord(2).event, 102),
+        ]);
+        yield* retry.wait;
+        const readCheckpoint = sql<{ readonly cursor: number }>`
+          SELECT last_applied_sequence AS cursor
+          FROM projection_state
+          WHERE projector = ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
+        `;
+        assert.deepEqual(yield* readCheckpoint, []);
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 101);
+        assert.deepEqual(observed, [asEventId("stream-event-1")]);
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 1);
+
+        yield* sql`DROP TRIGGER fail_next_append`;
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 102);
+        assert.deepEqual(observed, [asEventId("stream-event-1"), asEventId("stream-event-2")]);
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 2);
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
+    }),
+  );
+
+  it.effect("retries the same supervisor checkpoint and flushes the remaining cursor", () =>
+    Effect.gen(function* () {
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const observed: EventId[] = [];
+      const retry = journalRetryProbe();
+      const layer = makeProviderDaemonServerTestLayer({
+        ...mockProviderService,
+        streamEvents: Stream.fromEffectRepeat(Queue.take(queue)),
+      });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TEMP TRIGGER fail_supervisor_checkpoint
+          BEFORE INSERT ON projection_state
+          WHEN NEW.projector = 'provider-supervisor-runtime-ingestion'
+            AND NEW.last_applied_sequence = 132
+          BEGIN
+            SELECT RAISE(FAIL, 'fixture checkpoint failure');
+          END
+        `;
+        yield* startProviderDaemonServerOnEphemeralPort({
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+          supervisorProcess: {
+            status: "spawned",
+            pid: process.pid,
+            httpBaseUrl: "http://127.0.0.1:1",
+            transport: "tcp",
+            markerPath: "unused-test-marker",
+            appVersion: "0.0.0-test",
+            protocolVersion: 1,
+            adoptedExistingProcess: false,
+            durationMs: 1,
+          },
+          onRuntimeEventJournaled: (event) => observed.push(event.eventId),
+        });
+        const source = Array.from({ length: 34 }, (_, index) =>
+          attachProviderDaemonRuntimeEventCursor(makeDaemonRecord(index + 1).event, index + 101),
+        );
+        yield* Queue.offerAll(queue, source);
+        yield* retry.wait;
+        assert.deepEqual(
+          observed,
+          source.slice(0, 31).map((event) => event.eventId),
+        );
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 32);
+
+        yield* sql`DROP TRIGGER fail_supervisor_checkpoint`;
+        yield* TestClock.adjust("250 millis");
+        yield* Effect.promise(() => waitForStreamProgress(() => observed.length === source.length));
+        const readCheckpoint = sql<{ readonly cursor: number }>`
+          SELECT last_applied_sequence AS cursor
+          FROM projection_state
+          WHERE projector = ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
+        `;
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 132);
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 134);
+        assert.deepEqual(
+          observed,
+          source.map((event) => event.eventId),
+        );
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 34);
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
     }),
   );
 });

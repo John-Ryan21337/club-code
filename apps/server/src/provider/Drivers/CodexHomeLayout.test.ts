@@ -114,6 +114,24 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           const actualFs = yield* Effect.promise(() =>
             vi.importActual<typeof NodeFsPromises>("node:fs/promises"),
           );
+          // Distinct Windows file IDs can round to the same JS number. Keep
+          // real filesystem operations and emulate only the two marker IDs.
+          const stat = vi.mocked(NodeFsPromises.stat);
+          const lstat = vi.mocked(NodeFsPromises.lstat);
+          stat.mockImplementation(async (file, options) => {
+            const result = await actualFs.stat(file, options);
+            if (file === sharedMarker) {
+              result.ino = options?.bigint ? 9007199254740992n : Number(9007199254740992n);
+            }
+            return result;
+          });
+          lstat.mockImplementation(async (file, options) => {
+            const result = await actualFs.lstat(file, options);
+            if (file === shadowMarker) {
+              result.ino = options?.bigint ? 9007199254740993n : Number(9007199254740993n);
+            }
+            return result;
+          });
           const link = vi.mocked(NodeFsPromises.link);
           const rename = vi.mocked(NodeFsPromises.rename);
           link.mockImplementation(async (source) => {
@@ -160,6 +178,8 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
               new Set(originalEntries),
             );
           } finally {
+            stat.mockReset();
+            lstat.mockReset();
             link.mockReset();
             rename.mockReset();
           }

@@ -19,6 +19,49 @@ export type CodexNativeCatalog = Pick<ServerProvider, "models"> & {
   readonly version: string;
 };
 
+export function codexRequestedReasoningEffort(
+  selection: ModelSelection | undefined,
+  instanceId: ProviderInstanceId,
+): string | undefined {
+  return selection?.instanceId === instanceId
+    ? getModelSelectionStringOptionValue(selection, "reasoningEffort")
+    : undefined;
+}
+
+export function isCodexCliDefaultReasoningEffort(effort: string): boolean {
+  return /^(?:cli[\s_-]*)?default$/i.test(effort);
+}
+
+/** Null selects the provider default when the catalog offers only CLI default aliases. */
+export function resolveCodexReasoningEffort(
+  requested: string | undefined,
+  model: string | undefined,
+  settings: Pick<CodexSettings, "ossMode">,
+  catalog: CodexModelCatalog | undefined,
+  preferredFallback: "high" | "low",
+): string | null | undefined {
+  if (requested !== "persistent") return requested;
+  if (settings.ossMode || !model) return undefined;
+
+  const entry = catalog?.models.find(({ slug, isCustom }) => slug === model && !isCustom);
+  const descriptor = entry?.capabilities?.optionDescriptors?.find(
+    (option) => option.id === "reasoningEffort" && option.type === "select",
+  );
+  if (descriptor?.type !== "select") return undefined;
+  if (descriptor.options.some(({ id }) => id === requested)) return requested;
+
+  const concreteChoices = descriptor.options.filter(
+    ({ id }) => !isCodexCliDefaultReasoningEffort(id),
+  );
+  if (descriptor.options.length > 0 && concreteChoices.length === 0) return null;
+  return (
+    concreteChoices.find(({ id }) => id === preferredFallback)?.id ??
+    concreteChoices.find(({ isDefault }) => isDefault)?.id ??
+    concreteChoices.find(({ id }) => id === descriptor.currentValue)?.id ??
+    concreteChoices[0]?.id
+  );
+}
+
 export function codexRequestedServiceTier(
   selection: ModelSelection | undefined,
   instanceId: ProviderInstanceId | undefined = selection?.instanceId,

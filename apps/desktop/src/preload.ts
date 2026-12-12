@@ -3,6 +3,13 @@ import { contextBridge, ipcRenderer } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
 
+let cachedLocalEnvironmentBootstrap: ReturnType<DesktopBridge["getLocalEnvironmentBootstrap"]> =
+  null;
+
+ipcRenderer.on(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL, () => {
+  cachedLocalEnvironmentBootstrap = null;
+});
+
 contextBridge.exposeInMainWorld("desktopBridge", {
   requestMicrophoneAccess: () => ipcRenderer.invoke(IpcChannels.REQUEST_MICROPHONE_ACCESS_CHANNEL),
   getAppBranding: () => {
@@ -13,11 +20,19 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return result as ReturnType<DesktopBridge["getAppBranding"]>;
   },
   getLocalEnvironmentBootstrap: () => {
+    if (cachedLocalEnvironmentBootstrap !== null) {
+      return cachedLocalEnvironmentBootstrap;
+    }
+
+    // An early read may predate backend configuration. Retry after a null.
     const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAP_CHANNEL);
     if (typeof result !== "object" || result === null) {
       return null;
     }
-    return result as ReturnType<DesktopBridge["getLocalEnvironmentBootstrap"]>;
+    cachedLocalEnvironmentBootstrap = result as ReturnType<
+      DesktopBridge["getLocalEnvironmentBootstrap"]
+    >;
+    return cachedLocalEnvironmentBootstrap;
   },
   getDebugEndpointState: () => ipcRenderer.invoke(IpcChannels.GET_DEBUG_ENDPOINT_STATE_CHANNEL),
   publishDebugSnapshot: (snapshot) =>

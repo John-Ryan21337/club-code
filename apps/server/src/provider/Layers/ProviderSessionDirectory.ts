@@ -101,7 +101,30 @@ const makeProviderSessionDirectory = Effect.gen(function* () {
       ),
     );
 
-  const upsert: ProviderSessionDirectoryShape["upsert"] = Effect.fn(function* (binding) {
+  const upsert: ProviderSessionDirectoryShape["upsert"] = Effect.fn(function* (binding, event) {
+    if (event !== undefined) {
+      if (!binding.threadId || binding.providerInstanceId === undefined) {
+        return yield* new ProviderValidationError({
+          operation: "ProviderSessionDirectory.upsert",
+          issue: "Terminal provider events require a thread and a provider instance.",
+        });
+      }
+      const applied = yield* repository
+        .updateForTerminalEvent({
+          threadId: binding.threadId,
+          providerName: binding.provider,
+          providerInstanceId: binding.providerInstanceId,
+          legacyProviderInstanceId: defaultInstanceIdForDriver(binding.provider),
+          status: binding.status ?? "running",
+          lastSeenAt: DateTime.formatIso(yield* DateTime.now),
+          ...(binding.resumeCursor !== undefined ? { resumeCursor: binding.resumeCursor } : {}),
+          runtimePayload: binding.runtimePayload,
+          eventTurnId: event.turnId ?? null,
+        })
+        .pipe(Effect.mapError(toPersistenceError("ProviderSessionDirectory.upsert:terminalEvent")));
+      return applied ? undefined : false;
+    }
+
     const existing = yield* repository
       .getByThreadId({ threadId: binding.threadId })
       .pipe(Effect.mapError(toPersistenceError("ProviderSessionDirectory.upsert:getByThreadId")));

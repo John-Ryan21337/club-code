@@ -4,7 +4,7 @@ import {
   PROVIDER_DAEMON_HEALTH_PATH,
   PROVIDER_DAEMON_RPC_PATH,
   ProviderDaemonAdapterCapabilities,
-  ProviderDaemonEventRecord,
+  type ProviderDaemonEventRecord,
   ProviderDaemonHealth,
   ProviderDaemonInstanceRoutingInfo,
   ProviderDaemonRpcEnvelope,
@@ -20,6 +20,7 @@ import {
 } from "@cafecode/shared/providerDaemonHttp";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import { addProviderBackendBridgeDiagnostics } from "@cafecode/shared/providerPipelineDiagnostics";
+import { ASSISTANT_COMPLETION_MAX_BYTES } from "@cafecode/shared/providerRuntimeEventCompaction";
 import * as crypto from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -29,6 +30,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import {
@@ -49,8 +51,12 @@ import {
   attachProviderDaemonRuntimeEventCursor,
   PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
   PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-  rewindProviderDaemonCursorForReplay,
 } from "./ProviderDaemonRuntimeCursor.ts";
+import {
+  makeProviderDaemonRecordReader,
+  PROVIDER_EVENT_FRAMING_QUERY,
+  PROVIDER_EVENT_FRAMING_VERSION,
+} from "./ProviderDaemonRecordFraming.ts";
 
 const decodeRpcEnvelopeJson = Schema.decodeUnknownSync(
   Schema.fromJsonString(ProviderDaemonRpcEnvelope),
@@ -58,9 +64,6 @@ const decodeRpcEnvelopeJson = Schema.decodeUnknownSync(
 const decodeHealthJson = Schema.decodeUnknownSync(Schema.fromJsonString(ProviderDaemonHealth));
 const decodeHealthCursorJson = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ eventCursor: ProviderDaemonHealth.fields.eventCursor })),
-);
-const decodeEventRecordJson = Schema.decodeUnknownSync(
-  Schema.fromJsonString(ProviderDaemonEventRecord),
 );
 const decodeAdapterCapabilities = Schema.decodeUnknownSync(ProviderDaemonAdapterCapabilities);
 const decodeInstanceRoutingInfo = Schema.decodeUnknownSync(ProviderDaemonInstanceRoutingInfo);
@@ -96,7 +99,6 @@ const PROMPT_ROUTING_READ_RPC_METHODS = new Set<ProviderDaemonRpcRequest["method
   "getCapabilities",
   "getInstanceInfo",
 ]);
-const PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS = 1_000;
 const PROVIDER_DAEMON_EVENT_IDLE_INTERVAL_MS = 30_000;
 const PROVIDER_DAEMON_EVENT_HEALTH_DEADLINE_MS = 5_000;
 // Session materialization can legitimately exceed the transport's 30-second
@@ -276,16 +278,24 @@ export async function readEventStream(
   daemonConfig: ProviderDaemonClientConfig,
   options: {
     readonly readAcceptedCursor: () => number;
-    readonly onRecord: (record: typeof ProviderDaemonEventRecord.Type) => Promise<void>;
+    readonly onRecord: (record: ProviderDaemonEventRecord) => Promise<void>;
     readonly signal: AbortSignal;
     readonly idleIntervalMs?: number;
   },
 ): Promise<void> {
   const url = providerDaemonUrl(daemonConfig, PROVIDER_DAEMON_EVENTS_PATH);
-  url.searchParams.set("after", String(Math.max(0, Math.trunc(options.readAcceptedCursor()))));
+  const afterCursor = Math.max(0, Math.trunc(options.readAcceptedCursor()));
+  const reader = makeProviderDaemonRecordReader(afterCursor);
+  url.searchParams.set("after", String(afterCursor));
+  url.searchParams.set(PROVIDER_EVENT_FRAMING_QUERY, PROVIDER_EVENT_FRAMING_VERSION);
   await streamProviderDaemonNdjson(daemonConfig, `${url.pathname}${url.search}`, {
     signal: options.signal,
-    onLine: async (line) => options.onRecord(decodeEventRecordJson(line)),
+    onLine: async (line, terminated) => {
+      const record = reader.read(line, terminated);
+      if (record === undefined) return false;
+      await options.onRecord(record);
+    },
+    onEnd: reader.finish,
     ...(options.idleIntervalMs === undefined
       ? {}
       : {
@@ -332,17 +342,6 @@ async function readRemoteHealth(
   return decodeHealthJson(response.body);
 }
 
-function isProviderDaemonQuarantineGap(event: ProviderRuntimeEvent): boolean {
-  if (event.type !== "runtime.warning") return false;
-  const detail = event.payload.detail;
-  return (
-    detail !== null &&
-    typeof detail === "object" &&
-    "category" in detail &&
-    detail.category === "provider-daemon-quarantine-gap"
-  );
-}
-
 export function remoteProviderCursorProjectorForConfig(config: {
   readonly providerDaemon?: unknown;
   readonly providerSupervisor?: unknown;
@@ -351,6 +350,24 @@ export function remoteProviderCursorProjectorForConfig(config: {
     ? PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR
     : PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR;
 }
+
+// Once checkpointed, individual message coverage can be garbage-collected.
+// Only an absent row means zero. A failed read must leave the bridge waiting.
+export const readInitialProviderCursor = <E>(
+  read: Effect.Effect<Option.Option<{ readonly lastAppliedSequence: number }>, E>,
+) =>
+  read.pipe(
+    Effect.tapError(() => Effect.logWarning("provider daemon checkpoint unavailable, retrying")),
+    Effect.retry({ schedule: Schedule.spaced("1 second") }),
+    Effect.orDie,
+    Effect.map(
+      Option.match({
+        onNone: () => 0,
+        onSome: (state: { readonly lastAppliedSequence: number }) =>
+          Math.max(0, Math.trunc(state.lastAppliedSequence)),
+      }),
+    ),
+  );
 
 /** Attach the durable consumer before opening remote replay. Merely having a
  * usage/settings observer on the hot PubSub does not mean canonical ingestion
@@ -381,91 +398,32 @@ const makeRemoteProviderService = Effect.gen(function* () {
   }
   const remoteCursorProjector = remoteProviderCursorProjectorForConfig(config);
 
-  // Canonical events are bounded to 256 KiB before this bridge. Capping by the
-  // stricter of count and byte-derived capacity gives the daemon HTTP reader a
-  // real backpressure point without relying on average event size.
+  // Budget the maximum authoritative completion size for every queued slot so
+  // a burst of large finals cannot exceed the bridge's existing byte budget.
   const bridgeQueueCapacity = Math.max(
     1,
     Math.min(
       PROVIDER_PIPELINE_POLICY.bridgeQueueMaxRecords,
-      Math.floor(
-        PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes /
-          PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes,
-      ),
+      Math.floor(PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes / ASSISTANT_COMPLETION_MAX_BYTES),
     ),
   );
   const bridge = yield* makeRemoteProviderEventBridge(bridgeQueueCapacity);
   const publishContext = yield* Effect.context<never>();
   const publishRuntimeEvent = Effect.runPromiseWith(publishContext);
-  const initialProjectionState = yield* projectionStateRepository
-    .getByProjector({ projector: remoteCursorProjector })
-    .pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("provider daemon event cursor read failed", {
-          projector: remoteCursorProjector,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(Option.none())),
-      ),
-    );
-  let eventCursor = Option.match(initialProjectionState, {
-    onNone: () => 0,
-    onSome: (state) =>
-      rewindProviderDaemonCursorForReplay(
-        state.lastAppliedSequence,
-        PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-      ),
-  });
-
-  if (
-    Option.isNone(initialProjectionState) &&
-    remoteCursorProjector === PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR
-  ) {
-    eventCursor = yield* Effect.tryPromise({
-      try: async () => {
-        const health = await readRemoteHealth(daemonConfig);
-        // A newly-upgraded daemon has no dedicated daemon->supervisor cursor yet.
-        // If the supervisor is idle, start near its live tail rather than replaying
-        // every retained historical event into the daemon again. If sessions are
-        // active, prefer correctness and replay from zero because events may have
-        // arrived while the daemon was down.
-        if (health.activeSessionCount > 0) {
-          return 0;
-        }
-        return rewindProviderDaemonCursorForReplay(
-          health.eventCursor,
-          PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-        );
-      },
-      catch: (cause) => toRemoteRequestError("health", cause),
-    }).pipe(
-      Effect.tap((cursor) =>
-        cursor > 0
-          ? Effect.logInfo("provider supervisor event stream bootstrapping near idle tail", {
-              projector: remoteCursorProjector,
-              afterCursor: cursor,
-              replayOverlapEvents: PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-            })
-          : Effect.void,
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("provider supervisor event cursor bootstrap failed", {
-          projector: remoteCursorProjector,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(0)),
-      ),
-    );
-  }
-
-  if (eventCursor > 0) {
-    yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
-      projector: remoteCursorProjector,
-      afterCursor: eventCursor,
-      replayOverlapEvents: PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-    });
-  }
-
   yield* Effect.gen(function* () {
     yield* bridge.awaitCanonicalConsumer;
+    let eventCursor = yield* readInitialProviderCursor(
+      projectionStateRepository.getByProjector({ projector: remoteCursorProjector }),
+    );
+    // An idle supervisor may just have completed a turn while the daemon
+    // was away. Only an acknowledged durable checkpoint can skip its records.
+    if (eventCursor > 0) {
+      yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
+        projector: remoteCursorProjector,
+        afterCursor: eventCursor,
+      });
+    }
+
     while (true) {
       yield* Effect.tryPromise({
         try: (signal) =>
@@ -476,26 +434,9 @@ const makeRemoteProviderService = Effect.gen(function* () {
               ? {}
               : { idleIntervalMs: PROVIDER_DAEMON_EVENT_IDLE_INTERVAL_MS }),
             onRecord: async (record) => {
-              if (isProviderDaemonQuarantineGap(record.event)) {
-                // The daemon made a durable payload-free forward-progress
-                // decision. Re-read live session inventory before advancing the
-                // bridge cursor so the backend does not infer session truth from
-                // the missing incompatible event.
-                await publishRuntimeEvent(
-                  rpc(daemonConfig, { method: "listSessions", payload: {} }).pipe(
-                    Effect.tap((sessions) =>
-                      Effect.logWarning("provider daemon event quarantine gap reconciled", {
-                        cursor: record.cursor,
-                        activeSessionCount: sessions.length,
-                      }),
-                    ),
-                    Effect.catch(() => Effect.void),
-                  ),
-                  { signal },
-                );
-                eventCursor = Math.max(eventCursor, record.cursor);
-                return;
-              }
+              // A quarantine receipt is itself an ordered, payload-free journal
+              // record. Forward it across both hops, even when it is the tail.
+              // Only the canonical consumer may acknowledge it.
               await publishRuntimeEvent(
                 bridge.publish(attachProviderDaemonRuntimeEventCursor(record.event, record.cursor)),
                 { signal },
@@ -524,6 +465,7 @@ const makeRemoteProviderService = Effect.gen(function* () {
   );
 
   const service: ProviderServiceShape = {
+    persistentRuntimeJournal: true,
     grantAgentBrowser: (input) =>
       rpc(daemonConfig, { method: "agentBrowserGrant", payload: input }),
     revokeAgentBrowser: (input) =>

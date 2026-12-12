@@ -3,10 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { OpenCodeRuntimeLive } from "../provider/opencodeRuntime.ts";
+import { ProviderJournalBackpressure } from "../provider/providerRuntimeOutputSampling.ts";
 import { ProviderAdapterRegistryLive } from "../provider/Layers/ProviderAdapterRegistry.ts";
 import { ProviderEventLoggersLive } from "../provider/Layers/ProviderEventLoggers.ts";
 import { ProviderInstanceRegistryHydrationLive } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
-import { ProviderServiceLive } from "../provider/Layers/ProviderService.ts";
+import { makeProviderServiceLive } from "../provider/Layers/ProviderService.ts";
 import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "../persistence/Layers/ProviderSessionRuntime.ts";
 import { ProviderSupervisorRegistryLive } from "../providerSupervisor/ProviderSupervisorRegistry.ts";
@@ -27,9 +28,10 @@ const ProviderSessionDirectoryLayerLive = ProviderSessionDirectoryLive.pipe(
 
 const ProviderAdapterRegistryLayerLive = ProviderAdapterRegistryLive.pipe(
   Layer.provideMerge(ProviderInstanceRegistryHydrationLive),
+  Layer.provide(Layer.succeed(ProviderJournalBackpressure, true)),
 );
 
-const ProviderServiceLayerLive = ProviderServiceLive.pipe(
+const ProviderServiceLayerLive = makeProviderServiceLive({ boundedJournalHandoff: true }).pipe(
   Layer.provide(ProviderAdapterRegistryLayerLive),
   Layer.provideMerge(ProviderSessionDirectoryLayerLive),
 );

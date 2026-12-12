@@ -49,6 +49,7 @@ export const ProjectionTurn = Schema.Struct({
   checkpointStatus: Schema.NullOr(OrchestrationCheckpointStatus),
   checkpointFiles: Schema.Array(OrchestrationCheckpointFile),
   checkpointCompletedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  terminalReconciled: Schema.optional(Schema.Literals([0, 1])),
 });
 export type ProjectionTurn = typeof ProjectionTurn.Type;
 
@@ -68,6 +69,7 @@ export const ProjectionTurnById = Schema.Struct({
   checkpointStatus: Schema.NullOr(OrchestrationCheckpointStatus),
   checkpointFiles: Schema.Array(OrchestrationCheckpointFile),
   checkpointCompletedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  terminalReconciled: Schema.optional(Schema.Literals([0, 1])),
 });
 export type ProjectionTurnById = typeof ProjectionTurnById.Type;
 

@@ -2,7 +2,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { ProviderDriverKind } from "./providerInstance.ts";
+import {
+  ACP_CHAT_PROVIDER_LABELS,
+  GROK_API_DRIVER_KIND,
+  GROK_API_LABEL,
+  ProviderDriverKind,
+} from "./providerInstance.ts";
 
 export const ProviderOptionDescriptorType = Schema.Literals(["select", "boolean"]);
 export type ProviderOptionDescriptorType = typeof ProviderOptionDescriptorType.Type;
@@ -234,4 +239,7 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
   [CODEX_DRIVER_KIND]: "Codex",
   [CLAUDE_DRIVER_KIND]: "Claude",
   [OPENCODE_DRIVER_KIND]: "OpenCode",
+  [ProviderDriverKind.make("gemini")]: ACP_CHAT_PROVIDER_LABELS.gemini,
+  [GROK_API_DRIVER_KIND]: GROK_API_LABEL,
+  [ProviderDriverKind.make("axiom")]: ACP_CHAT_PROVIDER_LABELS.axiom,
 };

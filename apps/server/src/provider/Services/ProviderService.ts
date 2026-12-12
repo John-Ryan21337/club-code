@@ -63,6 +63,8 @@ export interface ProviderThreadReadResult {
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
+  /** This remote bridge supports ordered, durable replay and quarantine receipts. */
+  readonly persistentRuntimeJournal?: boolean;
   readonly codexExperimental?: (
     input: CodexExperimentalInput,
   ) => Effect.Effect<CodexExperimentalResult, ProviderServiceError>;

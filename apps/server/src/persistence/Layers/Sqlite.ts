@@ -60,10 +60,8 @@ export const makeSqlitePersistenceLive = Effect.fn("makeSqlitePersistenceLive")(
 
 export const SqlitePersistenceMemory = Layer.provideMerge(
   setup,
-  makeRuntimeSqliteLayer({
-    filename: ":memory:",
+  NodeSqliteClient.layerMemory({
     busyTimeoutMs: SQLITE_BUSY_TIMEOUT_MS,
-    disableWAL: true,
   }),
 );
 

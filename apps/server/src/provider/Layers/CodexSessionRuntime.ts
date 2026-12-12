@@ -61,6 +61,13 @@ import { applyStderrWarningBudget, makeStderrWarningBudgetState } from "../stder
 
 import { buildCodexInitializeParams } from "./CodexProvider.ts";
 import { CODEX_LMSTUDIO_ROOT_ARGS } from "../codexLmStudioLaunch.ts";
+import {
+  CODEX_USAGE_ACCOUNTING_METHOD,
+  codexChildUsageMetadata,
+  makeCodexChildUsageAccounting,
+  makeCodexPrimaryUsageAccounting,
+} from "../codexChildUsageAccounting.ts";
+import { CodexResponseGenerationTracker } from "../codexResponseGeneration.ts";
 import { rewindCodexThreadWithClient } from "./CodexThreadRewind.ts";
 import type { ProviderAdapterRewindOutcomeUnknownError } from "../Errors.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
@@ -428,7 +435,11 @@ export function buildCodexAppServerArgs(
   ];
 }
 
+// Null explicitly leaves reasoning effort to the native provider.
+type CodexReasoningEffortOverride = EffectCodexSchema.V2TurnStartParams__ReasoningEffort | null;
+
 export interface CodexSessionRuntimeOptions {
+  readonly boundedHandoff?: boolean;
   readonly customInstructions?: string | undefined;
   readonly modelProvider?: CodexModelProvider;
   readonly threadId: ThreadId;
@@ -444,7 +455,7 @@ export interface CodexSessionRuntimeOptions {
   readonly codexSubagentThreadLimit?: number | undefined;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly resumeCursor?: CodexResumeCursor;
   // Per-provider-instance override for `model_auto_compact_token_limit`.
@@ -465,7 +476,7 @@ export interface CodexSessionRuntimeSendTurnInput {
   }>;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly interactionMode?: ProviderInteractionMode;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
 }
@@ -504,7 +515,10 @@ export interface CodexSessionRuntimeShape {
   readonly steerTurn: (
     input: CodexSessionRuntimeSteerTurnInput,
   ) => Effect.Effect<ProviderTurnSteerResult, CodexSessionRuntimeError>;
-  readonly interruptTurn: (turnId?: TurnId) => Effect.Effect<void, CodexSessionRuntimeError>;
+  readonly interruptTurn: (
+    turnId: TurnId | undefined,
+    ownsSession: () => boolean,
+  ) => Effect.Effect<(() => boolean) | undefined, CodexSessionRuntimeError>;
   readonly getGoal: Effect.Effect<ProviderThreadGoal | null, CodexSessionRuntimeError>;
   readonly setGoal: (
     input: Omit<ProviderThreadGoalSetInput, "threadId">,
@@ -668,6 +682,7 @@ export type CodexServerNotification = {
   readonly method: string;
   readonly params: unknown;
   readonly emittedAtMs?: number;
+  readonly receivedMonotonicMs?: number;
 };
 
 export type CodexCompletedAgentMessageLedger = ReadonlyMap<string, true>;
@@ -730,11 +745,13 @@ function makeCodexServerNotification(
   method: string,
   params: unknown,
   emittedAtMs?: number,
+  receivedMonotonicMs?: number,
 ): CodexServerNotification {
   return {
     method,
     params,
     ...(emittedAtMs !== undefined ? { emittedAtMs } : {}),
+    ...(receivedMonotonicMs !== undefined ? { receivedMonotonicMs } : {}),
   };
 }
 
@@ -1011,7 +1028,7 @@ function buildThreadStartParams(input: {
   readonly runtimeMode: RuntimeMode;
   readonly model: string | undefined;
   readonly serviceTier: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly modelContextWindow?: number | undefined;
   readonly autoCompactTokenLimit?: number | undefined;
@@ -1107,7 +1124,7 @@ function runtimeModeToTurnSandboxPolicy(
 function buildCodexCollaborationMode(input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly effort: CodexReasoningEffortOverride | undefined;
 }): EffectCodexSchema.V2TurnStartParams__CollaborationMode | undefined {
   if (input.interactionMode === undefined) {
     return undefined;
@@ -1123,7 +1140,7 @@ function buildCodexCollaborationMode(input: {
     mode,
     settings: {
       model,
-      reasoning_effort: input.effort ?? "medium",
+      reasoning_effort: input.effort === undefined ? "medium" : input.effort,
       developer_instructions:
         mode === "plan"
           ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
@@ -1143,7 +1160,7 @@ export function buildTurnStartParams(input: {
   }>;
   readonly model?: string;
   readonly serviceTier?: CodexServiceTier;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly interactionMode?: ProviderInteractionMode;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
 }): Effect.Effect<
@@ -1165,7 +1182,7 @@ export function buildTurnStartParams(input: {
   const collaborationMode = buildCodexCollaborationMode({
     ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
     ...(input.model ? { model: input.model } : {}),
-    ...(input.effort ? { effort: input.effort } : {}),
+    effort: input.effort,
   });
   const runtimeWorkspaceRoots = input.cwd
     ? buildRuntimeWorkspaceRoots({
@@ -1828,7 +1845,7 @@ export const openCodexThread = (input: {
   readonly cwd: string;
   readonly requestedModel: string | undefined;
   readonly serviceTier: CodexServiceTier | undefined;
-  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
+  readonly effort?: CodexReasoningEffortOverride | undefined;
   readonly resumeThreadId: string | undefined;
   readonly additionalDirectories?: ReadonlyArray<string> | undefined;
   readonly modelContextWindow?: number | undefined;
@@ -2378,8 +2395,7 @@ export function readCodexExpectedActiveTurnMismatchActualTurnId(
 
   // Upstream Codex app-server currently formats `turn/steer` mismatches with
   // backticks and `turn/interrupt` mismatches without them. Treat both as the
-  // same active-turn reconciliation signal so Cafe can retry against the
-  // app-server-reported turn instead of surfacing a recoverable stale projection.
+  // same diagnostic signal. A reported ID does not authorize a new target.
   const unquoted = /^expected active turn id \S+ but found (\S+)$/.exec(message);
   const actualTurnId = unquoted?.[1]?.trim();
   return actualTurnId && actualTurnId.length > 0 ? TurnId.make(actualTurnId) : undefined;
@@ -2387,10 +2403,6 @@ export function readCodexExpectedActiveTurnMismatchActualTurnId(
 
 export const readCodexSteerExpectedTurnMismatchActualTurnId =
   readCodexExpectedActiveTurnMismatchActualTurnId;
-
-function isCodexSteerExpectedTurnMismatch(error: unknown): boolean {
-  return readCodexExpectedActiveTurnMismatchActualTurnId(error) !== undefined;
-}
 
 function isCodexNoActiveTurnToSteerError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -2952,12 +2964,20 @@ export const makeCodexSessionRuntime = (
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const runtimeScope = yield* Scope.Scope;
-    const events = yield* Queue.unbounded<ProviderEvent>();
+    const events = options.boundedHandoff
+      ? yield* Queue.bounded<ProviderEvent, Cause.Done>(8)
+      : yield* Queue.unbounded<ProviderEvent, Cause.Done>();
+    const closedEvent = yield* Deferred.make<ProviderEvent>();
     const completedAgentMessagesRef = yield* Ref.make<CodexCompletedAgentMessageLedger>(new Map());
     const pendingApprovalsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingApproval>());
     const approvalCorrelationsRef = yield* Ref.make(new Map<string, ApprovalCorrelation>());
     const pendingUserInputsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingUserInput>());
     const collabReceiverTurnsRef = yield* Ref.make(new Map<string, TurnId>());
+    const childUsageAccounting = makeCodexChildUsageAccounting();
+    const primaryUsageAccounting = makeCodexPrimaryUsageAccounting();
+    const responseGenerationTracker = new CodexResponseGenerationTracker();
+    let usageProviderThreadId: string | undefined;
+    let usageRewoundAtMs = -Infinity;
     const childConversationLivenessRef = yield* Ref.make(
       new Map<string, CodexChildConversationLiveness>(),
     );
@@ -3039,6 +3059,7 @@ export const makeCodexSessionRuntime = (
       // This runtime continuously drains raw notifications into its scoped
       // event pipeline. A sliding queue can drop words during a provider burst.
       losslessNotifications: true,
+      ...(options.boundedHandoff ? { notificationQueueCapacity: 2 } : {}),
       logger: (event) =>
         Effect.logWarning("codex.app-server.protocol.diagnostic", {
           threadId: options.threadId,
@@ -3052,9 +3073,12 @@ export const makeCodexSessionRuntime = (
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
     );
-    const serverNotifications = yield* Queue.unbounded<CodexServerNotification>();
-    const realtimeNotifications =
-      yield* Queue.unbounded<CodexProtocol.CodexAppServerIncomingNotification>();
+    const serverNotifications = options.boundedHandoff
+      ? yield* Queue.bounded<CodexServerNotification, Cause.Done>(2)
+      : yield* Queue.unbounded<CodexServerNotification, Cause.Done>();
+    const realtimeNotifications = options.boundedHandoff
+      ? yield* Queue.bounded<CodexProtocol.CodexAppServerIncomingNotification>(16)
+      : yield* Queue.unbounded<CodexProtocol.CodexAppServerIncomingNotification>();
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const observeNotification = (notification: CodexServerNotification) =>
       Clock.currentTimeMillis.pipe(
@@ -3092,6 +3116,14 @@ export const makeCodexSessionRuntime = (
       updatedAt: sessionCreatedAt,
     } satisfies ProviderSession;
     const sessionRef = yield* Ref.make<ProviderSession>(initialSession);
+    let latestStartedTurnId: TurnId | undefined;
+    let turnStartGeneration = 0;
+    const observeTurnStart = (turnId: TurnId) => {
+      if (latestStartedTurnId !== turnId) {
+        latestStartedTurnId = turnId;
+        turnStartGeneration += 1;
+      }
+    };
     const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
 
     const emitEvent = (
@@ -4122,9 +4154,14 @@ export const makeCodexSessionRuntime = (
                   Option.match({
                     onNone: () => ({ providerThreadId, state: undefined }),
                     onSome: (response) => {
+                      if (response.thread.id !== providerThreadId) {
+                        return { providerThreadId, state: undefined };
+                      }
                       const status = readCodexSnapshotThreadStatusType(response.thread.status);
+                      const usageMetadata = codexChildUsageMetadata(response.thread);
                       return {
                         providerThreadId,
+                        ...(usageMetadata ? { usageMetadata } : {}),
                         state:
                           status === "active"
                             ? ("active" as const)
@@ -4160,6 +4197,15 @@ export const makeCodexSessionRuntime = (
         yield* aggregateLifecycleSemaphore.withPermits(1)(
           Effect.gen(function* () {
             const currentRoutes = yield* Ref.get(collabReceiverTurnsRef);
+            for (const result of results) {
+              if (
+                "usageMetadata" in result &&
+                result.usageMetadata &&
+                currentRoutes.get(result.providerThreadId) === turnId
+              ) {
+                childUsageAccounting.observeMetadata(result.usageMetadata, usageProviderThreadId);
+              }
+            }
             yield* Ref.update(childConversationLivenessRef, (current) => {
               const next = new Map(current);
               for (const result of results) {
@@ -4532,6 +4578,11 @@ export const makeCodexSessionRuntime = (
         const payload = notification.params;
         const route = readCodexNotificationRouteFields(notification);
         const rootProviderThreadId = yield* currentSessionProviderThreadId;
+        const sourceThreadId = readNotificationThreadId(notification);
+        const isRootNotification =
+          rootProviderThreadId !== undefined && rootProviderThreadId === sourceThreadId;
+        const isUsageRoot = isRootNotification && usageProviderThreadId === rootProviderThreadId;
+        const receivedMonotonicMs = notification.receivedMonotonicMs ?? -Infinity;
         if (!shouldForwardCodexRootGoalNotification(notification, rootProviderThreadId)) {
           return;
         }
@@ -4559,7 +4610,7 @@ export const makeCodexSessionRuntime = (
         );
 
         const observedAt = observation.observedAt;
-        yield* aggregateLifecycleSemaphore.withPermits(1)(
+        const accounting = yield* aggregateLifecycleSemaphore.withPermits(1)(
           Effect.gen(function* () {
             yield* Ref.set(collabReceiverTurnsRef, collabReceiverTurns);
             yield* Ref.update(childConversationLivenessRef, (current) =>
@@ -4570,8 +4621,42 @@ export const makeCodexSessionRuntime = (
                 observedAt,
               ),
             );
+            if (isUsageRoot && receivedMonotonicMs > usageRewoundAtMs) {
+              return primaryUsageAccounting.observe(notification.method, payload);
+            }
+            return childUsageAccounting.observe({
+              rootId: usageProviderThreadId,
+              routes: collabReceiverTurns,
+              method: notification.method,
+              payload,
+            });
           }),
         );
+
+        const responseGenerationMs =
+          isUsageRoot && receivedMonotonicMs > usageRewoundAtMs
+            ? responseGenerationTracker.observe(
+                {
+                  method: notification.method,
+                  params: payload,
+                  turnId: route.turnId ?? readNotificationTurnId(notification),
+                },
+                receivedMonotonicMs,
+              )
+            : undefined;
+        if (accounting) {
+          const usageTurnId = childRoute?.parentTurnId ?? readNotificationTurnId(notification);
+          yield* emitEvent(
+            {
+              kind: "notification",
+              threadId: options.threadId,
+              method: CODEX_USAGE_ACCOUNTING_METHOD,
+              ...(usageTurnId ? { turnId: usageTurnId } : {}),
+              payload: accounting,
+            },
+            observedAt,
+          );
+        }
 
         const aggregateCompletionDeferred =
           childRoute === undefined && notification.method === "turn/completed"
@@ -4597,7 +4682,11 @@ export const makeCodexSessionRuntime = (
           yield* recoverAggregateTurnFromLiveChildWork(notification, childRoute.parentTurnId);
           yield* finalizeAggregateCompletionIfIdle(childRoute.parentTurnId);
         }
-        if (childRoute?.suppressLifecycle) {
+        if (
+          childRoute?.suppressLifecycle ||
+          (notification.method === "thread/tokenUsage/updated" &&
+            (!isRootNotification || receivedMonotonicMs <= usageRewoundAtMs))
+        ) {
           return;
         }
         yield* markTurnStartNotification(notification, routedTurnId, observedAt);
@@ -4640,6 +4729,14 @@ export const makeCodexSessionRuntime = (
             ...(itemId ? { itemId } : {}),
             ...(requestId ? { requestId } : {}),
             ...(requestKind ? { requestKind } : {}),
+            ...(responseGenerationMs !== undefined ? { responseGenerationMs } : {}),
+            ...(childRoute &&
+            sourceThreadId &&
+            sourceThreadId.length <= 256 &&
+            notification.method === "item/completed" &&
+            readNotificationItemType(notification) === "agentMessage"
+              ? { childProviderThreadId: sourceThreadId }
+              : {}),
             ...(notification.method === "item/agentMessage/delta"
               ? { textDelta: readNotificationParamString(notification, "delta") ?? "" }
               : {}),
@@ -4651,7 +4748,10 @@ export const makeCodexSessionRuntime = (
 
     const handleRawNotification = (notification: CodexServerNotification) =>
       Effect.gen(function* () {
-        if (isCodexPrivateAccountNotification(notification.method)) {
+        if (
+          isCodexPrivateAccountNotification(notification.method) ||
+          notification.method === CODEX_USAGE_ACCOUNTING_METHOD
+        ) {
           return;
         }
         const observation = yield* observeNotification(notification);
@@ -4710,9 +4810,11 @@ export const makeCodexSessionRuntime = (
           if (providerThreadId && payload.threadId !== providerThreadId) {
             return Effect.void;
           }
+          const turnId = TurnId.make(payload.turn.id);
+          observeTurnStart(turnId);
           return updateSession(sessionRef, {
             status: "running",
-            activeTurnId: TurnId.make(payload.turn.id),
+            activeTurnId: turnId,
           });
         }),
       ),
@@ -4901,6 +5003,7 @@ export const makeCodexSessionRuntime = (
       Effect.fail(CodexErrors.CodexAppServerRequestError.methodNotFound(method)),
     );
 
+    const chatNotificationsFinished = yield* Deferred.make<void>();
     yield* client.raw.notifications.pipe(
       // Voice signaling, lease keys, transcripts, audio, and provider errors
       // stay transient. Errors and arbitrary realtime items can contain SDP.
@@ -4915,6 +5018,7 @@ export const makeCodexSessionRuntime = (
                 notification.method,
                 notification.params,
                 notification.emittedAtMs,
+                performance.now(),
               ),
             ).pipe(Effect.asVoid),
       ),
@@ -4925,10 +5029,14 @@ export const makeCodexSessionRuntime = (
           cause: Cause.pretty(cause),
         }),
       ),
+      Effect.ensuring(options.boundedHandoff ? Queue.end(serverNotifications) : Effect.void),
       Effect.forkIn(runtimeScope),
     );
 
-    yield* Stream.fromQueue(serverNotifications).pipe(
+    const chatNotifications = options.boundedHandoff
+      ? Stream.fromEffectRepeat(Queue.take(serverNotifications))
+      : Stream.fromQueue(serverNotifications);
+    yield* chatNotifications.pipe(
       Stream.runForEach((notification) =>
         handleRawNotification(notification).pipe(
           Effect.catchCause((cause) =>
@@ -4954,6 +5062,7 @@ export const makeCodexSessionRuntime = (
           ),
         ),
       ),
+      Effect.ensuring(Deferred.succeed(chatNotificationsFinished, undefined)),
       Effect.forkIn(runtimeScope),
     );
 
@@ -5023,7 +5132,10 @@ export const makeCodexSessionRuntime = (
 
     yield* child.exitCode.pipe(
       Effect.flatMap((exitCode) =>
-        Ref.get(closedRef).pipe(
+        // Native exit can arrive before buffered stdout. Retiring the session
+        // first would interrupt the reader and discard its protected tail.
+        (options.boundedHandoff ? Deferred.await(chatNotificationsFinished) : Effect.void).pipe(
+          Effect.andThen(Ref.get(closedRef)),
           Effect.flatMap((closed) => {
             if (closed) {
               return Effect.void;
@@ -5098,6 +5210,11 @@ export const makeCodexSessionRuntime = (
       const activeSnapshotTurnId = activeSnapshotTurn
         ? TurnId.make(activeSnapshotTurn.id)
         : undefined;
+      const freshUsage =
+        !readResumeCursorThreadId(options.resumeCursor) && !opened.thread.forkedFromId;
+      usageProviderThreadId = providerThreadId;
+      primaryUsageAccounting.bind(providerThreadId, opened.model, freshUsage, activeSnapshotTurnId);
+      responseGenerationTracker.reset(freshUsage, activeSnapshotTurnId);
       const openedThreadStatusType = readCodexSnapshotThreadStatusType(opened.thread.status);
       const session = {
         ...(yield* Ref.get(sessionRef)),
@@ -5143,6 +5260,19 @@ export const makeCodexSessionRuntime = (
       return session;
     });
 
+    // A delayed error can itself be stale. Leave active-turn ownership to
+    // native lifecycle events and never retry an action against a different ID.
+    const logTurnMismatch =
+      (method: "turn/interrupt" | "turn/steer", requestedTurnId: TurnId) => (error: unknown) =>
+        readCodexExpectedActiveTurnMismatchActualTurnId(error) === undefined
+          ? Effect.void
+          : Effect.logWarning("codex.activeTurnMismatch", {
+              threadId: options.threadId,
+              providerInstanceId: options.providerInstanceId ?? PROVIDER,
+              method,
+              requestedTurnId,
+            });
+
     const readProviderThreadId = Effect.gen(function* () {
       const providerThreadId = currentProviderThreadId(yield* Ref.get(sessionRef));
       if (!providerThreadId) {
@@ -5170,11 +5300,26 @@ export const makeCodexSessionRuntime = (
         status: "closed",
         activeTurnId: undefined,
       });
-      yield* emitSessionEvent("session/closed", "Session stopped");
+      if (!options.boundedHandoff) yield* emitSessionEvent("session/closed", "Session stopped");
       yield* Scope.close(runtimeScope, Exit.void);
       yield* Queue.shutdown(serverNotifications);
       yield* Queue.shutdown(realtimeNotifications);
-      yield* Queue.shutdown(events);
+      if (options.boundedHandoff) {
+        const id = yield* Random.nextUUIDv4;
+        yield* Deferred.succeed(closedEvent, {
+          id: EventId.make(id),
+          provider: PROVIDER,
+          ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
+          createdAt: yield* nowIso,
+          kind: "session",
+          method: "session/closed",
+          threadId: options.threadId,
+          message: "Session stopped",
+        });
+        yield* Queue.end(events);
+      } else {
+        yield* Queue.shutdown(events);
+      }
     });
 
     return {
@@ -5197,7 +5342,7 @@ export const makeCodexSessionRuntime = (
             ...(input.attachments ? { attachments: input.attachments } : {}),
             ...(normalizedModel ? { model: normalizedModel } : {}),
             ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-            ...(input.effort ? { effort: input.effort } : {}),
+            effort: input.effort,
             ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
             additionalDirectories: effectiveAdditionalDirectories,
           });
@@ -5212,6 +5357,7 @@ export const makeCodexSessionRuntime = (
             ),
           );
           const turnId = TurnId.make(response.turn.id);
+          observeTurnStart(turnId);
           yield* recordTurnStartObservation({
             providerThreadId,
             turnId,
@@ -5221,7 +5367,7 @@ export const makeCodexSessionRuntime = (
             promptByteLength: Buffer.byteLength(input.input ?? "", "utf8"),
             attachmentCount: input.attachments?.length ?? 0,
             model: normalizedModel,
-            effort: input.effort,
+            effort: input.effort ?? undefined,
             interactionMode: input.interactionMode,
             serviceTier: input.serviceTier,
             additionalDirectoryCount: effectiveAdditionalDirectories.length,
@@ -5388,41 +5534,7 @@ export const makeCodexSessionRuntime = (
                 return yield* error;
               }),
             ),
-            Effect.catchIf(isCodexSteerExpectedTurnMismatch, (error) =>
-              Effect.gen(function* () {
-                const actualTurnId = readCodexSteerExpectedTurnMismatchActualTurnId(error);
-                if (actualTurnId === undefined || actualTurnId === input.expectedTurnId) {
-                  return yield* error;
-                }
-
-                const observedAt = yield* nowIso;
-                const diagnostics = {
-                  providerThreadId,
-                  requestedExpectedTurnId: input.expectedTurnId,
-                  actualTurnId,
-                  observedAt,
-                  promptByteLength: Buffer.byteLength(input.input ?? "", "utf8"),
-                  attachmentCount: input.attachments?.length ?? 0,
-                  semantics:
-                    "Codex app-server reported that Cafe's cached active turn id was stale. Upstream Codex TUI retries turn/steer once with the server-reported active turn id; Cafe mirrors that behavior before surfacing a failure.",
-                };
-                yield* Effect.logWarning("codex.turnSteer.retryAfterActiveTurnMismatch", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  ...diagnostics,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnSteer/retryAfterActiveTurnMismatch",
-                  turnId: actualTurnId,
-                  message:
-                    "Codex app-server reported a newer active turn; Club Code retried turn/steer with that turn id.",
-                  payload: diagnostics,
-                });
-                return yield* requestSteer(actualTurnId);
-              }),
-            ),
+            Effect.tapError(logTurnMismatch("turn/steer", input.expectedTurnId)),
           );
           const steerAcknowledgedAt = yield* nowIso;
           const steerAcknowledgedAtMs = yield* Clock.currentTimeMillis;
@@ -5490,104 +5602,89 @@ export const makeCodexSessionRuntime = (
               : {}),
           } satisfies ProviderTurnSteerResult;
         }),
-      interruptTurn: (turnId) =>
+      interruptTurn: (turnId, ownsSession) =>
         Effect.gen(function* () {
+          if (turnId === undefined) return;
           const providerThreadId = yield* readProviderThreadId;
-          const session = yield* Ref.get(sessionRef);
-          const effectiveTurnId = turnId ?? session.activeTurnId;
-          if (!effectiveTurnId) {
-            return;
+          const effectiveTurnId = turnId;
+          const generation = turnStartGeneration;
+          // Keep a generation fence even after a later turn clears activeTurnId.
+          // The original turn's delayed start notification can still arrive.
+          const canFinishInterrupt = () => {
+            const session = Ref.getUnsafe(sessionRef);
+            return (
+              ownsSession() &&
+              !Ref.getUnsafe(closedRef) &&
+              currentProviderThreadId(session) === providerThreadId &&
+              (session.activeTurnId === undefined || session.activeTurnId === effectiveTurnId) &&
+              (turnStartGeneration === generation ||
+                (turnStartGeneration === generation + 1 && latestStartedTurnId === effectiveTurnId))
+            );
+          };
+          if (
+            !canFinishInterrupt() ||
+            (latestStartedTurnId !== undefined &&
+              latestStartedTurnId !== effectiveTurnId &&
+              Ref.getUnsafe(sessionRef).activeTurnId === undefined)
+          ) {
+            return () => false;
           }
-          const requestInterrupt = (targetTurnId: TurnId) =>
-            client.request("turn/interrupt", {
-              threadId: providerThreadId,
-              turnId: targetTurnId,
-            });
 
-          yield* requestInterrupt(effectiveTurnId).pipe(
-            Effect.catchIf(isCodexNoActiveTurnToInterruptError, () =>
-              Effect.gen(function* () {
-                const observedAt = yield* nowIso;
-                yield* updateSession(sessionRef, {
-                  status: "ready",
-                  activeTurnId: undefined,
-                });
-                yield* Effect.logWarning("codex.turnInterrupt.noActiveTurnReconciled", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  providerThreadId,
-                  requestedTurnId: effectiveTurnId,
-                  observedAt,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnInterrupt/noActiveTurnReconciled",
-                  turnId: effectiveTurnId,
-                  message:
-                    "Codex app-server reported no active turn for turn/interrupt; Club Code cleared the active-turn pointer.",
-                  payload: {
+          yield* client
+            .request("turn/interrupt", {
+              threadId: providerThreadId,
+              turnId: effectiveTurnId,
+            })
+            .pipe(
+              Effect.tapError(logTurnMismatch("turn/interrupt", effectiveTurnId)),
+              Effect.catchIf(isCodexNoActiveTurnToInterruptError, () =>
+                Effect.gen(function* () {
+                  const observedAt = yield* nowIso;
+                  if (!canFinishInterrupt()) return;
+                  yield* updateSession(sessionRef, {
+                    status: "ready",
+                    activeTurnId: undefined,
+                  });
+                  yield* Effect.logWarning("codex.turnInterrupt.noActiveTurnReconciled", {
+                    threadId: options.threadId,
+                    providerInstanceId: options.providerInstanceId ?? PROVIDER,
                     providerThreadId,
                     requestedTurnId: effectiveTurnId,
                     observedAt,
-                    semantics:
-                      "Codex app-server is authoritative for active turn ownership. A no-active interrupt means Cafe's cached active turn was stale and must not gate future input.",
-                  },
-                });
-                // Interrupt is idempotent from the user's perspective. Once
-                // app-server authoritatively reports no active turn and Cafe
-                // clears the stale pointer, propagating the response would only
-                // turn an already-satisfied stop into a failed command/toast.
-                return;
-              }),
-            ),
-            Effect.catchIf(isCodexSteerExpectedTurnMismatch, (error) =>
-              Effect.gen(function* () {
-                const actualTurnId = readCodexExpectedActiveTurnMismatchActualTurnId(error);
-                if (actualTurnId === undefined || actualTurnId === effectiveTurnId) {
-                  return yield* error;
-                }
-
-                const observedAt = yield* nowIso;
-                const diagnostics = {
-                  providerThreadId,
-                  requestedTurnId: effectiveTurnId,
-                  actualTurnId,
-                  observedAt,
-                  semantics:
-                    "Codex app-server reported that Cafe's interrupt target was stale. Upstream Codex TUI interrupts the current active task without depending on projected turn ids; Cafe mirrors that by retrying once with the server-reported active turn id.",
-                };
-                yield* Effect.logWarning("codex.turnInterrupt.retryAfterActiveTurnMismatch", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  ...diagnostics,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnInterrupt/retryAfterActiveTurnMismatch",
-                  turnId: actualTurnId,
-                  message:
-                    "Codex app-server reported a different active turn; Club Code retried turn/interrupt with that turn id.",
-                  payload: diagnostics,
-                });
-                yield* updateSession(sessionRef, {
-                  status: "running",
-                  activeTurnId: actualTurnId,
-                });
-                return yield* requestInterrupt(actualTurnId);
-              }),
-            ),
-          );
+                  });
+                  yield* emitEvent({
+                    kind: "notification",
+                    threadId: options.threadId,
+                    method: "codex.turnInterrupt/noActiveTurnReconciled",
+                    turnId: effectiveTurnId,
+                    message:
+                      "Codex app-server reported no active turn for turn/interrupt; Club Code cleared the active-turn pointer.",
+                    payload: {
+                      providerThreadId,
+                      requestedTurnId: effectiveTurnId,
+                      observedAt,
+                      semantics:
+                        "Codex app-server is authoritative for active turn ownership. A no-active interrupt means Cafe's cached active turn was stale and must not gate future input.",
+                    },
+                  });
+                  // Interrupt is idempotent from the user's perspective. Once
+                  // app-server authoritatively reports no active turn and Cafe
+                  // clears the stale pointer, propagating the response would only
+                  // turn an already-satisfied stop into a failed command/toast.
+                  return;
+                }),
+              ),
+            );
           // Upstream Codex TUI pauses an active goal when the user interrupts
           // the current task. Cafe awaits this update before its adapter may
           // retire the app-server process, otherwise a restart can revive a
           // goal the user explicitly stopped.
           yield* Effect.gen(function* () {
+            if (!canFinishInterrupt()) return;
             const response = yield* client.request("thread/goal/get", {
               threadId: providerThreadId,
             });
-            if (response.goal?.status !== "active") {
+            if (response.goal?.status !== "active" || !canFinishInterrupt()) {
               return;
             }
             yield* client.request("thread/goal/set", {
@@ -5596,27 +5693,30 @@ export const makeCodexSessionRuntime = (
             });
           }).pipe(
             Effect.catchCause((cause) =>
-              Effect.logWarning("codex.goal.pause-after-interrupt-failed", {
-                threadId: options.threadId,
-                providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                cause: Cause.pretty(cause),
-              }).pipe(
-                Effect.andThen(
-                  emitEvent({
-                    kind: "notification",
+              canFinishInterrupt()
+                ? Effect.logWarning("codex.goal.pause-after-interrupt-failed", {
                     threadId: options.threadId,
-                    method: "thread/goal/pauseFailed",
-                    message:
-                      "Codex stopped the turn, but the active goal could not be paused. Cafe Code will resynchronize it on the next session start.",
-                    payload: {
-                      operation: "pause-after-user-interrupt",
-                      willRetryOnSessionStart: true,
-                    },
-                  }),
-                ),
-              ),
+                    providerInstanceId: options.providerInstanceId ?? PROVIDER,
+                    cause: Cause.pretty(cause),
+                  }).pipe(
+                    Effect.andThen(
+                      emitEvent({
+                        kind: "notification",
+                        threadId: options.threadId,
+                        method: "thread/goal/pauseFailed",
+                        message:
+                          "Codex stopped the turn, but the active goal could not be paused. Cafe Code will resynchronize it on the next session start.",
+                        payload: {
+                          operation: "pause-after-user-interrupt",
+                          willRetryOnSessionStart: true,
+                        },
+                      }),
+                    ),
+                  )
+                : Effect.void,
             ),
           );
+          return canFinishInterrupt;
         }),
       getGoal: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;
@@ -5671,6 +5771,16 @@ export const makeCodexSessionRuntime = (
             providerThreadId,
             numTurns,
           });
+          if (response.thread.id === providerThreadId) {
+            const rewoundAtMs = performance.now();
+            yield* aggregateLifecycleSemaphore.withPermits(1)(
+              Effect.sync(() => {
+                usageRewoundAtMs = rewoundAtMs;
+                primaryUsageAccounting.resetAfterRewind(providerThreadId, response.thread.model);
+                responseGenerationTracker.reset();
+              }),
+            );
+          }
           yield* updateSession(sessionRef, {
             status: "ready",
             activeTurnId: undefined,
@@ -5733,7 +5843,11 @@ export const makeCodexSessionRuntime = (
             },
           });
         }),
-      events: Stream.fromQueue(events),
+      events: options.boundedHandoff
+        ? Stream.fromEffectRepeat(Queue.take(events)).pipe(
+            Stream.concat(Stream.fromEffect(Deferred.await(closedEvent))),
+          )
+        : Stream.fromQueue(events),
       close,
     } satisfies CodexSessionRuntimeShape;
   });

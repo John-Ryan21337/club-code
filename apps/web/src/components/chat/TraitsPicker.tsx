@@ -35,6 +35,16 @@ import { normalizeComposerSpeedDescriptors } from "./modelSpeedOptions";
 
 type ProviderOptions = ReadonlyArray<ProviderOptionSelection>;
 
+export function withComposerReasoningEffort(
+  options: ProviderOptions | null | undefined,
+  effort: string,
+): ProviderOptions {
+  return [
+    ...(options?.filter((option) => option.id !== "reasoningEffort") ?? []),
+    { id: "reasoningEffort", value: effort },
+  ];
+}
+
 type TraitsPersistence =
   | {
       threadRef?: ScopedThreadRef;
@@ -287,6 +297,15 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
     if (ultrathinkPromptControlled && descriptor.id === primarySelectDescriptor?.id) {
       const stripped = prompt.replace(/^Ultrathink:\s*/i, "");
       onPromptChange(stripped);
+    }
+    if (
+      provider === "codex" &&
+      descriptor.id === "reasoningEffort" &&
+      (value === "persistent" || getDescriptorStringValue(descriptor) === "persistent")
+    ) {
+      // A Persistent change must keep saved options that the snapshot hides.
+      updateModelOptions(withComposerReasoningEffort(modelOptions, value));
+      return;
     }
     updateDescriptors(replaceDescriptorCurrentValue(descriptors, descriptor.id, value));
   };

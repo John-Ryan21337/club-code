@@ -26,6 +26,7 @@ import {
   type ProviderRequestKind,
   ProviderThreadGoal,
   type ProviderThreadGoalSetInput,
+  type TurnId,
   type ThreadTokenUsageSnapshot,
   type ProviderUserInputAnswers,
   RuntimeItemId,
@@ -34,10 +35,13 @@ import {
   ThreadId,
   ProviderSendTurnInput,
   RuntimeTaskId,
+  UsageAccountingSnapshot,
 } from "@cafecode/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -56,7 +60,6 @@ import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
 import {
   getModelSelectionBooleanOptionValue,
-  getModelSelectionStringOptionValue,
   resolveCodexSubagentThreadLimit,
 } from "@cafecode/shared/model";
 import { resolveCodexAutoCompactTokenLimit } from "@cafecode/shared/codexCompaction";
@@ -76,13 +79,23 @@ import { ServerConfig } from "../../config.ts";
 import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
 import { codexHostedModelSlug, resolveCodexContextWindow } from "../CodexContextWindow.ts";
 import {
+  codexRequestedReasoningEffort,
   codexRequestedServiceTier,
+  isCodexCliDefaultReasoningEffort,
+  resolveCodexReasoningEffort,
   resolveCodexServiceTier,
   type CodexModelCatalog,
   type CodexServiceTier,
 } from "../CodexModelCatalog.ts";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import { codexSafetyBlockMessage, readCodexSafetyBlock } from "../CodexSafetyBlock.ts";
+import { CODEX_USAGE_ACCOUNTING_METHOD } from "../codexChildUsageAccounting.ts";
+import { makeResponseGenerationSample } from "../responseGenerationClock.ts";
+import {
+  makeProviderCommandOutputSampler,
+  PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY,
+  ProviderJournalBackpressure,
+} from "../providerRuntimeOutputSampling.ts";
 import {
   CodexResumeCursorSchema,
   CodexSessionRuntimeThreadIdMissingError,
@@ -161,13 +174,19 @@ function logCodexBlockedPaidServiceTier(input: {
 function codexEffortOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
-  config: Pick<CodexSettings, "ossMode" | "modelProvider">,
+  config: Pick<CodexSettings, "ossMode">,
+  catalog: CodexModelCatalog | undefined,
 ): CodexSessionRuntimeOptions["effort"] {
   const selection = modelSelection?.instanceId === instanceId ? modelSelection : undefined;
-  const explicit = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-  const unsupportedPersistent =
-    explicit === "persistent" && !config.ossMode && config.modelProvider !== "openai";
-  if (explicit && !unsupportedPersistent && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
+  const explicit = resolveCodexReasoningEffort(
+    codexRequestedReasoningEffort(modelSelection, instanceId),
+    selection?.model,
+    config,
+    catalog,
+    "high",
+  );
+  if (explicit === null) return null;
+  if (explicit && !isCodexCliDefaultReasoningEffort(explicit)) {
     return explicit;
   }
   // Native/local custom models may not support reasoning effort.
@@ -191,6 +210,7 @@ export interface CodexAdapterLiveOptions {
   readonly prepareRuntimeHome?: Effect.Effect<void, CodexShadowHomeError>;
   readonly getModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly loadNativeModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
+  readonly getPersistentEffortFallbackCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly makeRuntime?: (
     options: CodexSessionRuntimeOptions,
   ) => Effect.Effect<
@@ -208,6 +228,12 @@ interface CodexAdapterSessionContext {
   readonly runtime: CodexSessionRuntimeShape;
   readonly eventFiber: Fiber.Fiber<void, never>;
   readonly transportPolicyApplied: boolean;
+  pendingStart?: Deferred.Deferred<TurnId | undefined>;
+  pendingInterrupt?: {
+    readonly turnId: TurnId | undefined;
+    readonly deadline: number;
+    readonly result: Deferred.Deferred<void, ProviderAdapterError>;
+  };
   pendingTransportPolicyRetirement?: {
     readonly fallbackEventId: string;
     readonly observedAt: string;
@@ -616,6 +642,7 @@ function persistCodexTransportPolicy(
 function normalizeCodexTokenUsage(
   usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
   autoCompactTokenLimit: number,
+  responseGenerationMs?: number,
 ): ThreadTokenUsageSnapshot | undefined {
   const totalProcessedTokens = usage.total.totalTokens;
   const usedTokens = usage.last.totalTokens;
@@ -632,6 +659,8 @@ function normalizeCodexTokenUsage(
   const outputTokens = usage.last.outputTokens;
   const reasoningOutputTokens = usage.last.reasoningOutputTokens;
   const totalOutputTokens = usage.total.outputTokens;
+  // The runtime pairs the native last counters with the observed response.
+  const responseGeneration = makeResponseGenerationSample(outputTokens, responseGenerationMs);
 
   return {
     usedTokens,
@@ -639,6 +668,10 @@ function normalizeCodexTokenUsage(
       ? { totalProcessedTokens }
       : {}),
     ...(totalOutputTokens !== undefined ? { totalOutputTokens } : {}),
+    ...(usage.total.inputTokens !== undefined ? { totalInputTokens: usage.total.inputTokens } : {}),
+    ...(usage.total.reasoningOutputTokens !== undefined
+      ? { totalReasoningOutputTokens: usage.total.reasoningOutputTokens }
+      : {}),
     ...(totalCachedInputTokens !== undefined ? { totalCachedInputTokens } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -659,6 +692,7 @@ function normalizeCodexTokenUsage(
       : {}),
     compactsAutomatically: true,
     autoCompactTokenLimit,
+    ...(responseGeneration ? { responseGeneration } : {}),
   };
 }
 
@@ -1233,6 +1267,13 @@ function providerRefsFromEvent(
   event: ProviderEvent,
 ): ProviderRuntimeEvent["providerRefs"] | undefined {
   const refs: Record<string, string> = {};
+  if (
+    "childProviderThreadId" in event &&
+    typeof event.childProviderThreadId === "string" &&
+    /^[\w.:-]{1,256}$/u.test(event.childProviderThreadId)
+  ) {
+    refs.childProviderThreadId = event.childProviderThreadId;
+  }
   if (event.turnId) refs.providerTurnId = event.turnId;
   if (event.itemId) refs.providerItemId = event.itemId;
   if (event.requestId) refs.providerRequestId = event.requestId;
@@ -1574,13 +1615,32 @@ function mapToRuntimeEvents(
     ];
   }
 
+  if (event.method === CODEX_USAGE_ACCOUNTING_METHOD) {
+    const accounting = readPayload(UsageAccountingSnapshot, event.payload);
+    return accounting
+      ? [
+          {
+            ...runtimeEventBase(event, canonicalThreadId, {
+              rawPayload: { kind: "usage-accounting" },
+            }),
+            type: "thread.usage-accounting.updated",
+            payload: accounting,
+          },
+        ]
+      : [];
+  }
+
   if (event.method === "thread/tokenUsage/updated") {
     const payload = readPayload(
       EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification,
       event.payload,
     );
     const normalizedUsage = payload
-      ? normalizeCodexTokenUsage(payload.tokenUsage, autoCompactTokenLimit)
+      ? normalizeCodexTokenUsage(
+          payload.tokenUsage,
+          autoCompactTokenLimit,
+          event.responseGenerationMs,
+        )
       : undefined;
     if (!normalizedUsage) {
       return [];
@@ -2614,6 +2674,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("codex");
   const getModelCatalog = options?.getModelCatalog ?? Effect.succeed(undefined);
   const loadNativeModelCatalog = options?.loadNativeModelCatalog ?? getModelCatalog;
+  const getPersistentEffortFallbackCatalog =
+    options?.getPersistentEffortFallbackCatalog ??
+    getModelCatalog.pipe(
+      Effect.map((catalog) => (catalog?.modelCatalogSource === "native" ? undefined : catalog)),
+    );
+  const shouldReadPersistentEffortCatalog = (selection: ProviderSendTurnInput["modelSelection"]) =>
+    !codexConfig.ossMode &&
+    codexRequestedReasoningEffort(selection, boundInstanceId) === "persistent";
   const shouldReadPaidCatalog = (requested: CodexServiceTier) =>
     requested !== "default" && codexConfig.allowPaidUsage && !codexConfig.ossMode;
   const resolveServiceTier = (
@@ -2673,7 +2741,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       : undefined);
   const managedNativeEventLogger =
     options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
-  const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+  const boundedHandoff = yield* ProviderJournalBackpressure;
+  const adapterScope = yield* Scope.Scope;
+  const runtimeEventQueue = boundedHandoff
+    ? yield* Queue.bounded<ProviderRuntimeEvent>(PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY)
+    : yield* Queue.unbounded<ProviderRuntimeEvent>();
+  const sampleCommandOutput = boundedHandoff ? makeProviderCommandOutputSampler() : undefined;
+  const drainingSessions = new Map<ThreadId, Fiber.Fiber<void, never>>();
+  const trackDrainingSession = ({ threadId, eventFiber }: CodexAdapterSessionContext) => {
+    if (!boundedHandoff || eventFiber.pollUnsafe() !== undefined) return;
+    drainingSessions.set(threadId, eventFiber);
+    eventFiber.addObserver(() => {
+      if (drainingSessions.get(threadId) === eventFiber) drainingSessions.delete(threadId);
+    });
+  };
+  let sampledOutputCount = 0;
+  let nextSamplingWarningAt = Number.NEGATIVE_INFINITY;
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
   type SessionLifecycleLockEntry = {
     readonly semaphore: Semaphore.Semaphore;
@@ -2856,14 +2939,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     threadId: ThreadId,
     reason: string,
     diagnosticName: string,
+    canRetire?: () => boolean,
   ) {
     const session = sessions.get(threadId);
-    if (!session || session.stopped) {
-      return;
+    if (!session || session.stopped || canRetire?.() === false) {
+      return false;
     }
 
     session.stopped = true;
     sessions.delete(threadId);
+    trackDrainingSession(session);
     yield* Effect.logWarning(diagnosticName, {
       threadId,
       reason,
@@ -2871,19 +2956,35 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
     yield* session.runtime.close.pipe(Effect.ignore);
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));
-    yield* Effect.forkChild(
-      Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore))),
-    );
+    if (!boundedHandoff) {
+      yield* Effect.forkChild(
+        Effect.yieldNow.pipe(
+          Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore)),
+        ),
+      );
+    }
+    return true;
   });
 
-  const retireExitedSession = (threadId: ThreadId, reason: string): Effect.Effect<void> =>
-    retireSession(threadId, reason, "codex.session.retired-after-runtime-exit");
+  const retireExitedSession = (
+    threadId: ThreadId,
+    reason: string,
+    runtime: CodexSessionRuntimeShape,
+  ): Effect.Effect<void> =>
+    retireSession(
+      threadId,
+      reason,
+      "codex.session.retired-after-runtime-exit",
+      () => sessions.get(threadId)?.runtime === runtime,
+    ).pipe(Effect.asVoid);
 
   const retireSessionAfterTransportFallback = (
     threadId: ThreadId,
     reason: string,
   ): Effect.Effect<void> =>
-    retireSession(threadId, reason, "codex.session.retired-after-transport-fallback");
+    retireSession(threadId, reason, "codex.session.retired-after-transport-fallback").pipe(
+      Effect.asVoid,
+    );
 
   const startSessionUnlocked: CodexAdapterShape["startSession"] = (input) =>
     Effect.scoped(
@@ -2899,6 +3000,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const existing = sessions.get(input.threadId);
         if (existing && !existing.stopped) {
           yield* Effect.suspend(() => stopSessionInternal(existing));
+        }
+        if (drainingSessions.has(input.threadId)) {
+          return yield* new ProviderAdapterProcessError({
+            provider: PROVIDER,
+            threadId: input.threadId,
+            detail: "The previous Codex session still has events waiting to be saved.",
+          });
         }
 
         yield* prepareRuntimeHomeForSession(input.threadId, "startSession");
@@ -2924,11 +3032,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ),
         );
         const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
+        const needsPersistentCatalog = shouldReadPersistentEffortCatalog(input.modelSelection);
         const nativeCatalog =
           !codexConfig.ossMode &&
-          (input.modelSelection === undefined || shouldReadPaidCatalog(requestedTier))
+          (input.modelSelection === undefined ||
+            shouldReadPaidCatalog(requestedTier) ||
+            needsPersistentCatalog)
             ? yield* loadNativeModelCatalog
             : undefined;
+        const effortCatalog =
+          nativeCatalog ??
+          (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
         const statusCatalog = yield* getModelCatalog;
         const modelCatalog =
           nativeCatalog ??
@@ -2987,6 +3101,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? { resumeCursor: input.resumeCursor }
             : {}),
           runtimeMode: input.runtimeMode,
+          ...(boundedHandoff ? { boundedHandoff: true } : {}),
           ...(input.codexSubagentThreadLimit !== undefined
             ? { codexSubagentThreadLimit: input.codexSubagentThreadLimit }
             : {}),
@@ -2998,7 +3113,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           agentBrowserMcp,
           ...(contextModelSelection !== undefined ? { model: contextModelSelection.model } : {}),
           serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
-          effort: codexEffortOverride(contextModelSelection, boundInstanceId, codexConfig),
+          effort: codexEffortOverride(
+            contextModelSelection,
+            boundInstanceId,
+            codexConfig,
+            effortCatalog,
+          ),
           ...(currentTransportPolicy !== undefined
             ? { transportPolicy: currentTransportPolicy }
             : {}),
@@ -3033,17 +3153,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (event.kind === "notification" && isCodexPrivateAccountNotification(event.method)) {
               return;
             }
-            yield* writeNativeEvent(event).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
-                  ...bridgeEventLogContext(event, {
-                    stage: "native-log",
-                    cause: Cause.pretty(cause),
-                  }),
-                }),
-              ),
-            );
-
             const runtimeEvents = yield* Effect.sync(() =>
               mapToRuntimeEvents(event, event.threadId, sessionAutoCompactTokenLimit),
             ).pipe(
@@ -3056,6 +3165,49 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }).pipe(Effect.as([] as ReadonlyArray<ProviderRuntimeEvent>)),
               ),
             );
+
+            // Keep the rotating native evidence before sampling the canonical journal.
+            yield* writeNativeEvent(event).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
+                  ...bridgeEventLogContext(event, {
+                    stage: "native-log",
+                    cause: Cause.pretty(cause),
+                  }),
+                }),
+              ),
+            );
+
+            const mapped = runtimeEvents[0];
+            if (
+              sampleCommandOutput &&
+              event.kind === "notification" &&
+              event.method === "item/commandExecution/outputDelta" &&
+              mapped !== undefined &&
+              runtimeEvents.length === 1
+            ) {
+              const now = yield* Clock.currentTimeMillis;
+              if (!sampleCommandOutput({ ...mapped, providerInstanceId: boundInstanceId }, now)) {
+                sampledOutputCount += 1;
+                if (now >= nextSamplingWarningAt) {
+                  const evidence = {
+                    method: event.method,
+                    threadId: event.threadId,
+                    turnId: mapped.turnId,
+                    itemId: mapped.itemId,
+                    providerInstanceId: boundInstanceId,
+                    sampledOutputCountAcrossInstance: sampledOutputCount,
+                  };
+                  yield* Effect.logWarning(
+                    "provider daemon sampled sustained command output",
+                    evidence,
+                  );
+                  nextSamplingWarningAt = now + 30_000;
+                  sampledOutputCount = 0;
+                }
+                return;
+              }
+            }
 
             if (runtimeEvents.length === 0) {
               const context = bridgeEventLogContext(event, {
@@ -3126,6 +3278,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* retireExitedSession(
                 event.threadId,
                 event.message ?? `${event.method} received from Codex runtime`,
+                runtime,
               );
             }
           }).pipe(
@@ -3148,7 +3301,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           // caller scope, otherwise a session can accept `turn/start` and then
           // silently strand every later assistant/token/tool event in the
           // runtime queue.
-          Effect.forkIn(sessionScope),
+          Effect.forkIn(boundedHandoff ? adapterScope : sessionScope),
         );
 
         const started = yield* runtime.start().pipe(
@@ -3219,7 +3372,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     };
   });
 
-  const sendTurn: CodexAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
+  const submitTurn = Effect.fn("CodexAdapter.submitTurn")(function* (
+    input: Parameters<CodexAdapterShape["sendTurn"]>[0],
+    session: CodexAdapterSessionContext,
+  ) {
     yield* prepareRuntimeHomeForRequest(input.threadId, "turn/start");
 
     const codexAttachments = yield* Effect.forEach(
@@ -3228,12 +3384,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       { concurrency: 1 },
     );
 
-    const session = yield* requireSession(input.threadId);
     const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
-    const nativeCatalog = shouldReadPaidCatalog(requestedTier)
-      ? yield* loadNativeModelCatalog
-      : undefined;
-    const reasoningEffort = codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig);
+    const needsPersistentCatalog = shouldReadPersistentEffortCatalog(input.modelSelection);
+    const nativeCatalog =
+      shouldReadPaidCatalog(requestedTier) || needsPersistentCatalog
+        ? yield* loadNativeModelCatalog
+        : undefined;
+    const effortCatalog =
+      nativeCatalog ??
+      (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
+    const reasoningEffort = codexEffortOverride(
+      input.modelSelection,
+      boundInstanceId,
+      codexConfig,
+      effortCatalog,
+    );
     yield* logCodexBlockedPaidServiceTier({
       phase: "turn/start",
       threadId: input.threadId,
@@ -3254,19 +3419,56 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             resolveCodexSubagentThreadLimit(input.modelSelection),
           )
         : input.input;
+    // Only a thread-wide Stop can cancel this start before submission.
+    // A targeted Stop must wait for proof that this is the requested turn.
+    if (session.pendingInterrupt && session.pendingInterrupt.turnId === undefined) {
+      return yield* stopConfirmationPending();
+    }
+    if (session.stopped || sessions.get(input.threadId) !== session) {
+      return yield* new ProviderAdapterSessionClosedError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+      });
+    }
     return yield* session.runtime
       .sendTurn({
         ...(turnInput !== undefined ? { input: turnInput } : {}),
         ...(input.modelSelection?.instanceId === boundInstanceId
           ? { model: input.modelSelection.model }
           : {}),
-        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+        ...(reasoningEffort !== undefined ? { effort: reasoningEffort } : {}),
         serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),
       })
       .pipe(Effect.mapError((cause) => mapCodexRuntimeError(input.threadId, "turn/start", cause)));
   });
+
+  // A ready session can have a start on the wire before either the native
+  // receipt or turn/started provides an ID. Bind Stop to that exact receipt.
+  const sendTurn: CodexAdapterShape["sendTurn"] = (input) =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const session = yield* requireSession(input.threadId);
+        if (session.pendingInterrupt) return yield* stopConfirmationPending();
+        if (session.pendingStart) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "turn/start",
+            detail: "A turn is already starting.",
+          });
+        }
+        const start = Deferred.makeUnsafe<TurnId | undefined>();
+        session.pendingStart = start;
+        return { session, start };
+      }),
+      ({ session }) => submitTurn(input, session),
+      ({ session, start }, exit) =>
+        Effect.gen(function* () {
+          delete session.pendingStart;
+          yield* Deferred.succeed(start, Exit.isSuccess(exit) ? exit.value.turnId : undefined);
+        }),
+    );
 
   const steerTurn: CodexAdapterShape["steerTurn"] = Effect.fn("steerTurn")(function* (input) {
     yield* prepareRuntimeHomeForRequest(input.threadId, "turn/steer");
@@ -3278,6 +3480,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
+    if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
     return yield* session.runtime
       .steerTurn({
         expectedTurnId: input.expectedTurnId,
@@ -3298,30 +3501,94 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     return session;
   });
 
-  const interruptTurn: CodexAdapterShape["interruptTurn"] = (threadId, turnId) =>
-    Effect.gen(function* () {
-      const session = yield* requireSession(threadId);
-      yield* session.runtime.interruptTurn(turnId);
-      // Codex app-server can remain superficially healthy after an interrupt:
-      // it may still ACK a later `turn/start` while never delivering the
-      // provider-side item stream for that new turn. Upstream Codex persists
-      // thread state independently of the app-server process, and
-      // ProviderService keeps the durable resume cursor in its session binding,
-      // so retiring the local process after a successful interrupt preserves
-      // the conversation while preventing a poisoned app-server stream from
-      // being reused for the user's next intent.
-      yield* retireSession(
+  const stopConfirmationPending = () =>
+    new ProviderAdapterRequestError({
+      provider: PROVIDER,
+      method: "turn/interrupt",
+      detail: "Stop confirmation pending",
+    });
+
+  const runInterrupt = Effect.fn("CodexAdapter.runInterrupt")(function* (
+    session: CodexAdapterSessionContext,
+    target: TurnId | undefined,
+    start: Deferred.Deferred<TurnId | undefined> | undefined,
+  ) {
+    const turnId = start ? yield* Deferred.await(start) : target;
+    if (turnId === undefined || (target !== undefined && turnId !== target)) {
+      return yield* stopConfirmationPending();
+    }
+    const { threadId } = session;
+    const ownsSession = () => !session.stopped && sessions.get(threadId) === session;
+    if (!ownsSession()) return yield* stopConfirmationPending();
+    const canRetire = yield* session.runtime
+      .interruptTurn(turnId, ownsSession)
+      .pipe(Effect.mapError((cause) => mapCodexRuntimeError(threadId, "turn/interrupt", cause)));
+    if (canRetire === undefined) return yield* stopConfirmationPending();
+    // Codex app-server can remain superficially healthy after an interrupt:
+    // it may still ACK a later `turn/start` while never delivering the
+    // provider-side item stream for that new turn. Upstream Codex persists
+    // thread state independently of the app-server process, and
+    // ProviderService keeps the durable resume cursor in its session binding,
+    // so retiring the local process after a successful interrupt preserves
+    // the conversation while preventing a poisoned app-server stream from
+    // being reused for the user's next intent.
+    const retired = yield* withSessionLifecycleLock(
+      threadId,
+      retireSession(
         threadId,
         "Codex turn interrupted; retiring app-server so the next turn resumes through a fresh process.",
         "codex.session.retired-after-turn-interrupt",
-      );
-    }).pipe(
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(threadId, "turn/interrupt", cause),
+        () => ownsSession() && canRetire(),
       ),
     );
+    if (!retired) return yield* stopConfirmationPending();
+  });
+
+  const interruptTurn: CodexAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
+    function* (threadId, turnId) {
+      const session = yield* requireSession(threadId);
+      const start = session.pendingStart;
+      const target =
+        turnId ?? (start ? undefined : (yield* session.runtime.getSession).activeTurnId);
+      const flight = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const pending = session.pendingInterrupt;
+          if (pending !== undefined) {
+            if (pending.turnId !== target) return yield* stopConfirmationPending();
+            return pending;
+          }
+          const flight = {
+            turnId: target,
+            deadline: now + 25_000,
+            result: Deferred.makeUnsafe<void, ProviderAdapterError>(),
+          };
+          session.pendingInterrupt = flight;
+          // The caller may time out while Codex's receipt still waits behind
+          // stdout pressure. Keep the original goal pause and cleanup alive.
+          yield* runInterrupt(session, target, start).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                delete session.pendingInterrupt;
+              }).pipe(Effect.andThen(Deferred.done(flight.result, exit))),
+            ),
+            Effect.ignore,
+            Effect.interruptible,
+            Effect.forkIn(adapterScope),
+          );
+          return flight;
+        }),
+      );
+      const remaining = flight.deadline - (yield* Clock.currentTimeMillis);
+      if (remaining <= 0) return yield* stopConfirmationPending();
+      yield* Deferred.await(flight.result).pipe(
+        Effect.timeoutOrElse({
+          duration: remaining,
+          orElse: () => Effect.fail(stopConfirmationPending()),
+        }),
+      );
+    },
+  );
 
   const getGoal: NonNullable<CodexAdapterShape["getGoal"]> = (threadId) =>
     requireSession(threadId).pipe(
@@ -3365,20 +3632,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
   const setGoal: NonNullable<CodexAdapterShape["setGoal"]> = (input: ProviderThreadGoalSetInput) =>
-    requireSession(input.threadId).pipe(
-      Effect.flatMap((session) =>
-        session.runtime.setGoal({
+    Effect.gen(function* () {
+      const session = yield* requireSession(input.threadId);
+      if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+      return yield* session.runtime
+        .setGoal({
           ...(input.objective !== undefined ? { objective: input.objective } : {}),
           ...(input.status !== undefined ? { status: input.status } : {}),
           ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-        }),
-      ),
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(input.threadId, "thread/goal/set", cause),
-      ),
-    );
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            mapCodexRuntimeError(input.threadId, "thread/goal/set", cause),
+          ),
+        );
+    });
 
   const codexExperimental: NonNullable<CodexAdapterShape["codexExperimental"]> = (input) =>
     Effect.gen(function* () {
@@ -3418,14 +3686,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     });
 
   const clearGoal: NonNullable<CodexAdapterShape["clearGoal"]> = (threadId) =>
-    requireSession(threadId).pipe(
-      Effect.flatMap((session) => session.runtime.clearGoal),
-      Effect.mapError((cause) =>
-        cause._tag === "ProviderAdapterSessionNotFoundError"
-          ? cause
-          : mapCodexRuntimeError(threadId, "thread/goal/clear", cause),
-      ),
-    );
+    Effect.gen(function* () {
+      const session = yield* requireSession(threadId);
+      if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+      return yield* session.runtime.clearGoal.pipe(
+        Effect.mapError((cause) => mapCodexRuntimeError(threadId, "thread/goal/clear", cause)),
+      );
+    });
 
   const readThread: CodexAdapterShape["readThread"] = (threadId) =>
     requireSession(threadId).pipe(
@@ -3505,9 +3772,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     }
     session.stopped = true;
     sessions.delete(session.threadId);
+    trackDrainingSession(session);
     yield* session.runtime.close.pipe(Effect.ignore);
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));
-    yield* Fiber.interrupt(session.eventFiber).pipe(Effect.ignore);
+    if (!boundedHandoff) yield* Fiber.interrupt(session.eventFiber).pipe(Effect.ignore);
   });
 
   const stopSession: CodexAdapterShape["stopSession"] = (threadId) =>
@@ -3571,7 +3839,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     hasSession,
     stopAll,
     get streamEvents() {
-      return Stream.fromQueue(runtimeEventQueue);
+      return boundedHandoff
+        ? Stream.fromEffectRepeat(Queue.take(runtimeEventQueue))
+        : Stream.fromQueue(runtimeEventQueue);
     },
   } satisfies CodexAdapterShape;
 });

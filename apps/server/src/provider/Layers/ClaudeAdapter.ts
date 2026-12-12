@@ -65,6 +65,7 @@ import {
   resolvePromptInjectedEffort,
 } from "@cafecode/shared/model";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -76,6 +77,7 @@ import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
@@ -84,6 +86,22 @@ import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
 import { composeNativeCustomInstructions } from "../NativeCustomInstructions.ts";
 import { getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { makeClaudeEnvironment } from "../Drivers/ClaudeHome.ts";
+import { observeClaudeResponseGeneration } from "../claudeResponseGeneration.ts";
+import { makeClaudeStdoutBackpressure } from "../claudeStdoutBackpressure.ts";
+import {
+  configureClaudeUsageVersion,
+  makeClaudeUsageAccounting,
+  observeClaudeAssistantUsage,
+  observeClaudeResultUsage,
+  type ClaudeUsageAccounting,
+  type ClaudeUsageBaseline,
+} from "../claudeUsageAccounting.ts";
+import { readClaudeUsageBaseline } from "../claudeUsageBaseline.ts";
+import {
+  PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY,
+  ProviderJournalBackpressure,
+} from "../providerRuntimeOutputSampling.ts";
+import { ResponseGenerationClock } from "../responseGenerationClock.ts";
 import { spawnProviderProcessAtLowerPriority } from "../ProviderProcessPriority.ts";
 import { applyStderrWarningBudget, makeStderrWarningBudgetState } from "../stderrWarningBudget.ts";
 import {
@@ -377,11 +395,19 @@ interface ToolInFlight {
 
 type RuntimeFork = <A, E>(effect: Effect.Effect<A, E, never>) => Fiber.Fiber<A, E>;
 
+interface ClaudePendingInterrupt {
+  readonly turnState: ClaudeTurnState | undefined;
+  readonly deadline: number;
+  readonly result: Deferred.Deferred<void, ProviderAdapterError>;
+}
+
 interface ClaudeSessionContext {
   session: ProviderSession;
   readonly startupInput: ProviderSessionStartInput;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly query: ClaudeQueryRuntime;
+  readonly nativeOutputHandoff: ReturnType<typeof makeClaudeStdoutBackpressure> | undefined;
+  readonly disposeNativeOutput: () => void;
   readonly runFork: RuntimeFork;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
   /** Retain the exact query until close and reader retirement both succeed. */
@@ -408,6 +434,8 @@ interface ClaudeSessionContext {
   readonly capabilities: Set<string>;
   readonly fastModeRequested: boolean;
   turnState: ClaudeTurnState | undefined;
+  pendingInterrupt?: ClaudePendingInterrupt;
+  unconfirmedInterruptInputs?: Set<string>;
   deferredTurnResult: ClaudeDeferredTurnResult | undefined;
   /**
    * A context-recovery `/compact` whose turn was already settled from its
@@ -418,6 +446,11 @@ interface ClaudeSessionContext {
   lastFastModeNoticeKey: string | undefined;
   lastKnownContextWindow: number | undefined;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
+  readonly responseGenerationClock: ResponseGenerationClock;
+  usageAccounting: ClaudeUsageAccounting;
+  readonly usageAccountingResetIds: Set<string>;
+  usageAccountingConversationId: string | undefined;
+  usageAccountingResetOverflow: boolean;
   lastAssistantUuid: string | undefined;
   lastThreadStartedId: string | undefined;
   hasSubmittedUserPrompt: boolean;
@@ -463,6 +496,19 @@ export interface ClaudeAdapterLiveOptions {
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function matchesClaudeAccountingConversation(
+  context: ClaudeSessionContext,
+  sessionId: unknown,
+): boolean {
+  // A late frame from a previous conversation cannot settle the new epoch.
+  // Claude uses the new conversation ID as session_id after a reset.
+  const expected = context.usageAccountingConversationId;
+  return (
+    expected === undefined ||
+    (typeof sessionId === "string" && isUuid(sessionId) && sessionId.toLowerCase() === expected)
+  );
 }
 
 function isSyntheticClaudeThreadId(value: string): boolean {
@@ -2319,18 +2365,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }) as ClaudeQueryRuntime);
 
   const sessions = new Map<ThreadId, ClaudeSessionContext>();
+  const adapterScope = yield* Scope.Scope;
+  const boundedHandoff = yield* ProviderJournalBackpressure;
   const pendingTurnStarts = new Map<
     ThreadId,
     { submitted: Deferred.Deferred<void>; stopped: boolean; closingQuery?: Deferred.Deferred<void> }
   >();
-  const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+  const runtimeEventQueue = boundedHandoff
+    ? yield* Queue.bounded<ProviderRuntimeEvent>(PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY)
+    : yield* Queue.unbounded<ProviderRuntimeEvent>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const nextEventId = Effect.map(Random.nextUUIDv4, (id) => EventId.make(id));
   const makeEventStamp = () => Effect.all({ eventId: nextEventId, createdAt: nowIso });
 
   const offerRuntimeEvent = (event: ProviderRuntimeEvent): Effect.Effect<void> =>
-    Queue.offer(runtimeEventQueue, event).pipe(Effect.asVoid);
+    Effect.suspend(() => {
+      const offer = Queue.offer(runtimeEventQueue, event).pipe(Effect.asVoid);
+      const stdoutHandoff = sessions.get(event.threadId)?.nativeOutputHandoff;
+      if (
+        !stdoutHandoff ||
+        Queue.sizeUnsafe(runtimeEventQueue) < PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY
+      ) {
+        return offer;
+      }
+      return Effect.acquireUseRelease(
+        Effect.sync(stdoutHandoff.hold),
+        () => offer,
+        () => Effect.sync(stdoutHandoff.release),
+      );
+    });
 
   const notifyAuthStatusChanged = (failed: boolean): Effect.Effect<void> =>
     options?.onAuthStatusChanged
@@ -2348,11 +2412,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     usage: ThreadTokenUsageSnapshot,
   ) {
-    if (sameThreadTokenUsageSnapshot(context.lastKnownTokenUsage, usage)) {
+    // Timing belongs to this emission only. A terminal context snapshot
+    // spreads the remembered usage and must not replay the sample.
+    const { responseGeneration, ...rememberedUsage } = usage;
+    if (
+      responseGeneration === undefined &&
+      sameThreadTokenUsageSnapshot(context.lastKnownTokenUsage, usage)
+    ) {
       return;
     }
 
-    context.lastKnownTokenUsage = usage;
+    context.lastKnownTokenUsage = rememberedUsage;
     const usageStamp = yield* makeEventStamp();
     yield* offerRuntimeEvent({
       type: "thread.token-usage.updated",
@@ -3006,12 +3076,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.lastKnownContextWindow = effectiveContextWindow;
     }
 
-    // The SDK result.usage contains *accumulated* totals across all API calls
-    // (input_tokens, cache_read_input_tokens, etc. summed over every request).
-    // This does NOT necessarily represent the current context window size.
-    // Prefer the last message-level usage snapshot from message_start/message_delta
-    // as the current-window estimate, and attach the accumulated result total as
-    // totalProcessedTokens for cost/throughput diagnostics.
+    // The SDK's result.usage aggregates main-loop requests within one turn.
+    // Keep message-level usage as the context-window estimate and retain the
+    // existing turn aggregates for diagnostics. Broader cumulative modelUsage
+    // goes through the separate accounting event, including intermediate results.
     const accumulatedSnapshot = normalizeClaudeTokenUsage(
       result?.usage,
       effectiveContextWindow,
@@ -3159,12 +3227,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // the context-window meter drop to the child's size and flap for the rest
     // of the turn.
     if (parentToolUseId === undefined) {
+      const responseGeneration = matchesClaudeAccountingConversation(context, message.session_id)
+        ? observeClaudeResponseGeneration(
+            context.responseGenerationClock,
+            event,
+            yield* Clock.currentTimeMillis,
+          )
+        : undefined;
       const normalizedUsage = normalizeClaudeMessageTokenUsage(
         claudeStreamEventUsagePayload(message),
         context.selectedContextWindowTokens ?? context.lastKnownContextWindow,
       );
       if (normalizedUsage) {
-        yield* emitThreadTokenUsageUpdate(context, normalizedUsage);
+        yield* emitThreadTokenUsageUpdate(
+          context,
+          responseGeneration ? { ...normalizedUsage, responseGeneration } : normalizedUsage,
+        );
       }
     }
 
@@ -4279,6 +4357,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       case "init":
+        configureClaudeUsageVersion(context.usageAccounting, message.claude_code_version);
         context.capabilities.clear();
         for (const capability of message.capabilities ?? []) {
           if (typeof capability === "string" && capability.length > 0) {
@@ -4889,6 +4968,45 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* recordTurnSdkMessage(context, message);
 
     const rawMessageType = sdkMessageType(message);
+    if (rawMessageType === "conversation_reset") {
+      const reset = recordValue(message);
+      const id = reset?.new_conversation_id;
+      const conversationId = typeof id === "string" && isUuid(id) ? id.toLowerCase() : undefined;
+      if (conversationId && !context.usageAccountingResetIds.has(conversationId)) {
+        if (context.usageAccountingResetIds.size >= 16_384) {
+          // A bounded identity set prevents replay from creating an old epoch.
+          context.usageAccountingResetOverflow = true;
+        } else {
+          context.usageAccountingResetIds.add(conversationId);
+          context.usageAccountingConversationId = conversationId;
+          context.usageAccounting = makeClaudeUsageAccounting(crypto.randomUUID());
+          context.responseGenerationClock.reset();
+        }
+      }
+    } else if (
+      (message.type === "assistant" || message.type === "result") &&
+      matchesClaudeAccountingConversation(context, message.session_id)
+    ) {
+      if (message.type === "result") context.responseGenerationClock.reset();
+      if (!context.usageAccountingResetOverflow) {
+        const accounting =
+          message.type === "assistant"
+            ? observeClaudeAssistantUsage(context.usageAccounting, message)
+            : observeClaudeResultUsage(context.usageAccounting, message);
+        if (accounting) {
+          const stamp = yield* makeEventStamp();
+          yield* offerRuntimeEvent({
+            ...stamp,
+            type: "thread.usage-accounting.updated",
+            provider: PROVIDER,
+            threadId: context.session.threadId,
+            ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+            payload: accounting,
+            providerRefs: {},
+          });
+        }
+      }
+    }
     if (rawMessageType === "command_lifecycle") {
       const lifecycleMessage = readClaudeCommandLifecycleMessage(message);
       if (lifecycleMessage) {
@@ -4957,7 +5075,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       toProcessError(cause, "Claude runtime stream failed.", context.session.threadId),
     ).pipe(
       Stream.takeWhile(() => !context.stopped),
-      Stream.runForEach((message) => handleSdkMessage(context, message)),
+      Stream.runForEach((message) => {
+        const handoff = context.nativeOutputHandoff;
+        const handle = handleSdkMessage(context, message);
+        return handoff
+          ? Effect.acquireUseRelease(
+              Effect.sync(handoff.hold),
+              () => handle,
+              () => Effect.sync(handoff.release),
+            )
+          : handle;
+      }),
     );
 
   const handleStreamExit = Effect.fn("handleStreamExit")(function* (
@@ -4997,37 +5125,48 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopSessionInternal = Effect.fn("stopSessionInternal")(function* (
     context: ClaudeSessionContext,
-    options?: { readonly emitExitEvent?: boolean; readonly interruptStreamFiber?: boolean },
+    options?: {
+      readonly emitExitEvent?: boolean;
+      readonly interruptStreamFiber?: boolean;
+      readonly teardown?: boolean;
+      readonly publishBeforeExit?: Effect.Effect<void>;
+    },
   ) {
     if (context.stopped && !context.queryClosureUncertain) return;
 
     context.stopped = true;
     context.queryClosureUncertain = true;
 
-    for (const [requestId, pending] of context.pendingApprovals) {
+    const pendingApprovals = Array.from(context.pendingApprovals);
+    for (const [, pending] of pendingApprovals) {
       yield* Deferred.succeed(pending.decision, "cancel");
-      const stamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "request.resolved",
-        eventId: stamp.eventId,
-        provider: PROVIDER,
-        createdAt: stamp.createdAt,
-        threadId: context.session.threadId,
-        ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
-        requestId: asRuntimeRequestId(requestId),
-        payload: {
-          requestType: pending.requestType,
-          decision: "cancel",
-        },
-        providerRefs: nativeProviderRefs(context),
-      });
     }
-    context.pendingApprovals.clear();
-    context.promptLifecycleByUuid.clear();
+    const publishInterruptedWork = Effect.gen(function* () {
+      for (const [requestId, pending] of pendingApprovals) {
+        const stamp = yield* makeEventStamp();
+        yield* offerRuntimeEvent({
+          type: "request.resolved",
+          eventId: stamp.eventId,
+          provider: PROVIDER,
+          createdAt: stamp.createdAt,
+          threadId: context.session.threadId,
+          ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+          requestId: asRuntimeRequestId(requestId),
+          payload: {
+            requestType: pending.requestType,
+            decision: "cancel",
+          },
+          providerRefs: nativeProviderRefs(context),
+        });
+      }
+      context.pendingApprovals.clear();
+      context.promptLifecycleByUuid.clear();
 
-    if (context.turnState) {
-      yield* completeTurn(context, "interrupted", "Session stopped.");
-    }
+      if (context.turnState) {
+        yield* completeTurn(context, "interrupted", "Session stopped.");
+      }
+    });
+    if (!boundedHandoff) yield* publishInterruptedWork;
 
     yield* Queue.shutdown(context.promptQueue);
 
@@ -5036,7 +5175,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // Query.close releases a pending SDK next(). Joining its reader first
       // can wait forever because async-generator return() queues behind next().
       yield* Effect.try({
-        try: () => context.query.close(),
+        try: () => {
+          context.query.close();
+          context.disposeNativeOutput();
+        },
         catch: (cause) =>
           new ProviderAdapterProcessError({
             provider: PROVIDER,
@@ -5047,6 +5189,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
       if (
         options?.interruptStreamFiber !== false &&
+        (!boundedHandoff || options?.teardown === true) &&
         streamFiber &&
         streamFiber.pollUnsafe() === undefined
       ) {
@@ -5069,31 +5212,49 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }),
     );
 
-    const updatedAt = yield* nowIso;
-    context.session = {
-      ...context.session,
-      status: "closed",
-      activeTurnId: undefined,
-      updatedAt,
-    };
+    const publishClose = Effect.gen(function* () {
+      if (boundedHandoff && options?.teardown !== true) {
+        if (options?.interruptStreamFiber !== false && streamFiber) {
+          yield* Fiber.await(streamFiber);
+        }
+        yield* publishInterruptedWork;
+      }
+      if (options?.publishBeforeExit) yield* options.publishBeforeExit;
+      const updatedAt = yield* nowIso;
+      context.session = {
+        ...context.session,
+        status: "closed",
+        activeTurnId: undefined,
+        updatedAt,
+      };
 
-    if (options?.emitExitEvent !== false) {
-      const stamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "session.exited",
-        eventId: stamp.eventId,
-        provider: PROVIDER,
-        createdAt: stamp.createdAt,
-        threadId: context.session.threadId,
-        payload: {
-          reason: "Session stopped",
-          exitKind: "graceful",
-        },
-        providerRefs: {},
-      });
+      if (options?.emitExitEvent !== false) {
+        const stamp = yield* makeEventStamp();
+        yield* offerRuntimeEvent({
+          type: "session.exited",
+          eventId: stamp.eventId,
+          provider: PROVIDER,
+          createdAt: stamp.createdAt,
+          threadId: context.session.threadId,
+          payload: {
+            reason: "Session stopped",
+            exitKind: "graceful",
+          },
+          providerRefs: {},
+        });
+      }
+
+      if (sessions.get(context.session.threadId) === context) {
+        sessions.delete(context.session.threadId);
+      }
+    });
+    if (boundedHandoff && options?.emitExitEvent !== false) {
+      // Keep the closed generation registered until its ordered tail drains.
+      // Native close is already confirmed and never waits for the journal.
+      yield* Effect.forkIn(publishClose, adapterScope);
+    } else {
+      yield* publishClose;
     }
-
-    sessions.delete(context.session.threadId);
   });
 
   const requireSession = (
@@ -5146,6 +5307,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ),
       );
       const existingContext = sessions.get(input.threadId);
+      if (boundedHandoff && existingContext?.stopped && !existingContext.queryClosureUncertain) {
+        return yield* new ProviderAdapterProcessError({
+          provider: PROVIDER,
+          threadId: input.threadId,
+          detail: "The previous Claude session still has events waiting to be saved.",
+        });
+      }
       const admission =
         replaceIdleContext === undefined ? undefined : pendingTurnStarts.get(input.threadId);
       if (replaceIdleContext !== undefined) {
@@ -5629,6 +5797,37 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
       const existingResumeSessionId = durableResumeState?.resume;
       const resumeBaseTurnCount = durableResumeState?.turnCount ?? 0;
+      // Capture the exact numeric offset before query() can restore history.
+      // An unsafe or unavailable offset degrades only accounting enrichment.
+      const { cwd } = input;
+      const launchArgsMayRestoreHistory = [
+        "continue",
+        "resume",
+        "resume-session-at",
+        "session-id",
+        "fork-session",
+        "from-pr",
+      ].some((flag) => Object.hasOwn(extraArgs, flag));
+      let resumeUsageBaseline: ClaudeUsageBaseline | undefined;
+      if (existingResumeSessionId && cwd && !launchArgsMayRestoreHistory) {
+        resumeUsageBaseline = yield* Effect.promise((signal) =>
+          readClaudeUsageBaseline({
+            configDirectory: resolveClaudeConfigDirectory(path, claudeEnvironment),
+            projectKey:
+              claudeEnvironment.CLAUDE_CODE_PROJECT_DIR_NAME?.trim() ||
+              claudeProjectDirectoryName(path, cwd),
+            sessionId: existingResumeSessionId,
+            signal,
+          }),
+        ).pipe(
+          Effect.timeoutOrElse({
+            duration: 1_000,
+            orElse: () => Effect.succeed<ClaudeUsageBaseline>({ status: "unavailable" }),
+          }),
+        );
+      } else if (existingResumeSessionId || launchArgsMayRestoreHistory) {
+        resumeUsageBaseline = { status: "unavailable" };
+      }
 
       const agentBrowserMcp = yield* Effect.promise(() =>
         getAgentBrowserBridge().mcpConfig({
@@ -5640,7 +5839,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // the native provider log, but a copied output dump must not become
       // thousands of durable runtime.warning activities.
       const stderrWarningBudget = makeStderrWarningBudgetState(Date.now());
+      let emittingStderr = false;
       const handleClaudeStderr = (data: string) => {
+        if (boundedHandoff && emittingStderr) return;
         const candidateLines = splitClaudeStderrLines(data);
         if (candidateLines.length === 0) {
           return;
@@ -5650,6 +5851,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (lines.length === 0) {
           return;
         }
+        emittingStderr = true;
         runFork(
           Effect.gen(function* () {
             const context = yield* Ref.get(contextRef);
@@ -5675,11 +5877,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 cause: Cause.pretty(cause),
               }),
             ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                emittingStderr = false;
+              }),
+            ),
           ),
         );
       };
-      const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess =>
-        spawnProviderProcessAtLowerPriority({
+      const stdoutHandoff = boundedHandoff ? makeClaudeStdoutBackpressure() : undefined;
+      let disposeNativeOutput = () => {};
+      const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess => {
+        const child = spawnProviderProcessAtLowerPriority({
           command: spawnOptions.command,
           args: spawnOptions.args,
           ...(spawnOptions.cwd ? { cwd: spawnOptions.cwd } : {}),
@@ -5698,6 +5907,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             );
           },
         });
+        if (!stdoutHandoff) return child;
+        const stdout = stdoutHandoff.gate(child.stdout);
+        disposeNativeOutput = () => {
+          stdout.destroy();
+        };
+        return {
+          stdin: child.stdin,
+          stdout,
+          get killed() {
+            return child.killed;
+          },
+          get exitCode() {
+            return child.exitCode;
+          },
+          get signalCode() {
+            return child.signalCode;
+          },
+          kill: child.kill.bind(child),
+          on: child.on.bind(child),
+          once: child.once.bind(child),
+          off: child.off.bind(child),
+        };
+      };
       const promptAppend = [
         ...(claudeSettings.ultraCaching ? [CLAUDE_ULTRA_CACHING_APPEND_PROMPT] : []),
         ...(customInstructions !== undefined ? [customInstructions] : []),
@@ -5875,6 +6107,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         startupInput: input,
         promptQueue,
         query: queryRuntime,
+        nativeOutputHandoff: stdoutHandoff,
+        disposeNativeOutput: () => disposeNativeOutput(),
         runFork,
         streamFiber: undefined,
         queryClosureUncertain: false,
@@ -5902,6 +6136,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         lastFastModeNoticeKey: undefined,
         lastKnownContextWindow: selectedContextWindowTokens,
         lastKnownTokenUsage: undefined,
+        responseGenerationClock: new ResponseGenerationClock(),
+        usageAccounting: makeClaudeUsageAccounting(crypto.randomUUID(), resumeUsageBaseline),
+        usageAccountingResetIds: new Set(),
+        usageAccountingConversationId:
+          resumeUsageBaseline?.status === "known"
+            ? existingResumeSessionId?.toLowerCase()
+            : undefined,
+        usageAccountingResetOverflow: false,
         lastAssistantUuid: undefined,
         lastThreadStartedId: undefined,
         hasSubmittedUserPrompt: false,
@@ -5911,7 +6153,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* Ref.set(contextRef, context);
       if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
         yield* Queue.shutdown(promptQueue);
-        yield* Effect.sync(() => queryRuntime.close());
+        yield* Effect.sync(() => {
+          queryRuntime.close();
+          disposeNativeOutput();
+        });
         return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
       }
       sessions.set(threadId, context);
@@ -5991,8 +6236,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
+  const hasUnconfirmedInterrupt = (context: ClaudeSessionContext) => {
+    if (context.pendingInterrupt !== undefined) return true;
+    // A late negative cancellation is ambiguous. Wait for the original
+    // query's terminal lifecycle frames, never retry or close a successor.
+    if (context.unconfirmedInterruptInputs) {
+      for (const uuid of context.unconfirmedInterruptInputs) {
+        if (context.promptLifecycleByUuid.has(uuid)) return true;
+      }
+      delete context.unconfirmedInterruptInputs;
+    }
+    return false;
+  };
+
+  const stopConfirmationPending = () =>
+    new ProviderAdapterRequestError({
+      provider: PROVIDER,
+      method: "turn/interrupt",
+      detail: "Stop confirmation pending",
+    });
+
   const startTurn = Effect.fn("sendTurn")(function* (input: ProviderSendTurnInput) {
     let context = yield* requireSession(input.threadId);
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
@@ -6214,31 +6480,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       );
     });
 
-  const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
-    function* (threadId, turnId) {
-      const pending = pendingTurnStarts.get(threadId);
-      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
-      if (
-        turnId !== undefined &&
-        turnId !== activeTurnId &&
-        (activeTurnId !== undefined || pending !== undefined)
-      ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "turn/interrupt",
-          detail: "Claude no longer owns the requested turn.",
-        });
-      }
-      if (pending !== undefined) {
-        pending.stopped = true;
-        if (
-          activeTurnId === undefined ||
-          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
-        ) {
-          return;
-        }
-      }
-      const context = yield* requireSession(threadId);
+  const runInterrupt: (
+    context: ClaudeSessionContext,
+    interrupt: ClaudePendingInterrupt,
+  ) => Effect.Effect<void, ProviderAdapterError> = Effect.fn("runInterrupt")(
+    function* (context, interrupt) {
+      const threadId = context.session.threadId;
+      const isCurrentQuery = () => !context.stopped && sessions.get(threadId) === context;
+      const ownsTurn = () => isCurrentQuery() && context.turnState === interrupt.turnState;
+      if (!ownsTurn()) return yield* stopConfirmationPending();
+      const submittedUuids = new Set(context.promptLifecycleByUuid.keys());
 
       // An explicit Stop always ends context-window recovery. Mark it cancelled
       // before awaiting the interrupt so a compact result racing this call can
@@ -6247,7 +6498,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // Claude has nothing running to report a result for, so Cafe settles the
       // canonical turn as interrupted itself below. A command that already
       // started reports its own interrupted result instead.
-      const recoveryTurnState = context.turnState;
+      const recoveryTurnState = interrupt.turnState;
       const recovery = recoveryTurnState?.contextRecovery;
       const pendingRecoveryUuid =
         recovery === undefined || recovery.cancelled
@@ -6264,9 +6515,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (
             pendingRecoveryUuid === undefined ||
             !confirmedCancelledUuids.has(pendingRecoveryUuid) ||
-            context.turnState === undefined ||
-            context.turnState !== recoveryTurnState ||
-            context.turnState.contextRecovery !== recovery
+            !ownsTurn() ||
+            recoveryTurnState?.contextRecovery !== recovery
           ) {
             return;
           }
@@ -6275,17 +6525,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerInstanceId: boundInstanceId,
             stage: recovery?.stage ?? "unknown",
           });
+          if (!ownsTurn()) return;
           yield* finalizeTurnSegment(context, "interrupted");
+          if (!ownsTurn()) return;
           yield* completeTurn(context, "interrupted", undefined, undefined, {
             segmentAlreadyFinalized: true,
           });
         },
       );
 
+      // SDK control replies share stdout with streamed output. Wait for the
+      // original receipt when the journal applies pressure so a delayed
+      // response cannot retire a healthy session or invalidate queued input.
       const receipt = yield* Effect.tryPromise({
         try: () => context.query.interrupt(),
         catch: (cause) => toRequestError(threadId, "turn/interrupt", cause),
       });
+      if (!isCurrentQuery()) return yield* stopConfirmationPending();
 
       // Claude Code 2.1.239+ can also report queued UUIDs atomically cancelled
       // by an interrupt. The public SDK Query API still uses the wrapper-style
@@ -6294,7 +6550,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // local delivery ledger stale.
       let cancelledByInterruptCount = 0;
       for (const messageUuid of receipt?.cancelled ?? []) {
-        if (context.promptLifecycleByUuid.delete(messageUuid)) {
+        if (submittedUuids.has(messageUuid) && context.promptLifecycleByUuid.delete(messageUuid)) {
           cancelledByInterruptCount += 1;
           confirmedCancelledUuids.add(messageUuid);
         }
@@ -6308,12 +6564,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // not yet made them visible to the worker's receipt snapshot.
       const cancellationCandidates = new Set<string>();
       for (const [messageUuid, state] of context.promptLifecycleByUuid) {
-        if (state === "submitted" || state === "queued") {
+        if (submittedUuids.has(messageUuid) && (state === "submitted" || state === "queued")) {
           cancellationCandidates.add(messageUuid);
         }
       }
       for (const messageUuid of receipt?.still_queued ?? []) {
-        if (context.promptLifecycleByUuid.has(messageUuid)) {
+        if (submittedUuids.has(messageUuid) && context.promptLifecycleByUuid.has(messageUuid)) {
           cancellationCandidates.add(messageUuid);
         }
       }
@@ -6337,10 +6593,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const cancelAsyncMessage = context.query.cancelAsyncMessage;
       if (cancelAsyncMessage) {
         for (const messageUuid of cancellationCandidates) {
+          if (!isCurrentQuery()) return yield* stopConfirmationPending();
+          if (!context.promptLifecycleByUuid.has(messageUuid)) continue;
           const cancellation = yield* Effect.tryPromise({
             try: () => cancelAsyncMessage.call(context.query, messageUuid),
             catch: (cause) => toRequestError(threadId, "turn/cancelAsyncMessage", cause),
           }).pipe(Effect.exit);
+          if (!isCurrentQuery()) return yield* stopConfirmationPending();
           if (Exit.isSuccess(cancellation) && cancellation.value === true) {
             confirmedCancellationCount += 1;
             context.promptLifecycleByUuid.delete(messageUuid);
@@ -6365,10 +6624,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return;
       }
 
+      if (!ownsTurn() || (yield* Clock.currentTimeMillis) >= interrupt.deadline) {
+        if (isCurrentQuery()) context.unconfirmedInterruptInputs = cancellationCandidates;
+        return yield* stopConfirmationPending();
+      }
       // A false cancel result is ambiguous once Claude has dequeued a coalesced
       // batch. Retire the process instead of allowing an unconfirmed duplicate
       // to run after Cafe replays durable input through a fresh session.
-      yield* emitRuntimeWarning(
+      const publishWarning = emitRuntimeWarning(
         context,
         "Claude could not confirm cancellation of every queued input after interrupt; Cafe retired the provider session before accepting more input.",
         {
@@ -6382,9 +6645,83 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           messageLifecycleAdvertised: context.capabilities.has("msg_lifecycle_v1"),
         },
       );
+      if (!boundedHandoff) yield* publishWarning;
       yield* stopSessionInternal(context, {
         emitExitEvent: true,
+        ...(boundedHandoff ? { publishBeforeExit: publishWarning } : {}),
       });
+    },
+  );
+
+  const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
+    function* (threadId, turnId) {
+      const pending = pendingTurnStarts.get(threadId);
+      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
+      if (turnId !== undefined && turnId !== activeTurnId) {
+        const current = sessions.get(threadId);
+        if (
+          current &&
+          current.session.status === "ready" &&
+          activeTurnId === undefined &&
+          pending === undefined &&
+          !hasUnconfirmedInterrupt(current) &&
+          current.promptLifecycleByUuid.size === 0
+        )
+          return;
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/interrupt",
+          detail: "Claude no longer owns the requested turn.",
+        });
+      }
+      if (pending !== undefined) {
+        pending.stopped = true;
+        if (
+          activeTurnId === undefined ||
+          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
+        ) {
+          return;
+        }
+      }
+      const context = yield* requireSession(threadId);
+
+      const beginInterrupt = Effect.uninterruptible(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          if (context.pendingInterrupt !== undefined) return context.pendingInterrupt;
+          if (context.stopped || (turnId !== undefined && context.turnState?.turnId !== turnId)) {
+            return yield* stopConfirmationPending();
+          }
+          const interrupt: ClaudePendingInterrupt = {
+            turnState: context.turnState,
+            deadline: now + 20_000,
+            result: Deferred.makeUnsafe(),
+          };
+          context.pendingInterrupt = interrupt;
+          // Abort only the caller's wait. The original native receipt, and
+          // cancellation of its exact submitted UUIDs, can still arrive later.
+          yield* runInterrupt(context, interrupt).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                delete context.pendingInterrupt;
+              }).pipe(Effect.andThen(Deferred.done(interrupt.result, exit))),
+            ),
+            Effect.ignore,
+            Effect.interruptible,
+            Effect.forkIn(adapterScope),
+          );
+          return interrupt;
+        }),
+      );
+      const interrupt = yield* beginInterrupt;
+      const remaining = interrupt.deadline - (yield* Clock.currentTimeMillis);
+      if (remaining <= 0) return yield* stopConfirmationPending();
+      yield* Deferred.await(interrupt.result).pipe(
+        Effect.timeoutOrElse({
+          duration: remaining,
+          orElse: () => Effect.fail(stopConfirmationPending()),
+        }),
+      );
     },
   );
 
@@ -6476,6 +6813,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const pendingStart = pendingTurnStarts.get(input.threadId);
     if (pendingStart !== undefined) yield* Deferred.await(pendingStart.submitted);
     const context = yield* requireSession(input.threadId);
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     const turnState = context.turnState;
     const activeTurnId = context.session.activeTurnId ?? turnState?.turnId;
 
@@ -6513,6 +6851,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         detail: `Claude session '${input.threadId}' has no active turn to steer.`,
       });
     }
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     if (
       (input.runtimeMode !== undefined && input.runtimeMode !== context.session.runtimeMode) ||
       (input.interactionMode !== undefined &&
@@ -6575,9 +6914,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ([, context]) =>
         stopSessionInternal(context, {
           emitExitEvent: false,
+          teardown: true,
         }).pipe(
           Effect.catch((cause) =>
-            emitRuntimeError(context, "Failed to close Claude runtime query.", cause),
+            boundedHandoff
+              ? Effect.logWarning("Failed to close Claude runtime query during adapter shutdown.")
+              : emitRuntimeError(context, "Failed to close Claude runtime query.", cause),
           ),
         ),
       { discard: true },
@@ -6603,7 +6945,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     hasSession,
     stopAll,
     get streamEvents() {
-      return Stream.fromQueue(runtimeEventQueue);
+      return boundedHandoff
+        ? Stream.fromEffectRepeat(Queue.take(runtimeEventQueue))
+        : Stream.fromQueue(runtimeEventQueue);
     },
   } satisfies ClaudeAdapterShape;
 });

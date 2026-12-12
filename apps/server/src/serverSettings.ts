@@ -14,6 +14,10 @@ import {
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
   DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   DEFAULT_SERVER_SETTINGS,
+  GROK_API_DRIVER_KIND,
+  GROK_API_KEY_NAME,
+  GrokApiSettings,
+  isChatOnlyProviderKind,
   isProviderDriverKind,
   isRetiredProviderDriverKind,
   type ModelSelection,
@@ -41,7 +45,6 @@ import * as SchemaIssue from "effect/SchemaIssue";
 import * as Scope from "effect/Scope";
 import * as Context from "effect/Context";
 import * as Stream from "effect/Stream";
-import * as Cause from "effect/Cause";
 import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import { writeFileStringAtomically } from "./atomicWrite.ts";
 import { ServerConfig } from "./config.ts";
@@ -132,6 +135,64 @@ function redactProviderEnvironmentVariable(
   };
 }
 
+const decodeGrokApiSettingsOption = Schema.decodeUnknownOption(GrokApiSettings);
+const decodeGrokApiSettings = (config: unknown) =>
+  decodeGrokApiSettingsOption(config ?? {}, { onExcessProperty: "error" });
+
+function isGrokApiKey(value: string): boolean {
+  return value.length > 0 && value.length <= 512 && !/[^\x21-\x7e]/u.test(value);
+}
+
+function grokApiSettingsIssue(
+  instance: ProviderInstanceConfig,
+  source: "update" | "disk",
+): string | undefined {
+  if (decodeGrokApiSettings(instance.config)._tag === "None") {
+    return "Grok API configuration accepts an xAI model ID and paid usage consent.";
+  }
+  const environment = instance.environment ?? [];
+  if (environment.length === 0) return undefined;
+  const key = environment[0]!;
+  if (
+    environment.length !== 1 ||
+    key.name !== GROK_API_KEY_NAME ||
+    !key.sensitive ||
+    (key.value !== "" && (source === "disk" || key.valueRedacted || !isGrokApiKey(key.value)))
+  ) {
+    return "Configure one sensitive XAI_API_KEY for this Grok API instance.";
+  }
+  return undefined;
+}
+
+function sanitizePersistedGrokApiInstances(settings: ServerSettings): ServerSettings {
+  const providerInstances = { ...settings.providerInstances };
+  for (const [id, instance] of Object.entries(settings.providerInstances)) {
+    if (instance.driver !== GROK_API_DRIVER_KIND || !grokApiSettingsIssue(instance, "disk")) {
+      continue;
+    }
+    const { config: _config, environment: _environment, ...rest } = instance;
+    providerInstances[ProviderInstanceId.make(id)] = { ...rest, enabled: false };
+  }
+  return { ...settings, providerInstances };
+}
+
+function grokApiAccessConfiguration(instance: ProviderInstanceConfig | undefined) {
+  if (instance?.driver !== GROK_API_DRIVER_KIND || instance.enabled !== true) return undefined;
+  const config = decodeGrokApiSettings(instance.config);
+  if (config._tag === "None" || !config.value.allowPaidUsage || !config.value.model)
+    return undefined;
+  const environment = instance.environment ?? [];
+  const key = environment[0];
+  if (environment.length !== 1 || key?.name !== GROK_API_KEY_NAME || !key.sensitive)
+    return undefined;
+  return { model: config.value.model, key };
+}
+
+interface GrokApiCredentials {
+  readonly model: string;
+  readonly key: string;
+}
+
 export function redactServerSettingsForClient(settings: ServerSettings): ServerSettings {
   const providerInstances = Object.fromEntries(
     Object.entries(settings.providerInstances).map(([instanceId, instance]) => [
@@ -169,6 +230,11 @@ export interface ServerSettingsShape {
   /** Read the current settings. */
   readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+  /** Read durable consent and the exact instance credential without the settings cache. */
+  readonly readGrokApiCredentials: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<GrokApiCredentials | undefined, ServerSettingsError>;
+
   /** Patch settings and persist. Returns the new full settings object. */
   readonly updateSettings: (
     patch: ServerSettingsPatch,
@@ -200,6 +266,15 @@ export class ServerSettingsService extends Context.Service<
           start: Effect.void,
           ready: Effect.void,
           getSettings: Ref.get(currentSettingsRef),
+          readGrokApiCredentials: (instanceId) =>
+            Ref.get(currentSettingsRef).pipe(
+              Effect.map((settings) => {
+                const access = grokApiAccessConfiguration(settings.providerInstances[instanceId]);
+                return access && isGrokApiKey(access.key.value)
+                  ? { model: access.model, key: access.key.value }
+                  : undefined;
+              }),
+            ),
           updateSettings: (patch) =>
             Ref.get(currentSettingsRef).pipe(
               Effect.map((currentSettings) => applyServerSettingsPatch(currentSettings, patch)),
@@ -251,7 +326,9 @@ function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings
   const selection = settings.textGenerationModelSelection;
   const instanceConfig = settings.providerInstances[selection.instanceId];
   if (instanceConfig !== undefined) {
-    return (instanceConfig.enabled ?? true) && !isRetiredProviderDriverKind(instanceConfig.driver)
+    return (instanceConfig.enabled ?? true) &&
+      !isRetiredProviderDriverKind(instanceConfig.driver) &&
+      !isChatOnlyProviderKind(instanceConfig.driver)
       ? settings
       : fallbackTextGenerationProvider(settings);
   }
@@ -269,7 +346,12 @@ function resolveTextGenerationProvider(settings: ServerSettings): ServerSettings
 
 function fallbackTextGenerationProvider(settings: ServerSettings): ServerSettings {
   const fallbackEntry = Object.entries(settings.providers).find(
-    ([provider, config]) => config.enabled && !isRetiredProviderDriverKind(provider),
+    ([provider, config]) =>
+      config.enabled &&
+      !isRetiredProviderDriverKind(provider) &&
+      !isChatOnlyProviderKind(
+        settings.providerInstances[ProviderInstanceId.make(provider)]?.driver ?? provider,
+      ),
   );
   const fallback = fallbackEntry ? ProviderDriverKind.make(fallbackEntry[0]) : undefined;
   if (!fallback) {
@@ -375,11 +457,10 @@ const makeServerSettings = Effect.gen(function* () {
     if (decoded._tag === "Failure") {
       yield* Effect.logWarning("failed to parse settings.json, using defaults", {
         path: settingsPath,
-        issues: Cause.pretty(decoded.cause),
       });
       return DEFAULT_SERVER_SETTINGS;
     }
-    return stripRetiredProviderInstances(decoded.value);
+    return sanitizePersistedGrokApiInstances(stripRetiredProviderInstances(decoded.value));
   });
 
   const settingsCache = yield* Cache.make<typeof cacheKey, ServerSettings, ServerSettingsError>({
@@ -791,14 +872,31 @@ const makeServerSettings = Effect.gen(function* () {
       Effect.flatMap(materializeProviderEnvironmentSecrets),
       Effect.map(resolveTextGenerationProvider),
     ),
+    readGrokApiCredentials: (instanceId) =>
+      Effect.gen(function* () {
+        // The daemon can serve a turn before its settings watcher sees an edit.
+        const settings = yield* loadSettingsFromDisk;
+        const access = grokApiAccessConfiguration(settings.providerInstances[instanceId]);
+        if (!access?.key.valueRedacted) return undefined;
+        const secret = yield* secretStore
+          .get(providerEnvironmentSecretName({ instanceId, name: GROK_API_KEY_NAME }))
+          .pipe(
+            Effect.mapError(() => toSettingsError("Could not read the xAI API key.", undefined)),
+          );
+        const key = secret ? textDecoder.decode(secret) : "";
+        return isGrokApiKey(key) ? { model: access.model, key } : undefined;
+      }),
     updateSettings: (patch) =>
       writeSemaphore.withPermits(1)(
         Effect.gen(function* () {
           const current = yield* getSettingsFromCache;
-          const nextWithProviderSecrets = yield* persistOpenCodeServerPasswords(
-            current,
-            stripRetiredProviderInstances(applyServerSettingsPatch(current, patch)),
-          );
+          const proposed = stripRetiredProviderInstances(applyServerSettingsPatch(current, patch));
+          for (const instance of Object.values(proposed.providerInstances)) {
+            if (instance.driver !== GROK_API_DRIVER_KIND) continue;
+            const issue = grokApiSettingsIssue(instance, "update");
+            if (issue) return yield* new ServerSettingsError({ settingsPath, detail: issue });
+          }
+          const nextWithProviderSecrets = yield* persistOpenCodeServerPasswords(current, proposed);
           const nextPersisted = yield* persistProviderEnvironmentSecrets(
             current,
             nextWithProviderSecrets,

@@ -140,6 +140,7 @@ export interface DesktopWindowShape {
   readonly activate: Effect.Effect<void, DesktopWindowError>;
   readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
   readonly handleBackendReady: Effect.Effect<void, DesktopWindowError>;
+  readonly invalidateLocalEnvironmentBootstrap: Effect.Effect<void>;
   readonly dispatchMenuAction: (action: string) => Effect.Effect<void, DesktopWindowError>;
   readonly syncAppearance: Effect.Effect<void>;
   readonly getWindowOpacityState: Effect.Effect<DesktopWindowOpacityState>;
@@ -591,6 +592,23 @@ const make = Effect.gen(function* () {
       yield* logWindowInfo("backend ready", { source: "http" });
       yield* createMainIfBackendReady;
     }).pipe(Effect.withSpan("desktop.window.handleBackendReady")),
+    invalidateLocalEnvironmentBootstrap: Effect.gen(function* () {
+      const main = Option.getOrUndefined(yield* electronWindow.main);
+      if (!main || main.isDestroyed()) {
+        return;
+      }
+      // A closing renderer may disappear during a backend restart. Its
+      // replacement reads from the current configuration on demand.
+      yield* Effect.try({
+        try: () => {
+          const contents = main.webContents;
+          if (!contents.isDestroyed()) {
+            contents.send(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL);
+          }
+        },
+        catch: (cause) => cause,
+      }).pipe(Effect.ignore);
+    }).pipe(Effect.withSpan("desktop.window.invalidateLocalEnvironmentBootstrap")),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action) {
       yield* Effect.annotateCurrentSpan({ action });
       const existingWindow = yield* electronWindow.focusedMainOrFirst;

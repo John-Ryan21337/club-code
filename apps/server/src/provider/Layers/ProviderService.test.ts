@@ -17,6 +17,7 @@ import type {
 import {
   ApprovalRequestId,
   EventId,
+  GROK_API_DRIVER_KIND,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionStartInput,
@@ -30,6 +31,7 @@ import { beforeEach } from "vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
@@ -62,6 +64,7 @@ import { makeProviderServiceLive } from "./ProviderService.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { reconcileStoppedRuntimeSessions } from "../../persistence/RuntimeSessionReconciliation.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
 import type { ProviderSessionRuntimeRepositoryError } from "../../persistence/Errors.ts";
 import { ProviderSessionRuntimeRepository } from "../../persistence/Services/ProviderSessionRuntime.ts";
@@ -348,7 +351,7 @@ function makeProviderServiceLayer() {
       Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
     ),
     directoryLayer,
-
+    SqlitePersistenceMemory,
     runtimeRepositoryLayer,
     NodeServices.layer,
   ).pipe(
@@ -692,6 +695,68 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("requires exact manual send authority for the bound Grok adapter", () =>
+  Effect.gen(function* () {
+    const instanceId = ProviderInstanceId.make("paid_workspace");
+    const otherInstanceId = ProviderInstanceId.make("another_paid_workspace");
+    const modelSelection = { instanceId, model: "grok-fixture" };
+    const grok = makeFakeCodexAdapter(GROK_API_DRIVER_KIND);
+    const base = makeAdapterRegistryMock({ [GROK_API_DRIVER_KIND]: grok.adapter });
+    const registry: ProviderAdapterRegistryShape = {
+      ...base,
+      getByInstance: () => Effect.succeed(grok.adapter),
+      listInstances: () => Effect.succeed([instanceId]),
+      getInstanceInfo: () =>
+        Effect.succeed({
+          instanceId,
+          driverKind: GROK_API_DRIVER_KIND,
+          displayName: undefined,
+          enabled: true,
+          continuationIdentity: {
+            driverKind: GROK_API_DRIVER_KIND,
+            continuationKey: "fixture",
+          },
+        }),
+    };
+    const directoryLayer = ProviderSessionDirectoryLive.pipe(
+      Layer.provide(ProviderSessionRuntimeRepositoryLive),
+      Layer.provide(SqlitePersistenceMemory),
+    );
+    const providerLayer = makeProviderServiceLive().pipe(
+      Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+      Layer.provide(directoryLayer),
+      Layer.provide(defaultServerSettingsLayer),
+      Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+    );
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-paid-workspace");
+      yield* provider.startSession(threadId, {
+        provider: GROK_API_DRIVER_KIND,
+        providerInstanceId: instanceId,
+        threadId,
+        runtimeMode: "approval-required",
+        modelSelection,
+      });
+      const input = { threadId, input: "Only send with exact authority", modelSelection };
+      const unauthorized = yield* provider.sendTurn(input).pipe(Effect.flip);
+      assert.instanceOf(unauthorized, ProviderAdapterRequestError);
+      const mismatched = yield* provider
+        .sendTurn({
+          ...input,
+          paidApiManualSendInstanceId: otherInstanceId,
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(mismatched, ProviderAdapterRequestError);
+      assert.equal(grok.sendTurn.mock.calls.length, 0);
+
+      yield* provider.sendTurn({ ...input, paidApiManualSendInstanceId: instanceId });
+      assert.equal(grok.sendTurn.mock.calls.length, 1);
+      assert.include(grok.sendTurn.mock.calls[0]?.[0]?.input, input.input);
+    }).pipe(Effect.provide(providerLayer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("ProviderServiceLive rejects new sessions for disabled custom instances", () =>
   Effect.gen(function* () {
     const instanceId = ProviderInstanceId.make("codex_personal");
@@ -806,6 +871,75 @@ it.effect("ProviderServiceLive writes canonical events to the emitting thread se
     assert.equal(canonicalEvents.length, 1);
     assert.equal(canonicalEvents[0]?.threadId, "thread-canonical-thread-segment");
     assert.deepEqual(canonicalThreadIds, ["thread-canonical-thread-segment"]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("bounds the daemon journal handoff independently of ancillary subscribers", () =>
+  Effect.gen(function* () {
+    const codex = makeFakeCodexAdapter();
+    const logged: ProviderRuntimeEvent[] = [];
+    const registry = makeAdapterRegistryMock({
+      [ProviderDriverKind.make("codex")]: codex.adapter,
+    });
+    const directoryLayer = ProviderSessionDirectoryLive.pipe(
+      Layer.provide(
+        ProviderSessionRuntimeRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
+      ),
+    );
+    const providerLayer = makeProviderServiceLive({
+      boundedJournalHandoff: true,
+      canonicalEventLogger: {
+        filePath: "memory://daemon-journal-handoff",
+        write: (event) =>
+          Effect.sync(() => {
+            logged.push(event as ProviderRuntimeEvent);
+          }),
+        close: () => Effect.void,
+      },
+    }).pipe(
+      Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+      Layer.provide(directoryLayer),
+      Layer.provide(defaultServerSettingsLayer),
+      Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+    );
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      yield* Stream.runForEach(provider.streamEvents, () => Effect.never).pipe(Effect.forkChild);
+      yield* advanceTestClock(10);
+      const events = Array.from(
+        { length: 7 },
+        (_, index) =>
+          ({
+            eventId: asEventId(`evt-bounded-handoff-${index}`),
+            provider: ProviderDriverKind.make("codex"),
+            threadId: asThreadId("thread-bounded-handoff"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+            type: "turn.completed",
+            payload: { state: "completed" },
+          }) satisfies ProviderRuntimeEvent,
+      );
+      for (const event of events) codex.emit(event);
+      yield* advanceTestClock(20);
+      const expectedIds = events.map((event) => event.eventId);
+      assert.ok(logged.length > 0 && logged.length < events.length);
+      assert.deepEqual(
+        logged.map((event) => event.eventId),
+        expectedIds.slice(0, logged.length),
+      );
+
+      assert.ok(provider.subscribeCanonicalEvents);
+      const canonicalEvents = yield* provider.subscribeCanonicalEvents();
+      const delivered = yield* canonicalEvents.pipe(Stream.take(events.length), Stream.runCollect);
+      assert.deepEqual(
+        delivered.map((event) => event.eventId),
+        expectedIds,
+      );
+      assert.deepEqual(
+        logged.map((event) => event.eventId),
+        expectedIds,
+      );
+    }).pipe(Effect.provide(providerLayer));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -1130,6 +1264,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(startPayload.threadId, session.threadId);
       }
       assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+    }),
+  );
+
+  it.effect("bounds an unconfirmed native turn interrupt before the HTTP timeout", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("stop-pending");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const turn = yield* provider.sendTurn({ threadId, input: "First prompt" });
+      const started = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      routing.codex.interruptTurn.mockImplementation(() =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+        ),
+      );
+
+      const request = yield* provider
+        .interruptTurn({ threadId, turnId: turn.turnId })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("27 seconds");
+      const error = yield* Fiber.join(request);
+      assert.instanceOf(error, ProviderAdapterRequestError);
+      assert.equal(error.detail, "Stop confirmation pending");
+      yield* Deferred.await(interrupted);
+      assert.deepEqual(routing.codex.interruptTurn.mock.calls, [[threadId, turn.turnId]]);
+      assert.deepEqual(routing.codex.stopSession.mock.calls, []);
     }),
   );
 
@@ -2410,7 +2578,66 @@ const fanout = makeProviderServiceLayer();
 fanout.layer("ProviderServiceLive fanout", (it) => {
   beforeEach(fanout.reset);
 
-  it.effect("persists stopped runtime state when an adapter session exits", () =>
+  it.effect("keeps a pending successor through an old bare exit and a reaper sweep", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const sql = yield* SqlClient.SqlClient;
+      const repository = yield* ProviderSessionRuntimeRepository;
+      const threadId = asThreadId("successor-awaiting-native-id");
+      const requestedAt = "2026-01-01T00:00:00.000Z";
+      yield* provider.startSession(threadId, {
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "approval-required",
+      });
+      yield* sql`INSERT INTO projection_thread_sessions(thread_id, status, provider_name, updated_at)
+        VALUES (${threadId}, 'starting', 'codex', ${requestedAt})`;
+      yield* sql`INSERT INTO projection_turns(thread_id, state, pending_message_id, requested_at, checkpoint_files_json)
+        VALUES (${threadId}, 'pending', 'pending-successor', ${requestedAt}, '[]')`;
+      const started = yield* Deferred.make<void>();
+      const ack = yield* Deferred.make<void>();
+      const turnId = asTurnId("new-turn");
+      fanout.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(ack)),
+          Effect.as({ threadId, turnId }),
+        ),
+      );
+      const sending = yield* provider.sendTurn({ threadId, input: "new" }).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const consumer = yield* provider.streamEvents.pipe(
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* advanceTestClock(50);
+      fanout.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("old-bare-exit"),
+        provider: CODEX_DRIVER,
+        createdAt: "2026-01-01T00:00:10.000Z",
+        threadId,
+        payload: {},
+      });
+      yield* Fiber.join(consumer);
+      yield* reconcileStoppedRuntimeSessions;
+      const [session] =
+        yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id = ${threadId}`;
+      const [pending] =
+        yield* sql`SELECT state FROM projection_turns WHERE thread_id = ${threadId}`;
+      assert.equal(session?.status, "starting");
+      assert.equal(pending?.state, "pending");
+      assert.notEqual(
+        Option.getOrThrow(yield* repository.getByThreadId({ threadId })).status,
+        "stopped",
+      );
+      yield* Deferred.succeed(ack, undefined);
+      assert.equal((yield* Fiber.join(sending)).turnId, turnId);
+    }),
+  );
+
+  it.effect("persists stopped runtime state when the active adapter turn exits", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
       const runtimeRepository = yield* ProviderSessionRuntimeRepository;
@@ -2422,7 +2649,7 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
         runtimeMode: "full-access",
       });
 
-      yield* provider.sendTurn({
+      const turn = yield* provider.sendTurn({
         threadId: session.threadId,
         input: "before exit",
         attachments: [],
@@ -2435,6 +2662,7 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
         provider: ProviderDriverKind.make("codex"),
         createdAt: "2026-01-01T00:00:10.000Z",
         threadId: session.threadId,
+        turnId: turn.turnId,
         payload: {
           reason: "Codex App Server exited with code 1.",
         },
@@ -2454,6 +2682,104 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
       assert.equal(runtimePayload.lastRuntimeEventAt, "2026-01-01T00:00:10.000Z");
     }),
   );
+
+  for (const eventType of ["session.exited", "turn.completed", "turn.aborted"] as const) {
+    it.effect(`fences ${eventType} against the current runtime binding`, () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const runtimeRepository = yield* ProviderSessionRuntimeRepository;
+        const currentTurnId = asTurnId("turn-current");
+        const staleTurnId = asTurnId("turn-retired");
+        const eventTime = "2026-01-01T00:00:10.000Z";
+        const fixtures = [
+          { name: "older-turn", eventTurnId: staleTurnId },
+          { name: "untagged-active" },
+          { name: "different-instance", instance: ProviderInstanceId.make("codex_successor") },
+          {
+            name: "different-driver",
+            driver: CLAUDE_AGENT_DRIVER,
+            instance: claudeAgentInstanceId,
+          },
+          { name: "missing-binding", missing: true },
+          { name: "legacy-owner", instance: null, applied: true },
+          { name: "untagged-idle", idle: true, applied: eventType !== "session.exited" },
+          ...(eventType === "session.exited"
+            ? [{ name: "stale-during-start", idle: true, eventTurnId: staleTurnId }]
+            : []),
+        ];
+        const consumer = yield* provider.streamEvents.pipe(
+          Stream.take(fixtures.length),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* advanceTestClock(50);
+
+        const emitAndRead = yield* Effect.forEach(fixtures, (fixture) =>
+          Effect.gen(function* () {
+            const threadId = asThreadId(`thread-${eventType}-${fixture.name}`);
+            const eventId = asEventId(`event-${eventType}-${fixture.name}`);
+            if (!fixture.missing) {
+              yield* runtimeRepository.upsert({
+                threadId,
+                providerName: fixture.driver ?? CODEX_DRIVER,
+                providerInstanceId:
+                  fixture.instance === undefined ? codexInstanceId : fixture.instance,
+                adapterKey: "existing-adapter",
+                runtimeMode: "approval-required",
+                status: "running",
+                lastSeenAt: "2026-01-01T00:00:05.000Z",
+                resumeCursor: { opaque: "preserve-current-cursor" },
+                runtimePayload: {
+                  activeTurnId: fixture.idle ? null : currentTurnId,
+                  lastError: "previous error",
+                  modelSelection: { model: "current model" },
+                },
+              });
+            }
+            const before = yield* runtimeRepository.getByThreadId({ threadId });
+            fanout.codex.emit({
+              type: eventType,
+              eventId,
+              provider: CODEX_DRIVER,
+              createdAt: eventTime,
+              threadId,
+              ...(fixture.name === "untagged-active" || fixture.name === "untagged-idle"
+                ? {}
+                : { turnId: fixture.eventTurnId ?? currentTurnId }),
+              ...(eventType === "turn.completed" ? { payload: { state: "completed" } } : {}),
+            });
+            return { fixture, before, eventId, threadId };
+          }),
+        );
+
+        const events = yield* Fiber.join(consumer);
+        assert.deepEqual(
+          Array.from(events, (event) => event.eventId),
+          emitAndRead.map(({ eventId }) => eventId),
+        );
+        for (const { fixture, before, threadId } of emitAndRead) {
+          const after = yield* runtimeRepository.getByThreadId({ threadId });
+          if (!fixture.applied) {
+            assert.deepEqual(after, before, fixture.name);
+            continue;
+          }
+          const persisted = Option.getOrThrow(after);
+          assert.equal(persisted.providerInstanceId, codexInstanceId);
+          assert.equal(persisted.status, eventType === "session.exited" ? "stopped" : "running");
+          assert.equal(persisted.adapterKey, "existing-adapter");
+          assert.equal(persisted.runtimeMode, "approval-required");
+          assert.deepEqual(persisted.resumeCursor, { opaque: "preserve-current-cursor" });
+          assert.deepInclude(persisted.runtimePayload as Record<string, unknown>, {
+            activeTurnId: null,
+            lastError: eventType === "turn.aborted" ? "Turn aborted" : null,
+            lastRuntimeEvent: eventType,
+            lastRuntimeEventAt: eventTime,
+            modelSelection: { model: "current model" },
+          });
+        }
+      }),
+    );
+  }
 
   it.effect("fans out adapter turn completion events", () =>
     Effect.gen(function* () {

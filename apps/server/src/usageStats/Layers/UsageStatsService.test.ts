@@ -98,6 +98,7 @@ const withHarness = <A, E>(body: (harness: Harness) => Effect.Effect<A, E, Scope
           ...DEFAULT_SERVER_SETTINGS,
           usageStatsEnabled,
         })),
+        readGrokApiCredentials: () => Effect.succeed(undefined),
         updateSettings: () => unsupported(),
         streamChanges: Stream.fromPubSub(settingsPubSub),
       } as ServerSettingsShape;
@@ -212,6 +213,68 @@ function runningSession(
 }
 
 describe("UsageStatsService", () => {
+  it.effect(
+    "reads the canonical accounting ledger in details without recording hot-stream observations",
+    () =>
+      withHarness((harness) =>
+        Effect.gen(function* () {
+          const base = {
+            ...providerEventBase(THREAD_1, "accounting-1"),
+            createdAt: new Date(0).toISOString(),
+            type: "thread.usage-accounting.updated",
+          };
+          const observation = (revision: number, inputTokens: number) => ({
+            ...base,
+            eventId: "accounting-" + revision,
+            payload: {
+              scopeId: "66bd3439-7e2e-4a42-82f7-4eb8f162a31a",
+              revision,
+              role: "child" as const,
+              completeness: "input-only" as const,
+              models: [
+                {
+                  model: "sol",
+                  inputTokens,
+                  cachedInputTokens: 0,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 0,
+                  reasoningOutputTokens: 0,
+                },
+              ],
+            },
+          });
+
+          yield* harness.repository.recordAccountingSnapshot({
+            day: localDayKey(Date.parse(base.createdAt)),
+            provider: CODEX,
+            enabled: true,
+            snapshot: observation(1, 75).payload,
+          });
+          yield* harness.emitProvider(observation(2, 950));
+          const freshService = yield* harness.rebuildService;
+
+          const detail = yield* freshService.get;
+          assert.deepStrictEqual(detail.accountingDays, [
+            {
+              day: localDayKey(Date.parse(base.createdAt)),
+              provider: CODEX,
+              role: "child",
+              model: "sol",
+              inputTokens: 75,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+            },
+          ]);
+          assert.deepStrictEqual(detail.days, []);
+          assert.deepStrictEqual(detail.tokenBreakdown, []);
+          const live = yield* freshService.snapshot;
+          assert.isFalse("accountingDays" in live);
+        }),
+      ),
+  );
+
   it.effect("counts user chat messages and persists them on flush", () =>
     withHarness((harness) =>
       Effect.gen(function* () {

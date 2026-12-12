@@ -167,6 +167,7 @@ function makeLifecycleHarness(options?: {
       }),
       createMainIfBackendReady: Effect.void,
       handleBackendReady: Effect.void,
+      invalidateLocalEnvironmentBootstrap: Effect.void,
       dispatchMenuAction: () => Effect.void,
       syncAppearance: Effect.void,
       getWindowOpacityState: Effect.succeed({

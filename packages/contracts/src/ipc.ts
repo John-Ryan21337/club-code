@@ -87,6 +87,8 @@ import type {
   ClientOrchestrationCommand,
   OrchestrationShellSnapshot,
   OrchestrationShellStreamItem,
+  GetThreadAgentConversationsInput,
+  GetThreadAgentConversationsResult,
   OrchestrationThreadTurnActivityPage,
   OrchestrationThreadTurnActivityPageInput,
   OrchestrationThreadTurnWorkLogPresenceInput,
@@ -800,6 +802,9 @@ export interface EnvironmentApi {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
     getDeletedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    getThreadAgentConversations: (
+      input: GetThreadAgentConversationsInput,
+    ) => Promise<GetThreadAgentConversationsResult>;
     getThreadTurnActivityPage: (
       input: OrchestrationThreadTurnActivityPageInput,
     ) => Promise<OrchestrationThreadTurnActivityPage>;

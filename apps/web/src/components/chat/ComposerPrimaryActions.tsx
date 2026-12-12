@@ -26,6 +26,7 @@ interface ComposerPrimaryActionsProps {
   hasSendableContent: boolean;
   canQueueDuringHandoff: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
+  sendLabel?: string | undefined;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
   onImplementPlanInNewThread: () => void;
@@ -77,6 +78,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   hasSendableContent,
   canQueueDuringHandoff,
   preserveComposerFocusOnPointerDown = false,
+  sendLabel = "Send message",
   onPreviousPendingQuestion,
   onInterrupt,
   onImplementPlanInNewThread,
@@ -264,7 +266,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                 ? "Preparing worktree"
                 : isSendBusy
                   ? "Sending"
-                  : "Send message"
+                  : sendLabel
       }
     >
       {(isConnecting || isSendBusy) && !canQueueDuringHandoff ? (

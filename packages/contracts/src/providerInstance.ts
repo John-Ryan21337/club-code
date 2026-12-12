@@ -70,6 +70,25 @@ const slugSchema = TrimmedNonEmptyString.check(
 export const ProviderDriverKind = slugSchema.pipe(Schema.brand("ProviderDriverKind"));
 export type ProviderDriverKind = typeof ProviderDriverKind.Type;
 
+export const ACP_CHAT_PROVIDER_LABELS = {
+  gemini: "Gemini (Antigravity CLI)",
+  axiom: "Axiom",
+} as const;
+
+export const GROK_API_DRIVER_KIND = ProviderDriverKind.make("grokApi");
+export const GROK_API_LABEL = "Grok API (paid)";
+export const GROK_API_KEY_NAME = "XAI_API_KEY";
+
+export type AcpChatProviderKind = keyof typeof ACP_CHAT_PROVIDER_LABELS;
+
+export function isAcpChatProviderKind(value: string): value is AcpChatProviderKind {
+  return Object.hasOwn(ACP_CHAT_PROVIDER_LABELS, value);
+}
+
+export function isChatOnlyProviderKind(value: string): boolean {
+  return isAcpChatProviderKind(value) || value === GROK_API_DRIVER_KIND;
+}
+
 const isProviderDriverKindValue = Schema.is(ProviderDriverKind);
 export const isProviderDriverKind = (value: unknown): value is ProviderDriverKind =>
   isProviderDriverKindValue(value);

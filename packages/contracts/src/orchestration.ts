@@ -45,6 +45,7 @@ export const ORCHESTRATION_WS_METHODS = {
   getArchivedShellSnapshot: "orchestration.getArchivedShellSnapshot",
   getDeletedShellSnapshot: "orchestration.getDeletedShellSnapshot",
   getThreadTurnWorkLogPresence: "orchestration.getThreadTurnWorkLogPresence",
+  getThreadAgentConversations: "orchestration.getThreadAgentConversations",
   getThreadTurnActivityPage: "orchestration.getThreadTurnActivityPage",
   hardDeleteThread: "orchestration.hardDeleteThread",
   repairAssistantMessageFromProviderJournal:
@@ -519,6 +520,8 @@ export const OrchestrationLatestTurn = Schema.Struct({
   completedAt: Schema.NullOr(IsoDateTime),
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
+  /** A repair of an earlier turn does not authorize another send. */
+  recovered: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationLatestTurn = typeof OrchestrationLatestTurn.Type;
 
@@ -941,6 +944,7 @@ export const ThreadManualFollowUpCancelCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   followUpId: ManualFollowUpId,
+  dismissActivationCommandId: Schema.optional(CommandId),
   createdAt: IsoDateTime,
 });
 
@@ -1017,6 +1021,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
   bootstrap: Schema.optional(ThreadTurnStartBootstrap),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   dispatchSource: Schema.optional(TurnDispatchSource),
+  automaticRecovery: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 
@@ -1212,7 +1217,33 @@ const ThreadSessionSetCommand = Schema.Struct({
   threadId: ThreadId,
   session: OrchestrationSession,
   terminalTurnRecovery: Schema.optional(TerminalTurnRecoveryReason),
+  expectedTerminalOwner: Schema.optional(
+    Schema.Struct({
+      session: Schema.NullOr(OrchestrationSession),
+      latestTurnId: Schema.NullOr(TurnId),
+    }),
+  ),
+  expectedPendingTurnStart: Schema.optional(
+    Schema.Struct({
+      messageId: MessageId,
+      requestedAt: IsoDateTime,
+    }),
+  ),
   createdAt: IsoDateTime,
+});
+
+const ReconciledTerminalTurnState = Schema.Literals(["completed", "error", "interrupted"]);
+
+const ThreadSessionReconcileTerminalCommand = Schema.Struct({
+  type: Schema.Literal("thread.session.reconcile-terminal"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  provider: ProviderDriverKind,
+  providerInstanceId: ProviderInstanceId,
+  expectedSessionUpdatedAt: IsoDateTime,
+  completedAt: IsoDateTime,
+  state: ReconciledTerminalTurnState,
 });
 
 const ThreadManualFollowUpAcceptCommand = Schema.Struct({
@@ -1245,6 +1276,8 @@ const ThreadManualFollowUpDeferCommand = Schema.Struct({
 
 const ThreadMessageAssistantDeltaCommand = Schema.Struct({
   type: Schema.Literal("thread.message.assistant.delta"),
+  // Internal projection metadata, never part of the canonical chat event.
+  providerCursor: Schema.optional(Schema.Number),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
@@ -1255,10 +1288,22 @@ const ThreadMessageAssistantDeltaCommand = Schema.Struct({
 
 const ThreadMessageAssistantCompleteCommand = Schema.Struct({
   type: Schema.Literal("thread.message.assistant.complete"),
+  // Internal projection metadata, never part of the canonical chat event.
+  providerCursor: Schema.optional(Schema.Number),
   commandId: CommandId,
   threadId: ThreadId,
   messageId: MessageId,
   finalText: Schema.optional(Schema.String),
+  // Internal compare-and-set. Null requires that no row already owns the ID.
+  expectedAssistantProjection: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        text: Schema.String,
+        streaming: Schema.Boolean,
+      }),
+    ),
+  ),
+  expectedRepairSession: Schema.optional(OrchestrationSession),
   turnId: Schema.optional(TurnId),
   createdAt: IsoDateTime,
 });
@@ -1329,6 +1374,7 @@ const ThreadGoalSyncCommand = Schema.Struct({
 
 const InternalOrchestrationCommand = Schema.Union([
   ThreadSessionSetCommand,
+  ThreadSessionReconcileTerminalCommand,
   ThreadManualFollowUpAcceptCommand,
   ThreadManualFollowUpReleaseCommand,
   ThreadManualFollowUpDeferCommand,
@@ -1384,6 +1430,7 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.reverted",
   "thread.session-stop-requested",
   "thread.session-set",
+  "thread.session-terminal-reconciled",
   "thread.goal-set-requested",
   "thread.goal-clear-requested",
   "thread.goal-synced",
@@ -1607,6 +1654,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
   ),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   dispatchSource: Schema.optional(TurnDispatchSource),
+  // Set by the decider when a command requests a new manual send.
+  manualSend: Schema.optional(Schema.Literal(true)),
   manualFollowUpId: Schema.optional(ManualFollowUpId),
   manualFollowUpActivationCommandId: Schema.optional(CommandId),
   createdAt: IsoDateTime,
@@ -1661,6 +1710,15 @@ export const ThreadSessionSetPayload = Schema.Struct({
   threadId: ThreadId,
   session: OrchestrationSession,
   terminalTurnRecovery: Schema.optional(TerminalTurnRecoveryReason),
+});
+
+const ThreadSessionTerminalReconciledPayload = Schema.Struct({
+  threadId: ThreadId,
+  turnId: TurnId,
+  session: OrchestrationSession,
+  expectedSessionUpdatedAt: IsoDateTime,
+  completedAt: IsoDateTime,
+  state: ReconciledTerminalTurnState,
 });
 
 export const ThreadGoalSetRequestedPayload = Schema.Struct({
@@ -1896,6 +1954,11 @@ export const OrchestrationEvent = Schema.Union([
   }),
   Schema.Struct({
     ...EventBaseFields,
+    type: Schema.Literal("thread.session-terminal-reconciled"),
+    payload: ThreadSessionTerminalReconciledPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
     type: Schema.Literal("thread.goal-set-requested"),
     payload: ThreadGoalSetRequestedPayload,
   }),
@@ -2068,6 +2131,71 @@ export const ProviderThreadAssistantMessagesRepairResult = Schema.Struct({
 export type ProviderThreadAssistantMessagesRepairResult =
   typeof ProviderThreadAssistantMessagesRepairResult.Type;
 
+export const AGENT_CONVERSATION_PAGE_SIZE = 20;
+export const AGENT_CONVERSATION_LABEL_LIMIT = 150;
+export const AGENT_CONVERSATION_ENTRY_LIMIT = 8_000;
+const AgentConversationId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
+
+export const AgentConversationKey = Schema.Struct({
+  provider: Schema.Literals(["codex", "claudeAgent"]),
+  id: AgentConversationId,
+});
+export type AgentConversationKey = typeof AgentConversationKey.Type;
+
+const AgentConversationCursor = Schema.Struct({
+  createdAt: IsoDateTime,
+  activityId: AgentConversationId,
+});
+export type AgentConversationCursor = typeof AgentConversationCursor.Type;
+
+const AgentConversationSource = Schema.Struct({
+  ...AgentConversationKey.fields,
+  activityId: AgentConversationId,
+});
+
+export const AgentConversationSummary = Schema.Struct({
+  ...AgentConversationSource.fields,
+  label: Schema.String.check(Schema.isMaxLength(AGENT_CONVERSATION_LABEL_LIMIT)),
+  turnId: Schema.NullOr(TurnId),
+  startedAt: IsoDateTime,
+});
+export type AgentConversationSummary = typeof AgentConversationSummary.Type;
+
+export const AgentConversationEntry = Schema.Struct({
+  id: AgentConversationId,
+  kind: Schema.Literals(["reply", "progress", "completed", "failed", "stopped"]),
+  text: Schema.String.check(Schema.isMaxLength(AGENT_CONVERSATION_ENTRY_LIMIT)),
+  createdAt: IsoDateTime,
+});
+export type AgentConversationEntry = typeof AgentConversationEntry.Type;
+
+export const GetThreadAgentConversationsInput = Schema.Struct({
+  projectId: ProjectId,
+  threadId: ThreadId,
+  child: Schema.optionalKey(AgentConversationSource),
+  before: Schema.optionalKey(AgentConversationCursor),
+});
+export type GetThreadAgentConversationsInput = typeof GetThreadAgentConversationsInput.Type;
+
+export const GetThreadAgentConversationsResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("list"),
+    children: Schema.Array(AgentConversationSummary).check(
+      Schema.isMaxLength(AGENT_CONVERSATION_PAGE_SIZE),
+    ),
+    nextBefore: Schema.NullOr(AgentConversationCursor),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("detail"),
+    entries: Schema.Array(AgentConversationEntry).check(
+      Schema.isMaxLength(AGENT_CONVERSATION_PAGE_SIZE),
+    ),
+    nextBefore: Schema.NullOr(AgentConversationCursor),
+  }),
+  Schema.Struct({ kind: Schema.Literal("unavailable") }),
+]);
+export type GetThreadAgentConversationsResult = typeof GetThreadAgentConversationsResult.Type;
+
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
@@ -2096,6 +2224,10 @@ export const OrchestrationRpcSchemas = {
   repairThreadAssistantMessages: {
     input: ProviderThreadAssistantMessagesRepairInput,
     output: ProviderThreadAssistantMessagesRepairResult,
+  },
+  getThreadAgentConversations: {
+    input: GetThreadAgentConversationsInput,
+    output: GetThreadAgentConversationsResult,
   },
   getThreadTurnActivityPage: {
     input: OrchestrationThreadTurnActivityPageInput,

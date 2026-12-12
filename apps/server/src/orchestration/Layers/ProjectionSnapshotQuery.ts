@@ -53,6 +53,7 @@ import { ProjectionThreadProposedPlan } from "../../persistence/Services/Project
 import { ProjectionThreadSession } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionThread } from "../../persistence/Services/ProjectionThreads.ts";
 import { RepositoryIdentityResolver } from "../../project/Services/RepositoryIdentityResolver.ts";
+import { makeThreadAgentConversationQuery } from "../ThreadAgentConversations.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
   ProjectionSnapshotQuery,
@@ -108,6 +109,7 @@ const ProjectionLatestTurnDbRowSchema = Schema.Struct({
   requestedAt: IsoDateTime,
   startedAt: Schema.NullOr(IsoDateTime),
   completedAt: Schema.NullOr(IsoDateTime),
+  terminalReconciled: Schema.Literals([0, 1]),
   assistantMessageId: Schema.NullOr(MessageId),
   sourceProposedPlanThreadId: Schema.NullOr(ThreadId),
   sourceProposedPlanId: Schema.NullOr(OrchestrationProposedPlanId),
@@ -259,6 +261,7 @@ function mapLatestTurn(
     requestedAt: row.requestedAt,
     startedAt: row.startedAt,
     completedAt: row.completedAt,
+    ...(row.terminalReconciled === 1 ? { recovered: true as const } : {}),
     assistantMessageId: row.assistantMessageId,
     ...(row.sourceProposedPlanThreadId !== null && row.sourceProposedPlanId !== null
       ? {
@@ -860,6 +863,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
+          turns.terminal_reconciled AS "terminalReconciled",
           turns.assistant_message_id AS "assistantMessageId",
           turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           turns.source_proposed_plan_id AS "sourceProposedPlanId"
@@ -884,6 +888,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
+          turns.terminal_reconciled AS "terminalReconciled",
           turns.assistant_message_id AS "assistantMessageId",
           turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           turns.source_proposed_plan_id AS "sourceProposedPlanId"
@@ -910,6 +915,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
+          turns.terminal_reconciled AS "terminalReconciled",
           turns.assistant_message_id AS "assistantMessageId",
           turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           turns.source_proposed_plan_id AS "sourceProposedPlanId"
@@ -936,6 +942,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
+          turns.terminal_reconciled AS "terminalReconciled",
           turns.assistant_message_id AS "assistantMessageId",
           turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           turns.source_proposed_plan_id AS "sourceProposedPlanId"
@@ -1185,6 +1192,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT activity_id
           FROM projection_thread_activities
           WHERE thread_id = ${threadId}
+            AND kind != 'agent.conversation.reply'
           ORDER BY
             CASE WHEN sequence IS NULL THEN 0 ELSE 1 END DESC,
             sequence DESC,
@@ -1222,9 +1230,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_thread_activities
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}
-          AND kind != 'context-window.updated'
+          AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
+          AND kind != 'agent.conversation.reply'
           AND summary != 'Checkpoint captured'
           AND (
             kind != 'tool.started'
@@ -1251,9 +1260,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           FROM projection_thread_activities
           WHERE thread_id = ${threadId}
             AND turn_id = ${turnId}
-            AND kind != 'context-window.updated'
+            AND kind NOT IN ('context-window.updated', 'model.rerouted')
             AND kind != 'checkpoint.captured'
             AND kind != 'task.started'
+            AND kind != 'agent.conversation.reply'
             AND summary != 'Checkpoint captured'
             AND (
               kind != 'tool.started'
@@ -1290,9 +1300,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_thread_activities
         WHERE thread_id = ${threadId}
           AND turn_id = ${turnId}
-          AND kind != 'context-window.updated'
+          AND kind NOT IN ('context-window.updated', 'model.rerouted')
           AND kind != 'checkpoint.captured'
           AND kind != 'task.started'
+          AND kind != 'agent.conversation.reply'
           AND summary != 'Checkpoint captured'
           AND (
             kind != 'tool.started'
@@ -1368,6 +1379,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           turns.requested_at AS "requestedAt",
           turns.started_at AS "startedAt",
           turns.completed_at AS "completedAt",
+          turns.terminal_reconciled AS "terminalReconciled",
           turns.assistant_message_id AS "assistantMessageId",
           turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
           turns.source_proposed_plan_id AS "sourceProposedPlanId"
@@ -1604,29 +1616,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 if (latestTurnByThread.has(row.threadId)) {
                   continue;
                 }
-                latestTurnByThread.set(row.threadId, {
-                  turnId: row.turnId,
-                  state:
-                    row.state === "error"
-                      ? "error"
-                      : row.state === "interrupted"
-                        ? "interrupted"
-                        : row.state === "completed"
-                          ? "completed"
-                          : "running",
-                  requestedAt: row.requestedAt,
-                  startedAt: row.startedAt,
-                  completedAt: row.completedAt,
-                  assistantMessageId: row.assistantMessageId,
-                  ...(row.sourceProposedPlanThreadId !== null && row.sourceProposedPlanId !== null
-                    ? {
-                        sourceProposedPlan: {
-                          threadId: row.sourceProposedPlanThreadId,
-                          planId: row.sourceProposedPlanId,
-                        },
-                      }
-                    : {}),
-                });
+                latestTurnByThread.set(row.threadId, mapLatestTurn(row));
               }
 
               for (const row of sessionRows) {
@@ -2856,6 +2846,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getThreadCheckpointContext,
     getThreadShellById,
     getPostTerminalStaleSteerCandidateThreadIds,
+    getThreadAgentConversations: makeThreadAgentConversationQuery(sql),
     getThreadTurnActivityPage,
     getThreadTurnWorkLogPresence,
     getThreadDetailById,

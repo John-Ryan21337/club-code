@@ -17,6 +17,7 @@ import type {
 import {
   ApprovalRequestId,
   ClaudeSettings,
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderItemId,
   ProviderRuntimeEvent,
@@ -40,8 +41,17 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
+import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
+import { ProviderService } from "../Services/ProviderService.ts";
+import {
+  PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY,
+  ProviderJournalBackpressure,
+} from "../providerRuntimeOutputSampling.ts";
+import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
 import type { ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import {
   CLAUDE_ULTRA_CACHING_APPEND_PROMPT,
@@ -51,6 +61,9 @@ import {
   resolveClaudeModelSessionOptions,
   type ClaudeAdapterLiveOptions,
 } from "./ClaudeAdapter.ts";
+import { NoOpProviderEventLoggers, ProviderEventLoggers } from "./ProviderEventLoggers.ts";
+import { makeProviderServiceLive } from "./ProviderService.ts";
+import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 // Test-local service tag so the rest of the file can keep using `yield* ClaudeAdapter`.
@@ -75,9 +88,13 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     mode: PermissionMode,
   ) => { mode?: PermissionMode } | undefined | Promise<undefined> = (mode) => ({ mode });
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
-  public interruptResponse: SDKControlInterruptResponse | undefined;
+  public interruptResponse:
+    | SDKControlInterruptResponse
+    | undefined
+    | Promise<SDKControlInterruptResponse | undefined>;
   public cancelAsyncMessageResult = true;
   public closeCalls = 0;
+  public receivedMessages = 0;
 
   emit(message: SDKMessage): void {
     if (this.done) {
@@ -85,6 +102,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     }
     const waiter = this.waiters.shift();
     if (waiter) {
+      this.receivedMessages += 1;
       waiter.resolve({ done: false, value: message });
       return;
     }
@@ -152,6 +170,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
         if (this.queue.length > 0) {
           const value = this.queue.shift();
           if (value) {
+            this.receivedMessages += 1;
             return Promise.resolve({
               done: false,
               value,
@@ -241,6 +260,7 @@ function makeHarness(config?: {
   readonly instanceId?: ProviderInstanceId;
   readonly onAuthStatusChanged?: ClaudeAdapterLiveOptions["onAuthStatusChanged"];
   readonly replacementQuery?: FakeClaudeQuery;
+  readonly boundedHandoff?: boolean;
 }) {
   const query = new FakeClaudeQuery();
   let createInput:
@@ -291,6 +311,7 @@ function makeHarness(config?: {
       ),
       Layer.provideMerge(ServerSettingsService.layerTest()),
       Layer.provideMerge(NodeServices.layer),
+      Layer.provide(Layer.succeed(ProviderJournalBackpressure, config?.boundedHandoff ?? false)),
     ),
     query,
     getLastCreateQueryInput: () => createInput,
@@ -604,6 +625,85 @@ function claudeProjectDirectoryForTest(homePath: string, cwd: string): string {
 
 const THREAD_ID = ThreadId.make("thread-claude-1");
 const RESUME_THREAD_ID = ThreadId.make("thread-claude-resume");
+
+it.effect(
+  "backpressures protected Claude output through the stalled daemon journal handoff",
+  () => {
+    const harness = makeHarness({ boundedHandoff: true });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const releaseJournal = yield* Deferred.make<void>();
+      const journalStalled = yield* Deferred.make<void>();
+      const allTextSaved = yield* Deferred.make<void>();
+      const received: string[] = [];
+      const deltas = Array.from({ length: 64 }, (_, index) => `text-${index}`);
+      const serviceLayer = makeProviderServiceLive({ boundedJournalHandoff: true }).pipe(
+        Layer.provide(
+          Layer.succeed(ProviderAdapterRegistry, makeAdapterRegistryMock({ [claude]: adapter })),
+        ),
+        Layer.provide(
+          ProviderSessionDirectoryLive.pipe(
+            Layer.provide(
+              ProviderSessionRuntimeRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
+            ),
+          ),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
+
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        assert.ok(provider.subscribeCanonicalEvents);
+        const canonicalEvents = yield* provider.subscribeCanonicalEvents();
+        yield* Stream.runForEach(canonicalEvents, (event) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(journalStalled, undefined);
+            yield* Deferred.await(releaseJournal);
+            if (event.type === "content.delta" && event.payload.streamKind === "assistant_text") {
+              received.push(event.payload.delta);
+              if (received.length === deltas.length)
+                yield* Deferred.succeed(allTextSaved, undefined);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+
+        yield* provider.startSession(THREAD_ID, {
+          threadId: THREAD_ID,
+          provider: claude,
+          providerInstanceId: defaultInstanceIdForDriver(claude),
+          runtimeMode: "full-access",
+        });
+        yield* provider.sendTurn({
+          threadId: THREAD_ID,
+          input: "Test journal backpressure",
+          attachments: [],
+        });
+        yield* Deferred.await(journalStalled);
+        for (const [index, text] of deltas.entries()) {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-pressure",
+            uuid: `stream-pressure-${index}`,
+            parent_tool_use_id: null,
+            event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+          } as unknown as SDKMessage);
+        }
+        yield* TestClock.adjust("1 second");
+        const blockedCount = harness.query.receivedMessages;
+        assert.ok(blockedCount > 0 && blockedCount <= PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY + 6);
+        yield* TestClock.adjust("1 second");
+        assert.equal(harness.query.receivedMessages, blockedCount);
+        assert.deepEqual(received, []);
+
+        yield* Deferred.succeed(releaseJournal, undefined);
+        yield* Deferred.await(allTextSaved);
+        assert.deepEqual(received, deltas);
+        assert.equal(harness.query.receivedMessages, deltas.length);
+      }).pipe(Effect.provide(serviceLayer));
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
 
 describe("Claude project directory encoding", () => {
   it("matches upstream punctuation replacement and bounded long-path hashing", () => {
@@ -1842,6 +1942,72 @@ describe("ClaudeAdapterLive", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("bounds Claude Stop while preserving its exact late receipt", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({ threadId: session.threadId, input: "First prompt" });
+      const steer = {
+        threadId: session.threadId,
+        expectedTurnId: turn.turnId,
+        input: "Queued follow-up",
+      };
+      yield* adapter.steerTurn(steer);
+      const prompts = yield* Effect.promise(() =>
+        readPromptMessages(harness.getLastCreateQueryInput(), 2),
+      );
+      const steerUuid = prompts[1]?.uuid;
+      assert.isDefined(steerUuid);
+      harness.query.emit({
+        type: "command_lifecycle",
+        command_uuid: turn.turnId,
+        state: "started",
+        session_id: "claude-stop-late",
+        uuid: "first-prompt-started",
+      } as unknown as SDKMessage);
+      const receipt = Promise.withResolvers<SDKControlInterruptResponse>();
+      harness.query.interruptResponse = receipt.promise;
+      const stop = () => adapter.interruptTurn(session.threadId, turn.turnId).pipe(Effect.flip);
+      const first = yield* stop().pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      assert.equal(harness.query.interruptCalls.length, 1);
+      const duplicate = yield* stop().pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+
+      for (const error of [yield* Fiber.join(first), yield* Fiber.join(duplicate), yield* stop()]) {
+        assert.instanceOf(error, ProviderAdapterRequestError);
+        assert.equal(error.detail, "Stop confirmation pending");
+      }
+      const newSteer = yield* adapter
+        .steerTurn({ ...steer, input: "New instructions" })
+        .pipe(Effect.flip);
+      assert.instanceOf(newSteer, ProviderAdapterRequestError);
+      assert.equal(newSteer.detail, "Stop confirmation pending");
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+
+      // A late failed cancellation also leaves the native session running.
+      harness.query.cancelAsyncMessageResult = false;
+      receipt.resolve({ still_queued: [String(steerUuid), "unowned-command"] });
+      yield* TestClock.adjust(1);
+      assert.equal(harness.query.interruptCalls.length, 1);
+      assert.deepEqual(harness.query.cancelAsyncMessageCalls, [steerUuid]);
+      const afterReceipt = yield* adapter.steerTurn(steer).pipe(Effect.flip);
+      assert.instanceOf(afterReceipt, ProviderAdapterRequestError);
+      assert.equal(afterReceipt.detail, "Stop confirmation pending");
+      const next = yield* adapter
+        .sendTurn({ threadId: session.threadId, input: "Next prompt" })
+        .pipe(Effect.flip);
+      assert.instanceOf(next, ProviderAdapterRequestError);
+      assert.equal(next.detail, "Stop confirmation pending");
+      assert.equal(harness.query.closeCalls, 0);
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect(
@@ -4771,6 +4937,330 @@ describe("ClaudeAdapterLive", () => {
           },
         });
       }
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect(
+    "emits deduplicated billing snapshots independently of context and starts a new accounting scope on reset",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const observed = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "thread.usage-accounting.updated"),
+          Stream.take(5),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "hello", attachments: [] });
+        const emitAssistant = (id: string, input: number) =>
+          harness.query.emit({
+            type: "assistant",
+            uuid: `sdk-${id}`,
+            parent_tool_use_id: null,
+            session_id: "sdk-billing-session",
+            message: {
+              id,
+              model: "claude-sonnet-5",
+              role: "assistant",
+              content: [],
+              usage: {
+                input_tokens: input,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                output_tokens: 0,
+              },
+            },
+          } as unknown as SDKMessage);
+        const emitResult = (input: number, output: number, sessionId = "sdk-billing-session") =>
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            uuid: `result-${input}`,
+            session_id: sessionId,
+            result: "done",
+            stop_reason: "end_turn",
+            num_turns: 1,
+            duration_ms: 1,
+            duration_api_ms: 1,
+            usage: {
+              input_tokens: input,
+              output_tokens: output,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            modelUsage: {
+              "claude-sonnet-5": {
+                inputTokens: input,
+                outputTokens: output,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0,
+              },
+            },
+          } as unknown as SDKMessage);
+        emitAssistant("api-a", 100000);
+        emitAssistant("api-a", 100000);
+        emitAssistant("api-b", 101000);
+        emitResult(201000, 100);
+        const newSessionId = "30000000-0000-4000-8000-000000000000";
+        const reset = {
+          type: "conversation_reset",
+          new_conversation_id: newSessionId,
+          session_id: "sdk-billing-session",
+          uuid: "40000000-0000-4000-8000-000000000000",
+        } as SDKMessage;
+        harness.query.emit(reset);
+        emitResult(201000, 100);
+        emitResult(300000, 200, newSessionId);
+        harness.query.emit(reset);
+        emitResult(400000, 300, newSessionId);
+
+        const events = yield* Fiber.join(observed);
+        const snapshots = events.map((event) => event.payload);
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.models[0]?.inputTokens),
+          [100000, 201000, 201000, 300000, 400000],
+        );
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.models[0]?.outputTokens),
+          [0, 0, 100, 200, 300],
+        );
+        assert.equal(snapshots[0]?.scopeId, snapshots[2]?.scopeId);
+        assert.notEqual(snapshots[0]?.scopeId, snapshots[3]?.scopeId);
+        assert.equal(snapshots[3]?.revision, 1);
+        assert.equal(snapshots[4]?.scopeId, snapshots[3]?.scopeId);
+        assert.equal(snapshots[4]?.revision, 2);
+        assert.isTrue(snapshots.every((snapshot) => snapshot.role === "primary"));
+        assert.equal(JSON.stringify(snapshots).includes("sdk-billing-session"), false);
+        assert.equal(JSON.stringify(snapshots).includes("api-a"), false);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  for (const cliVersion of ["2.1.278", "2.1.274"]) {
+    it.effect(`separates resumed Claude usage from saved history on CLI ${cliVersion}`, () => {
+      const homePath = mkdtempSync(path.join(os.tmpdir(), "claude-accounting-resume-"));
+      const cwd = path.join(homePath, "workspace");
+      const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+      const project = claudeProjectDirectoryForTest(homePath, cwd);
+      mkdirSync(project, { recursive: true });
+      const model = "claude-sonnet-5";
+      const totals = (inputTokens: number, outputTokens: number) => ({
+        [model]: {
+          inputTokens,
+          outputTokens,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+        },
+      });
+      writeFileSync(
+        path.join(project, `${sessionId}.jsonl`),
+        JSON.stringify({
+          type: "cost-state",
+          sessionId,
+          modelUsage: totals(1000, 100),
+        }) + "\n",
+        { mode: 0o600 },
+      );
+      const harness = makeHarness({
+        cwd,
+        claudeConfig: { homePath },
+      });
+      return Effect.gen(function* () {
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => rmSync(homePath, { recursive: true, force: true })),
+        );
+        const adapter = yield* ClaudeAdapter;
+        const observed = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "thread.usage-accounting.updated"),
+          Stream.take(3),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          cwd,
+          resumeCursor: { resume: sessionId, turnCount: 1 },
+        });
+        assert.equal(harness.getLastCreateQueryInput()?.options.resume, sessionId);
+        yield* adapter.sendTurn({ threadId: THREAD_ID, input: "new input", attachments: [] });
+        harness.query.emit({
+          type: "system",
+          subtype: "init",
+          claude_code_version: cliVersion,
+          session_id: sessionId,
+          uuid: "init-usage",
+          capabilities: [],
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "assistant",
+          uuid: "new-assistant",
+          session_id: sessionId,
+          parent_tool_use_id: null,
+          message: {
+            id: "new-api-request",
+            model: "claude-sonnet-5",
+            content: [],
+            usage: {
+              input_tokens: 100,
+              output_tokens: 999,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+          },
+        } as unknown as SDKMessage);
+        const emitResult = (modelUsage: ReturnType<typeof totals>, nativeSessionId = sessionId) =>
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            uuid: "new-result",
+            session_id: nativeSessionId,
+            result: "done",
+            stop_reason: "end_turn",
+            num_turns: 1,
+            duration_ms: 1,
+            duration_api_ms: 1,
+            usage: {
+              input_tokens: 200,
+              output_tokens: 20,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            modelUsage,
+          } as unknown as SDKMessage);
+        emitResult(cliVersion === "2.1.278" ? totals(1200, 120) : totals(200, 20));
+        harness.query.emit({
+          type: "conversation_reset",
+          new_conversation_id: "30000000-0000-4000-8000-000000000000",
+          session_id: sessionId,
+          uuid: "40000000-0000-4000-8000-000000000000",
+        } as SDKMessage);
+        emitResult(totals(300, 30), "30000000-0000-4000-8000-000000000000");
+        const snapshots = (yield* Fiber.join(observed)).map((event) => event.payload);
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.models[0]?.inputTokens),
+          [100, 200, 300],
+        );
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.models[0]?.outputTokens),
+          [0, 20, 30],
+        );
+        assert.deepEqual(
+          snapshots.map((snapshot) => snapshot.completeness),
+          ["input-only", "complete", "complete"],
+        );
+        assert.equal(snapshots[0]?.scopeId, snapshots[1]?.scopeId);
+        assert.notEqual(snapshots[1]?.scopeId, snapshots[2]?.scopeId);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("attaches one measured decode interval per primary Claude message", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const sessionId = "sdk-session-generation";
+      const frame = (uuid: string, event: unknown, parentToolUseId: string | null = null) =>
+        ({
+          type: "stream_event",
+          session_id: sessionId,
+          uuid,
+          parent_tool_use_id: parentToolUseId,
+          event,
+        }) as unknown as SDKMessage;
+      const adapter = yield* ClaudeAdapter;
+      const samples: unknown[] = [];
+      const firstDelta = yield* Deferred.make<void>();
+      const completed = yield* Deferred.make<void>();
+      yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.gen(function* () {
+          if (event.type === "content.delta") yield* Deferred.succeed(firstDelta, undefined);
+          if (event.type === "thread.token-usage.updated") {
+            samples.push(event.payload.usage.responseGeneration);
+          }
+          if (event.type === "turn.completed") yield* Deferred.succeed(completed, undefined);
+        }),
+      ).pipe(Effect.forkChild);
+
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "time this reply",
+        attachments: [],
+      });
+      harness.query.emit(
+        frame("generation-start", {
+          type: "message_start",
+          message: { usage: { input_tokens: 10, output_tokens: 1 } },
+        }),
+      );
+      harness.query.emit(
+        frame("generation-block", {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        }),
+      );
+      harness.query.emit(
+        frame("generation-delta", {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Hello" },
+        }),
+      );
+      // Observe the first output at t=0, then let two seconds of decoding pass.
+      yield* Deferred.await(firstDelta);
+      yield* TestClock.adjust(2_000);
+      harness.query.emit(
+        frame(
+          "generation-child",
+          { type: "message_delta", usage: { output_tokens: 300 } },
+          "nested-tool",
+        ),
+      );
+      harness.query.emit(frame("generation-stop", { type: "content_block_stop", index: 0 }));
+      harness.query.emit(
+        frame("generation-usage", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 160 },
+        }),
+      );
+      // The result spreads the remembered message snapshot into its own usage;
+      // it must not repeat the sample and double-count this response.
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        duration_ms: 2_100,
+        duration_api_ms: 2_050,
+        num_turns: 1,
+        result: "Hello",
+        stop_reason: "end_turn",
+        session_id: sessionId,
+        usage: { input_tokens: 10, output_tokens: 160 },
+      } as unknown as SDKMessage);
+      yield* Deferred.await(completed);
+
+      assert.deepEqual(
+        samples.filter((sample) => sample !== undefined),
+        [{ outputTokens: 160, durationMs: 2_000 }],
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

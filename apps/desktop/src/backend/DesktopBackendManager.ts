@@ -570,6 +570,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
           ready: false,
           config: Option.some(config),
         }));
+        // Publish configuration before clearing any renderer-side copy. New
+        // windows read it on demand through the trusted synchronous handler.
+        yield* desktopWindow.invalidateLocalEnvironmentBootstrap;
 
         if (!entryExists) {
           yield* scheduleRestart(`missing server entry at ${config.entryPath}`);

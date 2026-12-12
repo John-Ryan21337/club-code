@@ -13,7 +13,7 @@ import {
   CodexExperimentalInput,
   CodexThreadAttachmentsInput,
   EventId,
-  ModelSelection,
+  GROK_API_DRIVER_KIND,
   NonNegativeInt,
   ThreadId,
   type ProviderInteractionMode,
@@ -36,6 +36,13 @@ import {
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cafecode/contracts";
+import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
+import {
+  ASSISTANT_COMPLETION_MAX_BYTES,
+  compactProviderRuntimeEvent,
+  isProviderAssistantCompletion,
+  isProviderAssistantTextDelta,
+} from "@cafecode/shared/providerRuntimeEventCompaction";
 import { randomUUID } from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -45,12 +52,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import * as Stream from "effect/Stream";
 
+import { compactTurnDiffEventForJournal } from "../../providerDaemon/ProviderJournalEventCompaction.ts";
 import {
   increment,
   providerMetricAttributes,
@@ -63,6 +72,7 @@ import {
 } from "../../observability/Metrics.ts";
 import {
   ProviderAdapterProcessError,
+  ProviderAdapterRequestError,
   type ProviderAdapterError,
   ProviderValidationError,
 } from "../Errors.ts";
@@ -88,6 +98,9 @@ import { ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { closeAgentBrowserBridge, getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { withTaskContinuityGuidance } from "../TaskContinuity.ts";
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
+// Keep a last-resort bound for routing and drivers without native deadlines.
+// Codex and Claude keep their own receipt handlers alive past the caller's wait.
+const PROVIDER_INTERRUPT_DEADLINE = "27 seconds";
 // Codex historically rejected missing native threads with "no rollout found".
 // As of rust-v0.149.1, thread-store can instead reject the same stale cursor
 // while resolving its persisted JSONL path. Both errors prove that this known
@@ -100,13 +113,10 @@ const CLAUDE_REJECTED_RESUME_CURSOR_PATTERN =
   /\b(?:no conversation found with session id|no message found with message\.uuid|invalid resume|resume session .*not found|conversation .*not found)\b/i;
 const CLAUDE_PROCESS_EXITED_PATTERN = /\bClaude Code process exited with code\b/i;
 
-/**
- * Hook for tests that want to override the canonical event logger pulled
- * from `ProviderEventLoggers`. Production wiring leaves this undefined and
- * reads the logger off the tag.
- */
 export interface ProviderServiceLiveOptions {
   readonly canonicalEventLogger?: EventNdjsonLogger;
+  /** The detached daemon and supervisor have one durable journal consumer. */
+  readonly boundedJournalHandoff?: boolean;
 }
 
 const ProviderRollbackConversationInput = Schema.Struct({
@@ -363,6 +373,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const registry = yield* ProviderAdapterRegistry;
   const directory = yield* ProviderSessionDirectory;
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
+  const journalQueue = options?.boundedJournalHandoff
+    ? yield* Queue.bounded<ProviderRuntimeEvent>(
+        Math.max(
+          1,
+          Math.min(
+            PROVIDER_PIPELINE_POLICY.bridgeQueueMaxRecords,
+            Math.floor(
+              PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes / ASSISTANT_COMPLETION_MAX_BYTES,
+            ),
+          ),
+        ),
+      )
+    : undefined;
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const runtimeOwnerStartedAt = yield* nowIso;
   const runtimeOwner = {
@@ -393,6 +416,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   eventType: canonicalEvent.type,
                   cause: Cause.pretty(cause),
                 }),
+              ),
+            )
+          : Effect.void,
+      ),
+      Effect.tap((canonicalEvent) =>
+        journalQueue
+          ? Effect.asVoid(
+              Queue.offer(
+                journalQueue,
+                isProviderAssistantCompletion(canonicalEvent) ||
+                  isProviderAssistantTextDelta(canonicalEvent)
+                  ? canonicalEvent
+                  : compactProviderRuntimeEvent(compactTurnDiffEventForJournal(canonicalEvent))
+                      .event,
               ),
             )
           : Effect.void,
@@ -529,19 +566,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
     event: ProviderRuntimeEvent,
   ): Effect.Effect<void> =>
-    Effect.sync(() => correlateRuntimeEventWithInstance(source, event)).pipe(
-      Effect.flatMap((canonicalEvent) =>
-        persistRuntimeLifecycleEvent(canonicalEvent).pipe(
-          Effect.andThen(
-            increment(providerRuntimeEventsTotal, {
-              provider: canonicalEvent.provider,
-              eventType: canonicalEvent.type,
-            }),
-          ),
-          Effect.andThen(publishRuntimeEvent(canonicalEvent)),
-        ),
-      ),
-    );
+    Effect.gen(function* () {
+      const canonicalEvent = correlateRuntimeEventWithInstance(source, event);
+      yield* persistRuntimeLifecycleEvent(canonicalEvent);
+      yield* increment(providerRuntimeEventsTotal, {
+        provider: canonicalEvent.provider,
+        eventType: canonicalEvent.type,
+      });
+      const normalized =
+        isProviderAssistantCompletion(canonicalEvent) ||
+        isProviderAssistantTextDelta(canonicalEvent)
+          ? compactProviderRuntimeEvent(canonicalEvent).event
+          : canonicalEvent;
+      if (
+        isProviderAssistantCompletion(normalized) &&
+        normalized.payload.assistantCompletion?.textStatus === "oversized"
+      ) {
+        yield* Effect.logWarning("provider assistant completion exceeds canonical handoff limit", {
+          limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
+        });
+      }
+      if (
+        isProviderAssistantTextDelta(normalized) &&
+        normalized.payload.deltaTextStatus === "oversized"
+      ) {
+        yield* Effect.logWarning("provider assistant text delta exceeds canonical handoff limit", {
+          limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
+        });
+      }
+      yield* publishRuntimeEvent(normalized);
+    });
 
   const processRuntimeEventSafely = (
     source: {
@@ -578,26 +632,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
     const activeTurnId = runtimeActiveTurnIdFromEvent(event);
     const lastError = runtimeLastErrorFromEvent(event);
+    const terminalEvent =
+      event.type === "session.exited" ||
+      event.type === "turn.completed" ||
+      event.type === "turn.aborted"
+        ? { turnId: event.turnId }
+        : undefined;
     const resumeCursor =
       event.payload && typeof event.payload === "object" && "resumeCursor" in event.payload
         ? (event.payload as { readonly resumeCursor?: unknown }).resumeCursor
         : undefined;
     return Effect.gen(function* () {
       const runtimeOwnerHeartbeatAt = yield* nowIso;
-      yield* directory.upsert({
-        threadId: event.threadId,
-        provider: event.provider,
-        providerInstanceId,
-        status,
-        ...(resumeCursor !== undefined ? { resumeCursor } : {}),
-        runtimePayload: {
-          ...(activeTurnId !== undefined ? { activeTurnId } : {}),
-          ...(lastError !== undefined ? { lastError } : {}),
-          lastRuntimeEvent: event.type,
-          lastRuntimeEventAt: event.createdAt,
-          ...makeProviderRuntimeOwnerPayload(runtimeOwner, runtimeOwnerHeartbeatAt),
+      const applied = yield* directory.upsert(
+        {
+          threadId: event.threadId,
+          provider: event.provider,
+          providerInstanceId,
+          status,
+          ...(resumeCursor !== undefined ? { resumeCursor } : {}),
+          runtimePayload: {
+            ...(activeTurnId !== undefined ? { activeTurnId } : {}),
+            ...(lastError !== undefined ? { lastError } : {}),
+            lastRuntimeEvent: event.type,
+            lastRuntimeEventAt: event.createdAt,
+            ...makeProviderRuntimeOwnerPayload(runtimeOwner, runtimeOwnerHeartbeatAt),
+          },
         },
-      });
+        terminalEvent,
+      );
+      if (applied === false) return;
       if (status === "running" && activeTurnId !== null && activeTurnId !== undefined) {
         runtimeOwnerHeartbeatWrittenAt.set(event.threadId, Date.parse(runtimeOwnerHeartbeatAt));
       } else {
@@ -1105,8 +1169,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       payload: rawInput,
     });
 
+    const { paidApiManualSendInstanceId, ...turn } = parsed;
     const input = {
-      ...parsed,
+      ...turn,
       attachments: parsed.attachments ?? [],
     };
     if (!input.input && input.attachments.length === 0) {
@@ -1132,6 +1197,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       });
       metricProvider = routed.adapter.provider;
       metricModel = input.modelSelection?.model;
+      if (
+        routed.adapter.provider === GROK_API_DRIVER_KIND &&
+        (paidApiManualSendInstanceId !== routed.instanceId ||
+          input.modelSelection?.instanceId !== routed.instanceId)
+      ) {
+        return yield* new ProviderAdapterRequestError({
+          provider: GROK_API_DRIVER_KIND,
+          method: "sendTurn",
+          detail: "Send a message manually to use the paid xAI API.",
+        });
+      }
       yield* Effect.annotateCurrentSpan({
         "provider.kind": routed.adapter.provider,
         ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
@@ -1292,6 +1368,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
         yield* routed.adapter.interruptTurn(routed.threadId, input.turnId);
       }).pipe(
+        Effect.timeoutOrElse({
+          duration: PROVIDER_INTERRUPT_DEADLINE,
+          orElse: () =>
+            Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: metricProvider,
+                method: "turn/interrupt",
+                detail: "Stop confirmation pending",
+              }),
+            ),
+        }),
         withMetrics({
           counter: providerTurnsTotal,
           outcomeAttributes: () =>
@@ -2053,6 +2140,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     clearGoal,
     readThread,
     rollbackConversation,
+    ...(journalQueue
+      ? {
+          subscribeCanonicalEvents: () =>
+            Effect.succeed(Stream.fromEffectRepeat(Queue.take(journalQueue))),
+        }
+      : {}),
     // Each access creates a fresh PubSub subscription so that multiple
     // consumers (ProviderRuntimeIngestion, CheckpointReactor, etc.) each
     // independently receive all runtime events.

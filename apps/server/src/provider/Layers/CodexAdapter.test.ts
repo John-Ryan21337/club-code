@@ -24,6 +24,7 @@ import {
 import { CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT } from "@cafecode/shared/codexCompaction";
 import { createModelCapabilities, createModelSelection } from "@cafecode/shared/model";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
+import type { CodexModelCatalog } from "../CodexModelCatalog.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
@@ -38,12 +39,14 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
 import type { CodexAdapterShape } from "../Services/CodexAdapter.ts";
+import { ProviderJournalBackpressure } from "../providerRuntimeOutputSampling.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 import {
   type CodexSessionRuntimeOptions,
@@ -53,6 +56,7 @@ import {
   type CodexThreadSnapshot,
 } from "./CodexSessionRuntime.ts";
 import { makeCodexAdapter } from "./CodexAdapter.ts";
+import { fallbackCodexModelsFromSettings } from "./CodexProvider.ts";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 // Test-local service tag so the rest of the file can keep using `yield* CodexAdapter`.
@@ -99,7 +103,8 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
   );
 
   public readonly interruptTurnImpl = vi.fn(
-    (_turnId?: TurnId): Promise<void> => Promise.resolve(undefined),
+    (_turnId: TurnId | undefined, _ownsSession: () => boolean): Promise<void> =>
+      Promise.resolve(undefined),
   );
 
   public readonly readThreadImpl = vi.fn(
@@ -150,8 +155,10 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     return Effect.promise(() => this.steerTurnImpl(input));
   }
 
-  interruptTurn(turnId?: TurnId) {
-    return Effect.promise(() => this.interruptTurnImpl(turnId));
+  interruptTurn(turnId: TurnId | undefined, ownsSession: () => boolean) {
+    return Effect.promise(() => this.interruptTurnImpl(turnId, ownsSession)).pipe(
+      Effect.as(ownsSession),
+    );
   }
 
   getGoal = Effect.succeed<ProviderThreadGoal | null>(null);
@@ -319,6 +326,69 @@ const validationLayer = it.layer(
   ),
 );
 
+it.effect("samples native command output before the detached journal handoff", () =>
+  Effect.gen(function* () {
+    const runtimeFactory = makeRuntimeFactory();
+    const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
+      makeRuntime: runtimeFactory.factory,
+    }).pipe(Effect.provideService(ProviderJournalBackpressure, true));
+    const threadId = asThreadId("thread-sampled");
+    const turnId = asTurnId("turn-sampled");
+    const itemId = asItemId("command");
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("codex"),
+      threadId,
+      runtimeMode: "approval-required",
+    });
+    const runtime = runtimeFactory.lastRuntime;
+    assert.ok(runtime);
+    const output: ProviderEvent = {
+      id: asEventId("output-template"),
+      kind: "notification",
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      method: "item/commandExecution/outputDelta",
+      threadId,
+      turnId,
+      itemId,
+      payload: { threadId: "native-root", turnId, itemId, delta: "output" },
+    };
+    for (let index = 0; index < 12; index += 1) {
+      yield* runtime.emit({ ...output, id: asEventId(`output-${index}`) });
+    }
+    yield* runtime.emit({
+      ...output,
+      id: asEventId("child-output"),
+      payload: { threadId: "native-child", turnId: "native-child-turn", itemId, delta: "child" },
+    });
+    const assistantId = asEventId("first-assistant-after-output");
+    yield* runtime.emit({
+      ...output,
+      id: assistantId,
+      itemId: asItemId("assistant"),
+      method: "item/agentMessage/delta",
+      payload: { threadId: "native-root", turnId, itemId: "assistant", delta: "assistant" },
+    });
+    const retained = yield* adapter.streamEvents.pipe(
+      Stream.takeUntil((event) => event.eventId === assistantId),
+      Stream.runCollect,
+    );
+    assert.deepEqual(
+      retained.map((event) => event.eventId),
+      [
+        ...Array.from({ length: 8 }, (_, index) => asEventId(`output-${index}`)),
+        asEventId("child-output"),
+        assistantId,
+      ],
+    );
+  }).pipe(
+    Effect.provide(ServerConfig.layerTest(process.cwd(), process.cwd())),
+    Effect.provide(providerSessionDirectoryTestLayer),
+    Effect.provide(ServerSettingsService.layerTest()),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
 validationLayer("CodexAdapterLive validation", (it) => {
   it.effect("returns validation error for non-codex provider on startSession", () =>
     Effect.gen(function* () {
@@ -429,6 +499,21 @@ validationLayer("CodexAdapterLive validation", (it) => {
 });
 
 const sessionRuntimeFactory = makeRuntimeFactory();
+const persistentAstraModel = {
+  slug: "gpt-6.3-astra",
+  name: "GPT-6.3 Astra",
+  isCustom: false,
+  capabilities: createModelCapabilities({
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: [{ id: "persistent", label: "Persistent" }],
+      },
+    ],
+  }),
+};
 const sessionErrorLayer = it.layer(
   Layer.effect(
     CodexAdapter,
@@ -466,6 +551,7 @@ const sessionErrorLayer = it.layer(
                 optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
               }),
             },
+            persistentAstraModel,
           ],
         }),
       });
@@ -479,6 +565,106 @@ const sessionErrorLayer = it.layer(
 );
 
 sessionErrorLayer("CodexAdapterLive session errors", (it) => {
+  it.effect("checks Persistent for the exact model and instance independently of paid usage", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex-primary");
+      const config = decodeCodexSettings({});
+      const runtimeFactory = makeRuntimeFactory();
+      const fallback = {
+        models: fallbackCodexModelsFromSettings(config, "0.177.3"),
+      };
+      let nativeCatalog: CodexModelCatalog | undefined;
+      const loadCatalog = vi.fn(() => nativeCatalog);
+      const adapter = yield* makeCodexAdapter(config, {
+        instanceId,
+        makeRuntime: runtimeFactory.factory,
+        getModelCatalog: Effect.succeed(fallback),
+        loadNativeModelCatalog: Effect.sync(loadCatalog),
+      });
+      const persistent = createModelSelection(instanceId, persistentAstraModel.slug, [
+        { id: "reasoningEffort", value: "persistent" },
+        { id: "fastMode", value: true },
+      ]);
+      const threadId = asThreadId("persistent-admission");
+      yield* adapter.startSession({
+        threadId,
+        runtimeMode: "approval-required",
+        modelSelection: persistent,
+      });
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].effort, "persistent");
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].serviceTier, "default");
+      const runtime = runtimeFactory.lastRuntime;
+      assert.ok(runtime);
+
+      // A successful native list takes precedence over the cold-start fallback.
+      for (const expected of ["low", null] as const) {
+        nativeCatalog = {
+          modelCatalogSource: "native",
+          models: [
+            {
+              ...persistentAstraModel,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    label: "Reasoning",
+                    type: "select",
+                    options: [
+                      { id: "cli-default", label: "CLI Default", isDefault: true },
+                      ...(expected === "low" ? [{ id: "low", label: "Low" }] : []),
+                    ],
+                    currentValue: "cli-default",
+                  },
+                ],
+              }),
+            },
+          ],
+        };
+        yield* adapter.startSession({
+          threadId: asThreadId(`stale-persistent-${expected ?? "native-default"}`),
+          runtimeMode: "approval-required",
+          modelSelection: persistent,
+        });
+        assert.equal(runtimeFactory.factory.mock.lastCall?.[0].effort, expected);
+        yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });
+        assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, expected);
+      }
+
+      nativeCatalog = { modelCatalogSource: "native", models: [persistentAstraModel] };
+      yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "persistent");
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].serviceTier, "default");
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(instanceId, "gpt-6.2-sol", persistent.options),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+
+      const readsBeforeOtherInstance = loadCatalog.mock.calls.length;
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("codex-secondary"),
+          persistentAstraModel.slug,
+          persistent.options,
+        ),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(instanceId, persistentAstraModel.slug, [
+          { id: "reasoningEffort", value: "xhigh" },
+        ]),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "xhigh");
+      assert.equal(loadCatalog.mock.calls.length, readsBeforeOtherInstance);
+    }),
+  );
+
   it.effect("uses the cold default when the native status catalog cannot be revalidated", () =>
     Effect.gen(function* () {
       const runtimeFactory = makeRuntimeFactory();
@@ -2891,6 +3077,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         turnId: asTurnId("turn-1"),
         createdAt: "2026-01-01T00:00:00.000Z",
         method: "thread/tokenUsage/updated",
+        responseGenerationMs: 600,
         payload: {
           threadId: "thread-1",
           turnId: "turn-1",
@@ -2930,7 +3117,9 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         usedTokens: 126,
         totalProcessedTokens: 11_839,
         totalOutputTokens: 6,
+        totalInputTokens: 11_833,
         totalCachedInputTokens: 3_456,
+        totalReasoningOutputTokens: 0,
         maxTokens: 190_000,
         inputTokens: 120,
         cachedInputTokens: 0,
@@ -2946,7 +3135,56 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         lastReasoningOutputTokens: 0,
         compactsAutomatically: true,
         autoCompactTokenLimit: 180_000,
+        responseGeneration: { outputTokens: 6, durationMs: 600 },
       });
+    }),
+  );
+
+  it.effect("bridges anonymous Codex accounting separately from context-window usage", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const eventsFiber = yield* Stream.runCollect(Stream.take(adapter.streamEvents, 2)).pipe(
+        Effect.forkChild,
+      );
+      for (const role of ["primary", "child"] as const) {
+        yield* runtime.emit({
+          id: asEventId(`accounting-${role}`),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "cafecode/usageAccounting",
+          payload: {
+            role,
+            scopeId:
+              role === "primary"
+                ? "126b9029-0919-4892-bfe7-320f8e546be5"
+                : "4e1bd0c1-3fe4-4a0d-a9a9-f93f2f189c13",
+            revision: 1,
+            models: [
+              {
+                model: "gpt-6.2-sol",
+                inputTokens: 200,
+                cachedInputTokens: 70,
+                cacheWriteInputTokens: 20,
+                outputTokens: 50,
+                reasoningOutputTokens: 30,
+              },
+            ],
+            completeness: "partial",
+          },
+        });
+      }
+      const events = yield* Fiber.join(eventsFiber);
+      assert.deepEqual(
+        events.map(({ type }) => type),
+        ["thread.usage-accounting.updated", "thread.usage-accounting.updated"],
+      );
+      for (const [i, event] of events.entries()) {
+        if (event.type !== "thread.usage-accounting.updated") continue;
+        assert.equal(event.payload.role, i === 0 ? "primary" : "child");
+        assert.deepEqual(event.raw?.payload, { kind: "usage-accounting" });
+      }
     }),
   );
 
@@ -3458,6 +3696,112 @@ scopedLifecycleLayer("CodexAdapterLive scoped lifecycle", (it) => {
         initialFactoryCallCount + 2,
       );
     }),
+  );
+
+  it.effect.each([false, true])(
+    "binds Stop during a pending turn/start to its acknowledgment (stale target=%s)",
+    (staleTarget) =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-interrupt-starting");
+        yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+        const original = scopedLifecycleRuntimeFactory.lastRuntime;
+        assert.ok(original);
+        const started = Promise.withResolvers<void>();
+        const ack = Promise.withResolvers<ProviderTurnStartResult>();
+        original.sendTurnImpl.mockImplementationOnce(() => {
+          started.resolve();
+          return ack.promise;
+        });
+        const sending = yield* adapter
+          .sendTurn({ threadId, input: "Original" })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => started.promise);
+        const stopping = yield* adapter
+          .interruptTurn(threadId, staleTarget ? asTurnId("prior") : undefined)
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        assert.equal(original.interruptTurnImpl.mock.calls.length, 0);
+        assert.equal(stopping.pollUnsafe(), undefined);
+        const turnId = asTurnId("accepted");
+        ack.resolve({ threadId, turnId });
+        yield* Fiber.join(sending);
+        const result = yield* Fiber.join(stopping);
+        assert.equal(Exit.isSuccess(result), !staleTarget);
+        assert.equal(original.sendTurnImpl.mock.calls.length, 1);
+        assert.equal(
+          original.interruptTurnImpl.mock.calls[0]?.[0],
+          staleTarget ? undefined : turnId,
+        );
+        assert.equal(original.closeImpl.mock.calls.length, staleTarget ? 0 : 1);
+        if (staleTarget) yield* adapter.stopSession(threadId);
+      }),
+  );
+
+  it.effect.each([false, true])(
+    "processes the late Codex receipt only for the owning session (replacement=%s)",
+    (replaceSession) =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-interrupt-late");
+        const runtimeMode = "full-access" as const;
+        yield* adapter.startSession({ threadId, runtimeMode });
+        const original = scopedLifecycleRuntimeFactory.lastRuntime;
+        assert.ok(original);
+        const turn = yield* adapter.sendTurn({ threadId, input: "Original turn" });
+        const requestStarted = Promise.withResolvers<void>();
+        const nativeReceipt = Promise.withResolvers<void>();
+        const checkedOwnership = Promise.withResolvers<boolean>();
+        const originalClosed = Promise.withResolvers<void>();
+        original.interruptTurnImpl.mockImplementation(async (_turnId, ownsSession) => {
+          requestStarted.resolve();
+          await nativeReceipt.promise;
+          checkedOwnership.resolve(ownsSession());
+        });
+        original.closeImpl.mockImplementation(async () => {
+          originalClosed.resolve();
+          return undefined;
+        });
+
+        const stop = () => adapter.interruptTurn(threadId, turn.turnId).pipe(Effect.flip);
+        const first = yield* stop().pipe(Effect.forkChild);
+        yield* Effect.promise(() => requestStarted.promise);
+        yield* TestClock.adjust("10 seconds");
+        const duplicate = yield* stop().pipe(Effect.forkChild);
+        yield* TestClock.adjust("15 seconds");
+        for (const error of [
+          yield* Fiber.join(first),
+          yield* Fiber.join(duplicate),
+          yield* stop(),
+        ]) {
+          assert.ok(error instanceof ProviderAdapterRequestError);
+          assert.equal(error.detail, "Stop confirmation pending");
+        }
+        assert.equal(original.interruptTurnImpl.mock.calls.length, 1);
+        assert.equal(original.closeImpl.mock.calls.length, 0);
+        const newInput = yield* adapter
+          .sendTurn({ threadId, input: "New instructions" })
+          .pipe(Effect.flip);
+        assert.ok(newInput instanceof ProviderAdapterRequestError);
+        assert.equal(newInput.detail, "Stop confirmation pending");
+        assert.equal(original.sendTurnImpl.mock.calls.length, 1);
+
+        if (replaceSession) yield* adapter.startSession({ threadId, runtimeMode });
+        yield* TestClock.adjust("1 second");
+        nativeReceipt.resolve();
+        assert.equal(yield* Effect.promise(() => checkedOwnership.promise), !replaceSession);
+        yield* Effect.promise(() => originalClosed.promise);
+        assert.equal(original.closeImpl.mock.calls.length, 1);
+        assert.equal(yield* adapter.hasSession(threadId), replaceSession);
+        if (replaceSession) {
+          const successor = scopedLifecycleRuntimeFactory.lastRuntime;
+          assert.ok(successor);
+          assert.notEqual(successor, original);
+          assert.equal(successor.closeImpl.mock.calls.length, 0);
+          yield* adapter.sendTurn({ threadId, input: "Successor turn" });
+          yield* adapter.stopSession(threadId);
+        }
+      }),
   );
 });
 

@@ -2,9 +2,10 @@ import {
   type ApprovalRequestId,
   DEFAULT_MODEL,
   defaultInstanceIdForDriver,
+  GROK_API_DRIVER_KIND,
   type EnvironmentId,
   type DesktopRendererDebugSnapshot,
-  type CommandId,
+  CommandId,
   type ManualFollowUpActivationMode,
   type ManualFollowUpId,
   MessageId,
@@ -25,6 +26,7 @@ import {
   type UploadChatAttachment as OrchestrationUploadChatAttachment,
 } from "@cafecode/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@cafecode/client-runtime";
+import { needsSupervisedChatMode } from "../providerInstances";
 import {
   applyClaudePromptEffortPrefix,
   createModelSelection,
@@ -50,6 +52,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useShallow } from "zustand/react/shallow";
 import { useGitStatus } from "~/lib/gitStatusState";
 import { useDesktopDebugEnabled } from "~/lib/desktopDebugState";
+import { deriveGenerationRate, formatTokensPerSecond } from "~/lib/generationRate";
 import { readPrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
 import { readEnvironmentApi } from "../environmentApi";
 import { isElectron } from "../env";
@@ -2197,7 +2200,10 @@ export default function ChatView(props: ChatViewProps) {
   // The main Stop control is not the queue row's interrupt-and-submit action.
   // Keep recovered and ordinary queued input available, but prevent the queue
   // watchdog from converting a user cancellation into a fresh provider turn.
-  const manualStopBarrierByThreadKeyRef = useRef<Record<string, ManualStopBarrier>>({});
+  const [manualStopBarriers, setManualStopBarriers] = useState<Record<string, ManualStopBarrier>>(
+    {},
+  );
+  const manualStopBarrierByThreadKeyRef = useRef(manualStopBarriers);
   const desktopDebugEnabled = useDesktopDebugEnabled();
   const [desktopDebugRevision, setDesktopDebugRevision] = useState(0);
   const lastDesktopDebugSnapshotPublishedAtMsRef = useRef(0);
@@ -2293,6 +2299,9 @@ export default function ChatView(props: ChatViewProps) {
           [threadKey]: barrier,
         };
       }
+      // The queue needs a synchronous guard. Render that same snapshot so speed
+      // suppression follows the guard without storing a second thread history.
+      setManualStopBarriers(manualStopBarrierByThreadKeyRef.current);
       if (desktopDebugEnabled) {
         setDesktopDebugRevision((revision) => revision + 1);
       }
@@ -3098,6 +3107,18 @@ export default function ChatView(props: ChatViewProps) {
   const isProviderConnecting = phase === "connecting";
   const isComposerConnecting = isConnecting || isProviderConnecting;
   const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
+  const activeSession = activeThread?.session ?? null;
+  const rateStoppedTurnId = activeThread
+    ? manualStopBarriers[followUpThreadMapKey(activeThread.environmentId, activeThread.id)]
+        ?.interruptedTurnId
+    : undefined;
+  const generationRate = useMemo(
+    () =>
+      rateStoppedTurnId === activeLatestTurn?.turnId
+        ? null
+        : deriveGenerationRate(threadActivities, activeSession, activeLatestTurn),
+    [activeLatestTurn, activeSession, rateStoppedTurnId, threadActivities],
+  );
   const workLogEntries = useMemo(
     () =>
       deriveWorkLogEntries(threadActivities, activeLatestTurn?.turnId ?? undefined, {
@@ -3815,7 +3836,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const followUpQueueViewItems = useMemo<readonly FollowUpQueueViewItem[]>(
     () => [
-      ...activeVisibleProjectedManualFollowUps.map((item) => {
+      ...activeProjectedManualFollowUps.map((item) => {
         const itemKey =
           activeThread === undefined
             ? ""
@@ -3829,9 +3850,11 @@ export default function ChatView(props: ChatViewProps) {
           ? "Cancelling this queued follow-up…"
           : item.status === "reserving"
             ? (localItem?.blockedReason ?? "Receiving this operator follow-up\u2026")
-            : manualFollowUpActivationInFlightKeysRef.current.has(itemKey)
-              ? "Handing this follow-up to the provider…"
-              : null;
+            : item.status === "handoff"
+              ? "Provider delivery is unconfirmed."
+              : manualFollowUpActivationInFlightKeysRef.current.has(itemKey)
+                ? "Handing this follow-up to the provider…"
+                : null;
         return {
           id: item.id,
           preview:
@@ -3844,6 +3867,7 @@ export default function ChatView(props: ChatViewProps) {
           expanded: expandedDurableManualFollowUpIds.has(item.id),
           canExpand: canExpandQueuedFollowUpText(promptText) || images.length > 0,
           blockedReason,
+          providerHandoff: item.status === "handoff",
           automaticSteerRetry: null,
         };
       }),
@@ -3868,7 +3892,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeFollowUpQueue,
       activeLocalFollowUps,
-      activeVisibleProjectedManualFollowUps,
+      activeProjectedManualFollowUps,
       activeThread,
       expandedDurableManualFollowUpIds,
       manualFollowUpUiRevision,
@@ -5837,6 +5861,47 @@ export default function ChatView(props: ChatViewProps) {
     await dispatchManualFollowUpCancellation(targetThread.environmentId, targetThread.id, item.id);
   };
 
+  const dismissProjectedManualFollowUpHandoff = async (
+    targetThread: Thread,
+    item: ThreadManualFollowUp,
+  ) => {
+    const itemKey = manualFollowUpMapKey(targetThread.environmentId, targetThread.id, item.id);
+    const api = readEnvironmentApi(targetThread.environmentId);
+    const localApi = readLocalApi();
+    if (item.status !== "handoff") return;
+    const activationCommandId = item.activationCommandId;
+    const inFlightKeys = manualFollowUpCancellationInFlightKeysRef.current;
+    if (!api || !localApi || activationCommandId === null || inFlightKeys.has(itemKey)) {
+      return;
+    }
+    inFlightKeys.add(itemKey);
+    try {
+      const confirmed = await localApi.dialogs.confirm(
+        "Dismiss this follow-up from the queue? Check whether the provider received it first. The original message stays in chat, and later queued messages can continue.",
+      );
+      if (!confirmed) {
+        return;
+      }
+      await api.orchestration.dispatchCommand({
+        type: "thread.manual-follow-up.cancel",
+        commandId: newCommandId(),
+        threadId: targetThread.id,
+        followUpId: item.id,
+        dismissActivationCommandId: CommandId.make(activationCommandId),
+        createdAt: new Date().toISOString(),
+      });
+      removeFollowUpQueueItem(targetThread.environmentId, targetThread.id, item.id, true);
+      setThreadError(targetThread.id, null);
+    } catch (error) {
+      setThreadError(
+        targetThread.id,
+        describeSendFailureMessage(error, "Failed to dismiss the follow-up handoff."),
+      );
+    } finally {
+      inFlightKeys.delete(itemKey);
+    }
+  };
+
   const dispatchSteerSnapshot = async (
     snapshot: ComposerSendSnapshot,
     options?: { queuedItem?: FollowUpQueueItem },
@@ -6076,6 +6141,17 @@ export default function ChatView(props: ChatViewProps) {
       prompt: promptForSend,
       imageCount: composerImages.length,
     });
+    if (
+      hasSendableContent &&
+      needsSupervisedChatMode(ctxSelectedProvider, runtimeMode, interactionMode)
+    ) {
+      setThreadError(activeThread.id, "Use Supervised chat to send a message to this provider.");
+      return;
+    }
+    if (ctxSelectedProvider === GROK_API_DRIVER_KIND && composerImages.length > 0) {
+      setThreadError(activeThread.id, "Remove attachments before sending to the paid xAI API.");
+      return;
+    }
     if (
       shouldQueueDuringProviderHandoff({
         isSendBusy,
@@ -6448,6 +6524,7 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread &&
     activeThread &&
     activeLatestTurn?.state === "completed" &&
+    activeLatestTurn.recovered !== true &&
     activeLatestTurn.completedAt
       ? activeLatestTurn.turnId
       : null;
@@ -7263,7 +7340,11 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeThread) return;
     const projectedItem = activeProjectedManualFollowUps.find((item) => item.id === itemId);
     if (projectedItem) {
-      void cancelProjectedManualFollowUp(activeThread, projectedItem);
+      if (projectedItem.status === "handoff") {
+        void dismissProjectedManualFollowUpHandoff(activeThread, projectedItem);
+      } else {
+        void cancelProjectedManualFollowUp(activeThread, projectedItem);
+      }
       return;
     }
     const localItem = activeLocalFollowUps.find((item) => item.id === itemId);
@@ -7406,7 +7487,7 @@ export default function ChatView(props: ChatViewProps) {
         : allThreads;
       for (const queuedThread of orderedThreads) {
         const item = queuedThread.manualFollowUps[0];
-        if (!item || item.status !== "queued") {
+        if (!item || item.status !== "queued" || queuedThread.latestTurn?.recovered === true) {
           continue;
         }
         const itemKey = manualFollowUpMapKey(queuedThread.environmentId, queuedThread.id, item.id);
@@ -8253,6 +8334,17 @@ export default function ChatView(props: ChatViewProps) {
           >
             <div className="relative isolate">
               <ComposerBannerStack className="relative z-0" items={composerBannerItems} />
+              {generationRate ? (
+                <div className="cafe-composer-width mx-auto flex justify-end pb-1">
+                  <span
+                    className="text-xs text-muted-foreground tabular-nums"
+                    title="Measured output tokens per second"
+                    data-chat-generation-rate="true"
+                  >
+                    {formatTokensPerSecond(generationRate)} tokens/s
+                  </span>
+                </div>
+              ) : null}
               <div className="relative z-10">
                 {settings.showComposerThreadAutomationControls ? (
                   <div

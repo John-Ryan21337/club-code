@@ -27,7 +27,9 @@ export interface ProviderDaemonJsonRequestOptions {
 
 export interface ProviderDaemonNdjsonRequestOptions {
   readonly headers?: Record<string, string>;
-  readonly onLine: (line: string) => void | Promise<void>;
+  /** Return false for a frame that did not complete a record. */
+  readonly onLine: (line: string, terminated: boolean) => boolean | void | Promise<boolean | void>;
+  readonly onEnd?: () => void;
   readonly maxLineBytes?: number;
   readonly maxPendingBytes?: number;
   readonly signal?: AbortSignal;
@@ -220,8 +222,9 @@ export function streamProviderDaemonNdjson(
               recordProviderBackendBridgeLine(lineBuffer.byteLength);
               const line = lineBuffer.toString("utf8").trim();
               if (line.length > 0) {
-                await options.onLine(line);
-                addProviderBackendBridgeDiagnostics({ decodedRecordCount: 1 });
+                if ((await options.onLine(line, true)) !== false) {
+                  addProviderBackendBridgeDiagnostics({ decodedRecordCount: 1 });
+                }
                 turnRecords += 1;
                 turnBytes += lineBuffer.byteLength;
               }
@@ -257,10 +260,13 @@ export function streamProviderDaemonNdjson(
                 pending = Buffer.alloc(0);
                 setProviderBackendBridgeDiagnostics({ pendingBytes: 0 });
                 if (trailing.length > 0) {
-                  await options.onLine(trailing);
-                  addProviderBackendBridgeDiagnostics({ decodedRecordCount: 1 });
+                  if ((await options.onLine(trailing, false)) !== false) {
+                    addProviderBackendBridgeDiagnostics({ decodedRecordCount: 1 });
+                  }
                 }
               }
+              if (settled) return;
+              options.onEnd?.();
               finishPause();
               settle(resolve);
               return;

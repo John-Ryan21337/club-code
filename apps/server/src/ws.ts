@@ -1092,6 +1092,19 @@ const makeWsRpcLayer = (
             ),
             { "rpc.aggregate": "orchestration" },
           ),
+        [ORCHESTRATION_WS_METHODS.getThreadAgentConversations]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+            projectionSnapshotQuery.getThreadAgentConversations(input).pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestrationGetSnapshotError({
+                    message: "Could not load agent conversations.",
+                  }),
+              ),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
         [ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage,

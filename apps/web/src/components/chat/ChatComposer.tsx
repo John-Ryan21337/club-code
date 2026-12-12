@@ -13,6 +13,8 @@
   TurnId,
 } from "@cafecode/contracts";
 import {
+  GROK_API_DRIVER_KIND,
+  isChatOnlyProviderKind,
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -76,6 +78,7 @@ import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../Compos
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ThreadAgentControl } from "./ThreadAgentControl";
 import { ComposerFastMode } from "./ComposerFastMode";
+import { ComposerPersistentMode, useComposerPersistentMode } from "./ComposerPersistentMode";
 import { CameraCaptureDialog } from "./CameraCaptureDialog";
 import { type ComposerCommandItem, ComposerCommandMenu } from "./ComposerCommandMenu";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
@@ -129,6 +132,7 @@ import { proposedPlanTitle } from "../../proposedPlan";
 import { getProviderInteractionModeToggle } from "../../providerModels";
 import {
   deriveProviderInstanceEntries,
+  needsSupervisedChatMode,
   resolveProviderDriverKindForInstanceSelection,
   sortProviderInstanceEntries,
   type ProviderInstanceEntry,
@@ -343,7 +347,7 @@ const ComposerFooterModeControls = memo(function ComposerFooterModeControls(prop
         </>
       ) : null}
 
-      {!isClaude ? (
+      {!isClaude && !isChatOnlyProviderKind(props.provider) ? (
         <Select
           value={props.runtimeMode}
           onValueChange={(value) => props.onRuntimeModeChange(value!)}
@@ -432,6 +436,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   canQueueDuringHandoff: boolean;
   pendingStatusLabel: string | null;
   preserveComposerFocusOnPointerDown?: boolean;
+  sendLabel?: string | undefined;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
   onImplementPlanInNewThread: () => void;
@@ -460,6 +465,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         hasSendableContent={props.hasSendableContent}
         canQueueDuringHandoff={props.canQueueDuringHandoff}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
+        sendLabel={props.sendLabel}
         onPreviousPendingQuestion={props.onPreviousPendingQuestion}
         onInterrupt={props.onInterrupt}
         onImplementPlanInNewThread={props.onImplementPlanInNewThread}
@@ -534,6 +540,7 @@ export interface FollowUpQueueViewItem {
   expanded: boolean;
   canExpand: boolean;
   blockedReason: string | null;
+  providerHandoff?: boolean;
   automaticSteerRetry?: {
     readonly nonSteerableTurnKind: "review" | "compact";
   } | null;
@@ -614,8 +621,10 @@ export function FollowUpQueueShelf(props: {
     return null;
   }
   const automaticSteerCount = props.items.filter((item) => item.automaticSteerRetry != null).length;
+  const handoffCount = props.items.filter((item) => item.providerHandoff === true).length;
   const shelfLabel = [
-    queuedMessageCountLabel(props.items.length - automaticSteerCount),
+    queuedMessageCountLabel(props.items.length - automaticSteerCount - handoffCount),
+    handoffCount === 0 ? null : "Provider delivery unconfirmed",
     queuedAutomaticSteerCountLabel(props.items),
     steeringCountLabel(steeringItems.length),
   ]
@@ -629,7 +638,7 @@ export function FollowUpQueueShelf(props: {
     >
       <div className="relative z-10 flex min-w-0 items-center justify-between gap-3">
         <div className="min-w-0 text-muted-foreground text-xs font-medium">{shelfLabel}</div>
-        {props.items.length > 0 ? (
+        {props.items.length > handoffCount ? (
           <Button
             type="button"
             variant="ghost"
@@ -674,6 +683,9 @@ export function FollowUpQueueShelf(props: {
         {props.items.map((item, index) => {
           const retryStatus = automaticSteerRetryStatus(item);
           const isQueueHead = index === 0;
+          const removeLabel = item.providerHandoff
+            ? "Dismiss follow-up handoff"
+            : "Remove queued message";
           const itemActionEnabled =
             props.actionEnabled && item.blockedReason === null && isQueueHead;
           const itemActionTitle =
@@ -713,7 +725,11 @@ export function FollowUpQueueShelf(props: {
                 >
                   {item.preview}
                 </button>
-                {retryStatus ? (
+                {item.providerHandoff ? (
+                  <span className="h-7 shrink-0 rounded-md border border-border/60 px-2 py-1 text-muted-foreground/85 text-xs">
+                    Handoff
+                  </span>
+                ) : retryStatus ? (
                   <span
                     className="h-7 shrink-0 whitespace-nowrap rounded-md border border-border/60 px-2 py-1 text-muted-foreground/85 text-xs"
                     aria-label={retryStatus.ariaLabel}
@@ -749,7 +765,8 @@ export function FollowUpQueueShelf(props: {
                   variant="ghost"
                   size="icon-sm"
                   className="size-7 shrink-0 text-muted-foreground/75 hover:text-destructive"
-                  aria-label="Remove queued message"
+                  aria-label={removeLabel}
+                  title={item.providerHandoff ? removeLabel : undefined}
                   onClick={() => props.onRemove(item.id)}
                 >
                   <Trash2Icon className="size-4" />
@@ -1062,6 +1079,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       explicitSelectedInstanceId,
     ) ?? ProviderDriverKind.make("codex");
   const selectedProvider: ProviderDriverKind = lockedProvider ?? unlockedSelectedProvider;
+  const isChatOnlyProvider = isChatOnlyProviderKind(selectedProvider);
+  const isGrokApi = selectedProvider === GROK_API_DRIVER_KIND;
+  const sendLabel = isGrokApi ? "Send to paid xAI API" : undefined;
   const lockedContinuationGroupKey = useMemo((): string | null => {
     if (!lockedProvider || !activeThread) return null;
     const lockedInstanceId =
@@ -1212,12 +1232,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, [presentationProfiles]);
   const composerProviderControls = useMemo(
     () => ({
-      showInteractionModeToggle: getProviderInteractionModeToggle(
-        providerStatuses,
-        selectedProvider,
-      ),
+      showInteractionModeToggle:
+        !isChatOnlyProvider && getProviderInteractionModeToggle(providerStatuses, selectedProvider),
     }),
-    [providerStatuses, selectedProvider],
+    [providerStatuses, isChatOnlyProvider, selectedProvider],
   );
   const handleClaudePermissionModeChange = useCallback(
     (mode: ClaudePermissionMode) => {
@@ -1665,6 +1683,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     modelOptions: selectedComposerModelOptions,
     prompt,
     onPromptChange: setPromptFromTraits,
+  });
+  const persistentMode = useComposerPersistentMode({
+    provider: selectedProvider,
+    providerInstanceId: selectedInstanceId,
+    model: selectedModel,
+    models: selectedProviderStatus?.driver === selectedProvider ? selectedProviderModels : null,
+    modelOptions: selectedComposerModelOptions,
+    threadTarget: composerDraftTarget,
   });
   const pendingPrimaryAction = useMemo(
     () =>
@@ -3192,6 +3218,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onAcceptFile={acceptComposerCameraFile}
         onRequestSystemCamera={openComposerSystemCameraPicker}
       />
+      {isGrokApi ? (
+        <p className="px-2 pb-1.5 text-xs text-muted-foreground">
+          Sends text to the external xAI API. xAI can charge for each request.
+        </p>
+      ) : null}
+      {needsSupervisedChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+        <div className="flex flex-wrap items-center gap-2 px-2 pb-1.5 text-xs text-muted-foreground">
+          <span>This provider requires Supervised chat.</span>
+          <Button
+            size="xs"
+            variant="outline"
+            type="button"
+            onClick={() => {
+              handleRuntimeModeChange("approval-required");
+              handleInteractionModeChange("default");
+            }}
+          >
+            Use Supervised chat
+          </Button>
+        </div>
+      ) : null}
       <div
         className={cn(
           "group rounded-[22px] p-px transition-colors duration-200",
@@ -3591,6 +3638,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={composerSendState.hasSendableContent}
                     canQueueDuringHandoff={!isVideoReferenceBusy}
+                    sendLabel={sendLabel}
                     preserveComposerFocusOnPointerDown
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryAction}
@@ -3685,6 +3733,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 />
 
                 {providerTraitsPicker}
+                {persistentMode && (
+                  <ComposerPersistentMode compact={isComposerFooterCompact} {...persistentMode} />
+                )}
                 <ComposerFastMode
                   provider={selectedProvider}
                   providerInstanceId={selectedInstanceId}
@@ -3694,24 +3745,40 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   threadTarget={composerDraftTarget}
                   paidUsagePolicy={selectedProviderStatus?.paidUsagePolicy}
                 />
+                {isChatOnlyProvider &&
+                !needsSupervisedChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 px-2 text-xs text-muted-foreground"
+                    title={
+                      isGrokApi
+                        ? "Grok API accepts text only."
+                        : "The provider CLI controls tool permissions."
+                    }
+                  >
+                    <LockIcon className="size-4" aria-hidden />
+                    Supervised
+                  </span>
+                ) : null}
                 {isComposerFooterCompact ? (
-                  <CompactComposerControlsMenu
-                    activePlan={showPlanSidebarToggle}
-                    provider={selectedProvider}
-                    interactionMode={interactionMode}
-                    planSidebarLabel={planSidebarLabel}
-                    planSidebarOpen={planSidebarOpen}
-                    runtimeMode={runtimeMode}
-                    showInteractionModeToggle={composerProviderControls.showInteractionModeToggle}
-                    showGoalControl={goalControlsSupported}
-                    goalStatus={activeThread?.goal?.status ?? null}
-                    traitsMenuContent={null}
-                    onToggleInteractionMode={cycleComposerInteractionMode}
-                    onClaudePermissionModeChange={handleClaudePermissionModeChange}
-                    onTogglePlanSidebar={togglePlanSidebar}
-                    onRuntimeModeChange={handleRuntimeModeChange}
-                    onOpenGoal={onOpenGoalDialog}
-                  />
+                  !isChatOnlyProvider || showPlanSidebarToggle ? (
+                    <CompactComposerControlsMenu
+                      activePlan={showPlanSidebarToggle}
+                      provider={selectedProvider}
+                      interactionMode={interactionMode}
+                      planSidebarLabel={planSidebarLabel}
+                      planSidebarOpen={planSidebarOpen}
+                      runtimeMode={runtimeMode}
+                      showInteractionModeToggle={composerProviderControls.showInteractionModeToggle}
+                      showGoalControl={goalControlsSupported}
+                      goalStatus={activeThread?.goal?.status ?? null}
+                      traitsMenuContent={null}
+                      onToggleInteractionMode={cycleComposerInteractionMode}
+                      onClaudePermissionModeChange={handleClaudePermissionModeChange}
+                      onTogglePlanSidebar={togglePlanSidebar}
+                      onRuntimeModeChange={handleRuntimeModeChange}
+                      onOpenGoal={onOpenGoalDialog}
+                    />
+                  ) : null
                 ) : (
                   <>
                     <ComposerFooterModeControls
@@ -3765,6 +3832,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   hasSendableContent={composerSendState.hasSendableContent}
                   canQueueDuringHandoff={!isVideoReferenceBusy}
                   pendingStatusLabel={composerPendingStatusLabel}
+                  sendLabel={sendLabel}
                   preserveComposerFocusOnPointerDown
                   onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                   onInterrupt={handleInterruptPrimaryAction}

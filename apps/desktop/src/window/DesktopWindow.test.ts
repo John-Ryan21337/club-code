@@ -18,6 +18,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
+import { LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import { requestTrustedMicrophoneAccess } from "./DesktopCameraPermission.ts";
@@ -322,6 +323,29 @@ describe("DesktopWindow", () => {
         assert.deepEqual(fakeWindow.setDisplayMediaRequestHandler.mock.lastCall, [null]);
         assert.deepEqual(fakeWindow.setPermissionCheckHandler.mock.lastCall, [null]);
         assert.deepEqual(fakeWindow.setPermissionRequestHandler.mock.lastCall, [null]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("keeps invalidating bootstrap when a closing renderer rejects the send", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      fakeWindow.webContents.send.mockImplementationOnce(() => {
+        throw new Error("Object has been destroyed");
+      });
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make(Option.some(fakeWindow.window));
+      const layer = makeTestLayer({ window: fakeWindow.window, createCount, mainWindow });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.invalidateLocalEnvironmentBootstrap;
+        yield* desktopWindow.invalidateLocalEnvironmentBootstrap;
+        expect(fakeWindow.webContents.send.mock.calls).toEqual([
+          [LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL],
+          [LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL],
+        ]);
+        expect(yield* Ref.get(createCount)).toBe(0);
       }).pipe(Effect.provide(layer));
     }),
   );

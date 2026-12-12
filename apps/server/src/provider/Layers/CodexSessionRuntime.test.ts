@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import * as Schema from "effect/Schema";
 import { describe, it } from "vitest";
 import { ProviderInstanceId, ProviderItemId, ThreadId, TurnId } from "@cafecode/contracts";
@@ -36,6 +42,7 @@ import {
   isCodexPrivateAccountNotification,
   isCodexUserMessageItemType,
   isTerminalCodexChildThreadReadError,
+  makeCodexSessionRuntime,
   openCodexThread,
   readCodexExpectedActiveTurnMismatchActualTurnId,
   readCodexNotificationEmittedAtIso,
@@ -990,7 +997,280 @@ function makeThreadOpenResponse(
   } as unknown as CodexRpc.ClientRequestResponsesByMethod["thread/start"];
 }
 
+it("drains bounded chat stdout before retiring a child whose stderr already closed", async () => {
+  const threadId = ThreadId.make("club-test-thread");
+  const providerThreadId = "native-test-thread";
+  const deltas = Array.from({ length: 24 }, (_, index) => `part-${index} `);
+  const finalText = deltas.join("");
+  const fixtureBinary = "codex-test-peer";
+  const thread = makeThreadOpenResponse(providerThreadId);
+  const fixture = `
+    const fs = require("node:fs");
+    const input = require("node:readline").createInterface({ input: process.stdin });
+    const write = (value) => new Promise((resolve) =>
+      process.stdout.write(JSON.stringify(value) + "\\n", resolve)
+    );
+
+    input.on("line", async (line) => {
+      const request = JSON.parse(line);
+      if (request.id === undefined) return;
+      const respond = (result) => write({ id: request.id, result });
+      if (request.method === "initialize") {
+        await respond({
+          userAgent: "codex-test-peer",
+          codexHome: process.cwd(),
+          platformFamily: process.platform === "win32" ? "windows" : "unix",
+          platformOs: process.platform,
+        });
+      } else if (request.method === "thread/start") {
+        await respond(${JSON.stringify(thread)});
+      } else if (request.method === "memory/status") {
+        await respond({ v2ConsolidatedThreads: 0, v2Ready: false });
+        fs.closeSync(2);
+        const threadId = ${JSON.stringify(providerThreadId)};
+        const turn = { id: "turn-1", status: "inProgress", items: [], error: null };
+        const notify = (method, params) => write({ method, params: { threadId, ...params } });
+        await notify("turn/started", { turn });
+        await notify("thread/realtime/sdp", { sdp: "private-fixture-sdp" });
+        for (const delta of ${JSON.stringify(deltas)}) {
+          await notify("item/agentMessage/delta", { turnId: turn.id, itemId: "assistant-1", delta });
+        }
+        const item = { type: "agentMessage", id: "assistant-1", text: ${JSON.stringify(finalText)} };
+        await notify("item/completed", { turnId: turn.id, item });
+        await notify("turn/completed", { turn: { ...turn, status: "completed", items: [item] } });
+        process.exit(0);
+      }
+    });
+  `;
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const stderrClosed = yield* Deferred.make<void>();
+      const nativeExited = yield* Deferred.make<void>();
+      const childSpawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command) || command.command !== fixtureBinary) {
+          return native.spawn(command);
+        }
+        return native
+          .spawn(
+            ChildProcess.make(process.execPath, ["-e", fixture], {
+              cwd: tmpdir(),
+              shell: false,
+            }),
+          )
+          .pipe(
+            Effect.map((child) => ({
+              ...child,
+              exitCode: child.exitCode.pipe(
+                Effect.tap(() => Deferred.succeed(nativeExited, undefined)),
+              ),
+              stderr: child.stderr.pipe(Stream.ensuring(Deferred.succeed(stderrClosed, undefined))),
+            })),
+          );
+      });
+      const runtime = yield* makeCodexSessionRuntime({
+        boundedHandoff: true,
+        binaryPath: fixtureBinary,
+        appServerCwd: tmpdir(),
+        cwd: tmpdir(),
+        threadId,
+        runtimeMode: "full-access",
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+
+      const waitingForJournal = yield* Deferred.make<void>();
+      const releaseJournal = yield* Deferred.make<void>();
+      const seenExit = yield* Deferred.make<void>();
+      const seenMethods: string[] = [];
+      const seenText: string[] = [];
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            if (event.kind === "notification" && event.method === "item/agentMessage/delta") {
+              yield* Deferred.succeed(waitingForJournal, undefined);
+              yield* Deferred.await(releaseJournal);
+              seenText.push(event.textDelta ?? "");
+            }
+            seenMethods.push(event.method);
+            if (event.method === "session/exited") yield* Deferred.succeed(seenExit, undefined);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+
+      yield* runtime.start();
+      const experimental = runtime.codexExperimental;
+      if (!experimental) return yield* Effect.die(new Error("Fixture has no Codex controls"));
+      yield* experimental({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        action: { kind: "memoryStatus" },
+      });
+      yield* Deferred.await(waitingForJournal);
+      yield* Deferred.await(stderrClosed);
+      yield* Deferred.await(nativeExited);
+      yield* Effect.sleep("25 millis");
+      assert.equal((yield* runtime.getSession).status, "running");
+
+      yield* Deferred.succeed(releaseJournal, undefined);
+      yield* Deferred.await(seenExit);
+      assert.deepEqual(seenText, deltas);
+      assert.deepEqual(seenMethods.slice(-3), [
+        "item/completed",
+        "turn/completed",
+        "session/exited",
+      ]);
+      assert.ok(seenMethods.every((method) => !method.startsWith("thread/realtime/")));
+      assert.equal((yield* runtime.getSession).status, "closed");
+      yield* runtime.close;
+    }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+  );
+});
+
+it.each(["original", "successor", "mismatch"] as const)(
+  "fences Codex goal pause after a delayed interrupt response (%s)",
+  async (mode) => {
+    const threadId = ThreadId.make("late-stop-club-thread");
+    const fixtureBinary = "codex-late-stop-peer";
+    const fixture = `
+      const input = require("node:readline").createInterface({ input: process.stdin });
+      const threadId = "late-stop-native-thread";
+      const mode = ${JSON.stringify(mode)};
+      const turn = { id: "turn-original", status: "inProgress", items: [], error: null };
+      const goal = { threadId, status: "active", objective: "Fixture goal", tokensUsed: 0,
+        timeUsedSeconds: 0, createdAt: 1713403200, updatedAt: 1713403200 };
+      const write = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+      const notify = (method, turn) => write({ method, params: { threadId, turn } });
+      let stopRequestId;
+      input.on("line", (line) => {
+        const request = JSON.parse(line);
+        const respond = (result) => write({ id: request.id, result });
+        switch (request.method) {
+          case "initialize":
+            respond({ userAgent: "fixture", codexHome: process.cwd(),
+              platformFamily: process.platform === "win32" ? "windows" : "unix", platformOs: process.platform });
+            break;
+          case "thread/start":
+            respond(${JSON.stringify(makeThreadOpenResponse("late-stop-native-thread"))});
+            break;
+          case "turn/steer":
+            if (request.params.expectedTurnId !== turn.id) {
+              respond({ turnId: "turn-successor" });
+            } else {
+              write({ id: request.id, error: { code: -32602, message: "expected active turn id turn-original but found turn-successor" } });
+            }
+            break;
+          case "turn/interrupt":
+            if (request.params.turnId !== turn.id || stopRequestId !== undefined) throw new Error("wrong interrupt target");
+            stopRequestId = request.id;
+            notify("turn/started", turn);
+            break;
+          case "memory/status":
+            if (mode === "successor") {
+              const successor = { ...turn, id: "turn-successor" };
+              notify("turn/started", successor);
+              notify("turn/completed", { ...successor, status: "completed" });
+            }
+            if (mode === "mismatch") {
+              write({ id: stopRequestId, error: { code: -32602, message: "expected active turn id turn-original but found turn-successor" } });
+            } else {
+              write({ id: stopRequestId, result: {} });
+            }
+            respond({ v2ConsolidatedThreads: 0, v2Ready: false });
+            break;
+          case "thread/goal/get":
+            respond({ goal });
+            break;
+          case "thread/goal/set":
+            goal.status = request.params.status;
+            respond({ goal });
+            break;
+        }
+      });
+    `;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const childSpawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) && command.command === fixtureBinary
+            ? native.spawn(ChildProcess.make(process.execPath, ["-e", fixture], { shell: false }))
+            : native.spawn(command),
+        );
+        const runtime = yield* makeCodexSessionRuntime({
+          boundedHandoff: true,
+          binaryPath: fixtureBinary,
+          appServerCwd: tmpdir(),
+          cwd: tmpdir(),
+          threadId,
+          runtimeMode: "full-access",
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+        const started = yield* Deferred.make<void>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            event.method === "turn/started" ? Deferred.succeed(started, undefined) : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        yield* runtime.start();
+        const interrupt = yield* runtime
+          .interruptTurn(TurnId.make("turn-original"), () => true)
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(started);
+        assert.ok(runtime.codexExperimental);
+        yield* runtime.codexExperimental({
+          threadId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          action: { kind: "memoryStatus" },
+        });
+        const result = yield* Fiber.join(interrupt);
+        assert.equal(result._tag, mode === "mismatch" ? "Failure" : "Success");
+        if (mode === "mismatch") {
+          const steer = yield* runtime
+            .steerTurn({
+              expectedTurnId: TurnId.make("turn-original"),
+              input: "Only for the original",
+            })
+            .pipe(Effect.result);
+          assert.equal(steer._tag, "Failure");
+        }
+        if (result._tag === "Success") assert.equal(result.success?.(), mode === "original");
+        assert.equal((yield* runtime.getGoal)?.status, mode === "original" ? "paused" : "active");
+        yield* runtime.close;
+      }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+    );
+  },
+);
+
 describe("buildTurnStartParams", () => {
+  it.each(["default", "plan"] as const)(
+    "sends Persistent in both native effort fields without changing %s mode or permissions",
+    (interactionMode) => {
+      const build = (effort: "high" | "persistent") =>
+        Effect.runSync(
+          buildTurnStartParams({
+            threadId: "provider-thread-1",
+            runtimeMode: "approval-required",
+            prompt: "Check the migration",
+            model: "gpt-6.3-astra",
+            serviceTier: "default",
+            effort,
+            interactionMode,
+          }),
+        );
+      const high = build("high");
+      const persistent = build("persistent");
+      assert.equal(persistent.collaborationMode?.mode, interactionMode);
+      assert.deepStrictEqual(persistent, {
+        ...high,
+        effort: "persistent",
+        collaborationMode: {
+          ...high.collaborationMode,
+          settings: { ...high.collaborationMode?.settings, reasoning_effort: "persistent" },
+        },
+      });
+    },
+  );
+
   it("includes plan collaboration mode when requested", () => {
     const params = Effect.runSync(
       buildTurnStartParams({
@@ -1990,14 +2270,14 @@ describe("openCodexThread", () => {
           },
         },
       };
-      for (const effort of ["high", "low"] as const) {
+      for (const effort of ["high", "low", "persistent"] as const) {
         await Effect.runPromise(
           openCodexThread({
             client,
             threadId: ThreadId.make("effort-config"),
             cwd: "/tmp/project",
             runtimeMode: "approval-required",
-            requestedModel: "gpt-6-astra",
+            requestedModel: effort === "persistent" ? "gpt-6.3-astra" : "gpt-6-astra",
             serviceTier: "default",
             effort,
             resumeThreadId,
@@ -2506,4 +2786,57 @@ describe("Codex private account notifications", () => {
       false,
     );
   });
+});
+
+it("leaves reasoning effort to the native default in thread and turn requests", async () => {
+  const providerThreadId = "native-default-effort-thread";
+  const fixtureBinary = "codex-default-effort-peer";
+  const fixture = `
+    const input = require("node:readline").createInterface({ input: process.stdin });
+    input.on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) return;
+      const write = (message) => process.stdout.write(JSON.stringify({ id, ...message }) + "\\n");
+      const reject = (message) => write({ error: { code: -32602, message } });
+      if (method === "initialize") {
+        write({ result: { userAgent: "fixture", codexHome: process.cwd(),
+          platformFamily: process.platform === "win32" ? "windows" : "unix", platformOs: process.platform } });
+      } else if (method === "thread/start") {
+        if (Object.hasOwn(params.config, "model_reasoning_effort")) return reject("unexpected thread effort");
+        write({ result: ${JSON.stringify(makeThreadOpenResponse(providerThreadId))} });
+      } else if (method === "turn/start") {
+        if (Object.hasOwn(params, "effort") || params.collaborationMode?.settings.reasoning_effort !== null) {
+          return reject("unexpected turn effort");
+        }
+        write({ result: { turn: { id: "native-default-effort-turn", status: "inProgress", items: [], error: null } } });
+      }
+    });
+  `;
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const native = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const childSpawner = ChildProcessSpawner.make((command) =>
+        ChildProcess.isStandardCommand(command) && command.command === fixtureBinary
+          ? native.spawn(ChildProcess.make(process.execPath, ["-e", fixture], { shell: false }))
+          : native.spawn(command),
+      );
+      const runtime = yield* makeCodexSessionRuntime({
+        binaryPath: fixtureBinary,
+        appServerCwd: tmpdir(),
+        cwd: tmpdir(),
+        threadId: ThreadId.make("native-default-effort"),
+        runtimeMode: "full-access",
+        effort: null,
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childSpawner));
+      yield* runtime.start();
+      const result = yield* runtime.sendTurn({
+        input: "Use native reasoning defaults.",
+        effort: null,
+        interactionMode: "default",
+      });
+      assert.equal(result.turnId, "native-default-effort-turn");
+      yield* runtime.close;
+    }).pipe(Effect.scoped, Effect.timeout("8 seconds"), Effect.provide(NodeServices.layer)),
+  );
 });

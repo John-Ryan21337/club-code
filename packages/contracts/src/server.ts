@@ -806,6 +806,17 @@ export const ServerProviderRuntimeIngestionDiagnostics = Schema.Struct({
   lag: NonNegativeInt,
   updatedAt: Schema.NullOr(IsoDateTime),
   lastDaemonEventAt: Schema.NullOr(IsoDateTime),
+  progress: Schema.optionalKey(
+    Schema.Struct({
+      state: Schema.Literals(["unavailable", "caught-up", "lagging", "stalled"]),
+      pendingWithoutProgressMs: Schema.NullOr(NonNegativeInt),
+      retryCount: NonNegativeInt,
+      suspectedGapCount: NonNegativeInt,
+      successfulRecoveryCount: NonNegativeInt,
+      inconclusiveRecoveryCount: NonNegativeInt,
+    }),
+  ),
+  behindRetainedWindow: Schema.optionalKey(Schema.Boolean),
   status: ServerRuntimeLayerStatus,
 });
 export type ServerProviderRuntimeIngestionDiagnostics =
@@ -871,6 +882,20 @@ export const ServerProviderDaemonDiagnostics = Schema.Struct({
   activeStreamCount: NonNegativeInt,
   retainedEventCount: NonNegativeInt,
   eventCursor: NonNegativeInt,
+  journalRetention: Schema.optionalKey(
+    Schema.Struct({
+      pressure: Schema.Literals(["normal", "near-limit", "at-limit"]),
+      retainedBytes: NonNegativeInt,
+      rowLimit: NonNegativeInt,
+      byteLimit: NonNegativeInt,
+      protectedEventCount: NonNegativeInt,
+      oldestUnacknowledgedAt: Schema.NullOr(IsoDateTime),
+      pendingPublishCount: NonNegativeInt,
+      acknowledgedPrunedCount: NonNegativeInt,
+      disposablePrunedCount: NonNegativeInt,
+      historicallyCompactedCount: NonNegativeInt,
+    }),
+  ),
   leaseCount: NonNegativeInt,
   commandCount: NonNegativeInt,
   runningCommandCount: NonNegativeInt,

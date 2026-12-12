@@ -11,6 +11,7 @@ import {
   ProviderSessionRuntimeStatus,
   RuntimeMode,
   ThreadId,
+  TurnId,
 } from "@cafecode/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -39,6 +40,19 @@ export const ProviderSessionRuntime = Schema.Struct({
 });
 export type ProviderSessionRuntime = typeof ProviderSessionRuntime.Type;
 
+export const UpdateTerminalProviderSessionRuntime = Schema.Struct({
+  threadId: ThreadId,
+  providerName: Schema.String,
+  providerInstanceId: ProviderInstanceId,
+  legacyProviderInstanceId: ProviderInstanceId,
+  status: ProviderSessionRuntimeStatus,
+  lastSeenAt: IsoDateTime,
+  resumeCursor: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  runtimePayload: Schema.Unknown,
+  eventTurnId: Schema.NullOr(TurnId),
+});
+export type UpdateTerminalProviderSessionRuntime = typeof UpdateTerminalProviderSessionRuntime.Type;
+
 export const GetProviderSessionRuntimeInput = Schema.Struct({ threadId: ThreadId });
 export type GetProviderSessionRuntimeInput = typeof GetProviderSessionRuntimeInput.Type;
 
@@ -57,6 +71,11 @@ export interface ProviderSessionRuntimeRepositoryShape {
   readonly upsert: (
     runtime: ProviderSessionRuntime,
   ) => Effect.Effect<void, ProviderSessionRuntimeRepositoryError>;
+
+  /** Persist terminal metadata only while an existing row still belongs to the event. */
+  readonly updateForTerminalEvent: (
+    runtime: UpdateTerminalProviderSessionRuntime,
+  ) => Effect.Effect<boolean, ProviderSessionRuntimeRepositoryError>;
 
   /**
    * Read provider runtime state by canonical thread id.

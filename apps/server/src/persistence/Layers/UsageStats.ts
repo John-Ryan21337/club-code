@@ -12,6 +12,7 @@ import {
   UsageStatsTokenBreakdownDayRow,
   type UsageStatsRepositoryShape,
 } from "../Services/UsageStats.ts";
+import { makeUsageAccountingRepository } from "./UsageAccounting.ts";
 
 function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: string) {
   return (cause: unknown) =>
@@ -151,6 +152,7 @@ const makeUsageStatsRepository = Effect.gen(function* () {
     listDays,
     listTokenBreakdownDays,
     flushDeltas,
+    ...makeUsageAccountingRepository(sql),
   } satisfies UsageStatsRepositoryShape;
 });
 

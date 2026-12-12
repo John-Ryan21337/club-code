@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ProviderDriverKind } from "@cafecode/contracts";
+import { GROK_API_DRIVER_KIND, ProviderDriverKind } from "@cafecode/contracts";
 
 import { DRIVER_OPTION_BY_VALUE } from "./providerDriverMeta";
 import {
@@ -12,6 +12,23 @@ import {
 } from "./ProviderSettingsForm";
 
 describe("ProviderSettingsForm helpers", () => {
+  it.each(["gemini", "axiom"])("shows an executable field for opt-in %s", (kind) => {
+    const definition = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make(kind)];
+    expect(definition).toBeDefined();
+    expect(deriveProviderSettingsFields(definition!)).toMatchObject([
+      { key: "binaryPath", label: "CLI executable", control: "text" },
+    ]);
+  });
+
+  it("exposes the exact xAI model and separate paid consent for Grok API", () => {
+    const definition = DRIVER_OPTION_BY_VALUE[GROK_API_DRIVER_KIND];
+    expect(definition).toBeDefined();
+    expect(deriveProviderSettingsFields(definition!)).toMatchObject([
+      { key: "model", label: "xAI model ID", control: "text" },
+      { key: "allowPaidUsage", label: "Allow paid xAI API requests", control: "switch" },
+    ]);
+  });
+
   it("derives visible provider config fields from the client definition schema", () => {
     const codex = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make("codex")];
 

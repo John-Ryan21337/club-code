@@ -12,6 +12,7 @@ import {
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as http from "node:http";
 
@@ -24,6 +25,7 @@ import {
   ProviderDaemonRpcResponseError,
   providerDaemonRpcTimeoutMs,
   readEventStream,
+  readInitialProviderCursor,
   remoteProviderCursorProjectorForConfig,
   toRemoteRequestError,
   requireRemoteCodexOperation,
@@ -35,6 +37,19 @@ import {
 } from "./ProviderDaemonRuntimeCursor.ts";
 
 describe("RemoteProviderService", () => {
+  it("does not rewind the stream on a transient checkpoint read failure", async () => {
+    let calls = 0;
+    const read = Effect.suspend(() =>
+      ++calls === 1
+        ? Effect.fail("busy")
+        : Effect.succeed(Option.some({ lastAppliedSequence: 42 })),
+    );
+    expect(await Effect.runPromise(readInitialProviderCursor(read))).toBe(42);
+    expect(calls).toBe(2);
+    expect(await Effect.runPromise(readInitialProviderCursor(Effect.succeed(Option.none())))).toBe(
+      0,
+    );
+  });
   it("recovers idle streams only when authenticated health is ahead of the accepted cursor", async () => {
     const token = "provider-daemon-test-token-000000000000000000000000";
     const requestedCursors: Array<string | null> = [];

@@ -14,6 +14,7 @@ import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } f
 import {
   defaultInstanceIdForDriver,
   type DesktopSourceUpdateState,
+  isChatOnlyProviderKind,
   isRetiredProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
@@ -251,9 +252,9 @@ function withoutProviderInstanceFavorites(
   return favorites.filter((favorite) => favorite.provider !== instanceId);
 }
 
-const PROVIDER_SETTINGS = DRIVER_OPTIONS.map((definition) => ({
-  provider: definition.value,
-}));
+const PROVIDER_SETTINGS = DRIVER_OPTIONS.filter(
+  (definition) => !isChatOnlyProviderKind(definition.value),
+).map((definition) => ({ provider: definition.value }));
 
 function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }) {
   useRelativeTimeTick();
@@ -711,7 +712,9 @@ export function TextGenerationModelSettingsRow() {
   const textGenModel = textGenerationModelSelection.model;
   const textGenModelOptions = textGenerationModelSelection.options;
   const gitModelInstanceEntries = sortProviderInstanceEntries(
-    deriveProviderInstanceEntries(serverProviders),
+    deriveProviderInstanceEntries(serverProviders).filter(
+      (entry) => !isChatOnlyProviderKind(entry.driverKind),
+    ),
   );
   const textGenInstanceEntry = gitModelInstanceEntries.find(
     (entry) => entry.instanceId === textGenInstanceId,
@@ -2335,7 +2338,7 @@ export function ProviderSettingsPanel() {
                   </Button>
                 }
               />
-              <TooltipPopup side="top">Add Codex, Claude, OpenCode, or LM Studio</TooltipPopup>
+              <TooltipPopup side="top">Add a provider instance</TooltipPopup>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger

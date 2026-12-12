@@ -1,11 +1,16 @@
 import { it } from "@effect/vitest";
 import { describe, expect } from "vitest";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import { makeDrainableWorker } from "./DrainableWorker.ts";
 
@@ -22,6 +27,245 @@ const makeLogCapture = () => {
 };
 
 describe("makeDrainableWorker", () => {
+  it.live("resumes an offer if a queue slot opens as the transaction waits", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const processed: string[] = [];
+        const worker = yield* makeDrainableWorker(
+          (item: string) =>
+            Effect.gen(function* () {
+              if (item === "active") {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              processed.push(item);
+            }),
+          { capacity: 1 },
+        );
+
+        yield* worker.enqueue("active");
+        yield* Deferred.await(started);
+        yield* worker.enqueue("buffered");
+
+        const scheduler = new Scheduler.MixedScheduler();
+        let yielded = false;
+        scheduler.shouldYield = (fiber) => {
+          const tx = Context.getOption(fiber.context, Effect.Transaction);
+          if (yielded || tx._tag !== "Some" || !tx.value.retry) return false;
+          yielded = true;
+          return true;
+        };
+        const waiting = yield* worker
+          .enqueue("waiting")
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(waiting).pipe(Effect.timeout("2 seconds"));
+        yield* worker.drain;
+        expect(processed).toEqual(["active", "buffered", "waiting"]);
+      }),
+    ),
+  );
+
+  it.live("drains bounded concurrent producers through scheduler yields", () => {
+    const exercise = Effect.scoped(
+      Effect.gen(function* () {
+        const processed: number[] = [];
+        const worker = yield* makeDrainableWorker(
+          (item: number) =>
+            Effect.yieldNow.pipe(Effect.andThen(Effect.sync(() => void processed.push(item)))),
+          { capacity: 3 },
+        );
+        const streams = Array.from({ length: 4 }, (_, source) => {
+          const items = Array.from({ length: 128 }, (_, index) => source * 128 + index);
+          return Stream.fromIterable(items).pipe(Stream.runForEach(worker.enqueue));
+        });
+        yield* Effect.all(streams, { concurrency: "unbounded", discard: true });
+        yield* worker.drain;
+        for (let source = 0; source < streams.length; source++) {
+          expect(processed.filter((item) => Math.floor(item / 128) === source)).toEqual(
+            Array.from({ length: 128 }, (_, index) => source * 128 + index),
+          );
+        }
+        expect(processed).toHaveLength(512);
+      }),
+    );
+    return Effect.forEach(
+      [5, 7, 12, 21, 43, 65, 97, 128, 200],
+      (budget) =>
+        exercise.pipe(
+          Effect.provideService(Scheduler.MaxOpsBeforeYield, budget),
+          Effect.timeout("2 seconds"),
+        ),
+      { discard: true },
+    );
+  });
+
+  it.live("backpressures FIFO producers and removes an interrupted offer", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const processed: string[] = [];
+        const worker = yield* makeDrainableWorker(
+          (item: string) =>
+            Effect.gen(function* () {
+              if (item === "active") {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+              }
+              processed.push(item);
+            }),
+          { capacity: 1 },
+        );
+
+        yield* worker.enqueue("active");
+        yield* Deferred.await(started);
+        yield* worker.enqueue("buffered");
+
+        const cancelled = yield* Effect.forkChild(worker.enqueue("cancelled"), {
+          startImmediately: true,
+        });
+        const next = yield* Effect.forkChild(worker.enqueue("next"), { startImmediately: true });
+        const last = yield* Effect.forkChild(worker.enqueue("last"), { startImmediately: true });
+        const firstDrain = yield* Effect.forkChild(worker.drain, { startImmediately: true });
+        const secondDrain = yield* Effect.forkChild(worker.drain, { startImmediately: true });
+
+        for (const fiber of [cancelled, next, last, firstDrain, secondDrain]) {
+          expect(fiber.pollUnsafe()).toBeUndefined();
+        }
+        yield* Fiber.interrupt(cancelled);
+        expect(Exit.hasInterrupts(yield* Fiber.await(cancelled))).toBe(true);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.joinAll([next, last, firstDrain, secondDrain]);
+        yield* worker.drain;
+
+        expect(processed).toEqual(["active", "buffered", "next", "last"]);
+      }),
+    ),
+  );
+
+  it.live("backpressures a queue subscriber and resumes it in FIFO batches", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const source = yield* Queue.bounded<string>(4);
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const batches: string[][] = [];
+        const accepted: string[] = [];
+        const processed: string[] = [];
+        const worker = yield* makeDrainableWorker(
+          (_item: string) => Effect.die("expected a batch processor"),
+          {
+            capacity: 2,
+            batch: {
+              maxSize: 3,
+              makeProcessor: (items) => {
+                batches.push([...items]);
+                return (item) =>
+                  Effect.gen(function* () {
+                    if (item === "active") {
+                      yield* Deferred.succeed(started, undefined);
+                      yield* Deferred.await(release);
+                    }
+                    processed.push(item);
+                  });
+              },
+            },
+          },
+        );
+        yield* worker.enqueue("active");
+        yield* Deferred.await(started);
+        yield* Queue.offerAll(source, ["one", "two", "three", "four"]);
+        const subscriber = yield* Stream.fromQueue(source).pipe(
+          Stream.take(4),
+          Stream.runForEach((item) =>
+            worker.enqueue(item).pipe(Effect.tap(() => Effect.sync(() => accepted.push(item)))),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+
+        expect(accepted).toEqual(["one", "two"]);
+        expect(subscriber.pollUnsafe()).toBeUndefined();
+        expect(processed).toEqual([]);
+
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(subscriber);
+        yield* worker.drain;
+        expect(batches[0]).toEqual(["active"]);
+        expect(batches[1]).toEqual(["one", "two"]);
+        expect(accepted).toEqual(["one", "two", "three", "four"]);
+        expect(processed).toEqual(["active", ...accepted]);
+      }),
+    ),
+  );
+
+  it.live("interrupts waiting offers and drains when scope closure cancels work", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scope = yield* Scope.fork(yield* Effect.scope, "parallel");
+        const started = yield* Deferred.make<void>();
+        const stopping = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        const processed: string[] = [];
+        const worker = yield* makeDrainableWorker(
+          (item: string) =>
+            item === "active"
+              ? Deferred.succeed(started, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.ensuring(
+                    Deferred.succeed(stopping, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                    ),
+                  ),
+                )
+              : Effect.sync(() => void processed.push(item)),
+          { capacity: 1 },
+        ).pipe(Scope.provide(scope));
+
+        yield* worker.enqueue("active");
+        yield* Deferred.await(started);
+        yield* worker.enqueue("buffered");
+        const waiting = yield* Effect.forkChild(worker.enqueue("waiting"), {
+          startImmediately: true,
+        });
+        const draining = yield* Effect.forkChild(worker.drain, { startImmediately: true });
+        const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
+
+        yield* Effect.gen(function* () {
+          yield* Deferred.await(stopping);
+          expect(closing.pollUnsafe()).toBeUndefined();
+          expect(Exit.hasInterrupts(yield* Fiber.await(waiting))).toBe(true);
+          expect(Exit.hasInterrupts(yield* Fiber.await(draining))).toBe(true);
+          expect(Exit.hasInterrupts(yield* Effect.exit(worker.enqueue("closed")))).toBe(true);
+        }).pipe(Effect.timeout("5 seconds"), Effect.ensuring(Deferred.succeed(release, undefined)));
+        yield* Fiber.join(closing);
+        expect(processed).toEqual([]);
+      }),
+    ),
+  );
+
+  it.live("rejects invalid capacities", () =>
+    Effect.scoped(
+      Effect.forEach(
+        [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1],
+        (capacity) =>
+          Effect.exit(makeDrainableWorker(() => Effect.void, { capacity })).pipe(
+            Effect.map((exit) => {
+              expect(Exit.hasDies(exit)).toBe(true);
+            }),
+          ),
+        { discard: true },
+      ),
+    ),
+  );
+
   it.live(
     "processes bounded batches in FIFO order and waits for a batch after item failures",
     () => {
