@@ -1789,6 +1789,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       "applyThreadSessionsProjection",
     )(function* (event, _attachmentSideEffects) {
       if (event.type === "thread.turn-start-requested") {
+        if (event.payload.priorActiveTurnId !== undefined) return;
         const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
           threadId: event.payload.threadId,
         });
@@ -2103,6 +2104,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     )(function* (event, _attachmentSideEffects) {
       switch (event.type) {
         case "thread.turn-start-requested": {
+          if (event.payload.priorActiveTurnId !== undefined) return;
           yield* projectionTurnRepository.replacePendingTurnStart({
             threadId: event.payload.threadId,
             messageId: event.payload.messageId,
@@ -2513,6 +2515,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.approval-response-requested": {
+          // A session rule is effective only after the provider resolves this request.
+          if (event.payload.decision === "acceptForSession") {
+            return;
+          }
           const existingRow = yield* projectionPendingApprovalRepository.getByRequestId({
             requestId: event.payload.requestId,
           });

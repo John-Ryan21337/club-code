@@ -827,26 +827,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
-      it.effect("labels the Codex 0.147 Enterprise automation plan as Enterprise", () =>
-        Effect.gen(function* () {
-          const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>
-            Effect.succeed(
-              makeCodexProbeSnapshot({
-                account: {
+      it.effect.each(["enterprise_cbp_automation", "hc_consumption", "law", "finserv"] as const)(
+        "labels the Codex %s plan as Enterprise",
+        (planType) =>
+          Effect.gen(function* () {
+            const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>
+              Effect.succeed(
+                makeCodexProbeSnapshot({
                   account: {
-                    type: "chatgpt",
-                    email: "automation@example.com",
-                    planType: "enterprise_cbp_automation",
+                    account: {
+                      type: "chatgpt",
+                      email: "automation@example.com",
+                      planType,
+                    },
+                    requiresOpenaiAuth: false,
                   },
-                  requiresOpenaiAuth: false,
-                },
-              }),
-            ),
-          );
+                }),
+              ),
+            );
 
-          assert.strictEqual(status.auth.status, "authenticated");
-          assert.strictEqual(status.auth.label, "ChatGPT Enterprise Subscription");
-        }),
+            assert.strictEqual(status.auth.status, "authenticated");
+            assert.strictEqual(status.auth.label, "ChatGPT Enterprise Subscription");
+          }),
       );
 
       it.effect("returns unauthenticated when app-server requires OpenAI auth", () =>
@@ -1088,6 +1090,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         assert.deepStrictEqual(mergeProviderSnapshot(localProvider, cloudProvider).models, [
           ...cloudProvider.models,
         ]);
+
+        const nativeProvider = {
+          ...cloudProvider,
+          modelCatalogSource: "native",
+          models: [
+            {
+              slug: "gpt-6.3-astra",
+              name: "GPT-6.3-Astra",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        } as const satisfies ServerProvider;
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(cloudProvider, nativeProvider).models,
+          nativeProvider.models,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, {
+            ...cloudProvider,
+            checkedAt: "2026-04-14T00:00:01.000Z",
+          }).models,
+          cloudProvider.models,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, cloudProvider),
+          nativeProvider,
+        );
+        assert.deepStrictEqual(
+          mergeProviderSnapshot(nativeProvider, {
+            ...cloudProvider,
+            checkedAt: "2026-04-13T23:59:59.000Z",
+          }),
+          nativeProvider,
+        );
       });
 
       it("treats every LM Studio refresh inventory as authoritative", () => {
@@ -1912,7 +1949,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
-      it.effect("returns the cached provider list when a manual refresh fails", () =>
+      it.effect("refreshes the native catalog and retains cache on failure", () =>
         Effect.gen(function* () {
           const codexDriver = ProviderDriverKind.make("codex");
           const codexInstanceId = ProviderInstanceId.make("codex");
@@ -1924,11 +1961,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             installed: true,
             auth: { status: "authenticated" },
             checkedAt: "2026-04-29T10:00:00.000Z",
-            version: "1.0.0",
+            version: "0.170.0",
             models: [],
             slashCommands: [],
             skills: [],
           } as const satisfies ServerProvider;
+          const nativeProvider: ServerProvider = {
+            ...cachedProvider,
+            checkedAt: "2026-04-29T10:00:02.000Z",
+            modelCatalogSource: "native",
+            models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+          };
+          const automaticProvider = { ...cachedProvider, checkedAt: "2026-04-29T10:00:01.000Z" };
+          const nativeCatalogAvailable = yield* Ref.make(false);
+          const providerChanges = yield* PubSub.unbounded<ServerProvider>();
+          const automaticWriteStarted = yield* Deferred.make<void>();
+          const releaseAutomaticWrite = yield* Deferred.make<void>();
+          const nativeRefreshRequested = yield* Deferred.make<void>();
           const usageRefreshedProvider = {
             ...cachedProvider,
             accountRateLimits: {
@@ -1958,8 +2007,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               }),
               getSnapshot: Effect.succeed(cachedProvider),
               refresh: Effect.die(new Error("simulated refresh failure")),
+              refreshExplicit: Ref.get(nativeCatalogAvailable).pipe(
+                Effect.flatMap((available) =>
+                  available
+                    ? Deferred.succeed(nativeRefreshRequested, undefined).pipe(
+                        Effect.as(nativeProvider),
+                      )
+                    : Effect.die(new Error("probe failed")),
+                ),
+              ),
               refreshAccountUsage: () => Effect.succeed(usageRefreshedProvider),
-              streamChanges: Stream.empty,
+              streamChanges: Stream.fromPubSub(providerChanges),
             },
             adapter: {} as ProviderInstance["adapter"],
             textGeneration: {} as ProviderInstance["textGeneration"],
@@ -1974,10 +2032,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               PubSub.subscribe(pubsub),
             ),
           });
+          const files = yield* FileSystem.FileSystem;
+          const pausedCacheWrites = Layer.succeed(FileSystem.FileSystem, {
+            ...files,
+            writeFileString: (path, contents, options) =>
+              (contents.includes(automaticProvider.checkedAt)
+                ? Deferred.succeed(automaticWriteStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseAutomaticWrite)),
+                  )
+                : Effect.void
+              ).pipe(Effect.andThen(files.writeFileString(path, contents, options))),
+          });
           const scope = yield* Scope.make();
           yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
           const runtimeServices = yield* Layer.build(
             ProviderRegistryLive.pipe(
+              Layer.provideMerge(pausedCacheWrites),
               Layer.provideMerge(instanceRegistryLayer),
               Layer.provideMerge(
                 ServerConfig.layerTest(process.cwd(), {
@@ -1990,6 +2060,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
 
           yield* Effect.gen(function* () {
             const registry = yield* ProviderRegistry;
+            const config = yield* ServerConfig;
+            const cachePath = yield* resolveProviderStatusCachePath({
+              cacheDir: config.providerStatusCacheDir,
+              instanceId: codexInstanceId,
+            });
 
             assert.deepStrictEqual(yield* registry.getProviders, [cachedProvider]);
             assert.deepStrictEqual(yield* registry.refresh(codexDriver), [cachedProvider]);
@@ -1998,6 +2073,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             ]);
             assert.deepStrictEqual(yield* registry.refreshInstanceAccountUsage(codexInstanceId), [
               usageRefreshedProvider,
+            ]);
+            yield* Ref.set(nativeCatalogAvailable, true);
+            const published = yield* registry.streamChanges.pipe(
+              Stream.take(2),
+              Stream.runCollect,
+              Effect.forkChild,
+            );
+            yield* PubSub.publish(providerChanges, automaticProvider);
+            yield* Deferred.await(automaticWriteStarted);
+            const refreshed = yield* registry.refresh(codexDriver).pipe(Effect.forkChild);
+            yield* Deferred.await(nativeRefreshRequested);
+            for (let tick = 0; tick < 8; tick += 1) yield* Effect.yieldNow;
+            assert.deepStrictEqual(yield* registry.getProviders, [automaticProvider]);
+            yield* Deferred.succeed(releaseAutomaticWrite, undefined);
+            assert.deepStrictEqual(yield* Fiber.join(refreshed), [nativeProvider]);
+            assert.deepStrictEqual(yield* Fiber.join(published), [
+              [automaticProvider],
+              [nativeProvider],
+            ]);
+            assert.deepStrictEqual(yield* readProviderStatusCache(cachePath), nativeProvider);
+            assert.deepStrictEqual(yield* registry.refreshInstance(codexInstanceId), [
+              nativeProvider,
             ]);
           }).pipe(Effect.provide(runtimeServices));
         }),

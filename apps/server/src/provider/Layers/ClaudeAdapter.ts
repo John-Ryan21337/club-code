@@ -43,6 +43,7 @@ import {
   type ProviderRuntimeTurnStatus,
   type ProviderSendTurnInput,
   type ProviderSession,
+  type ProviderSessionStartInput,
   type ThreadTokenUsageSnapshot,
   type ProviderSteerTurnInput,
   type ProviderUserInputAnswers,
@@ -93,6 +94,7 @@ import {
   resolveClaudeSessionEffort,
 } from "./ClaudeProvider.ts";
 import {
+  ProviderAdapterPermissionModeChangePendingError,
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterSessionClosedError,
@@ -106,6 +108,9 @@ const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.UnknownFromJ
 const decodeUnknownJsonStringExit = Schema.decodeUnknownExit(Schema.UnknownFromJsonString);
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
+const isClaudePermissionMode = Schema.is(
+  Schema.Literals(["default", "acceptEdits", "bypassPermissions", "plan", "dontAsk", "auto"]),
+);
 export const CLAUDE_ULTRA_CACHING_APPEND_PROMPT = [
   "Keep context growth economical without sacrificing correctness.",
   "Do not repeat completed reasoning, large logs, or source already available by file and symbol.",
@@ -341,7 +346,7 @@ interface AssistantTextBlockState {
 interface PendingApproval {
   readonly requestType: CanonicalRequestType;
   readonly detail?: string;
-  readonly suggestions?: ReadonlyArray<PermissionUpdate>;
+  readonly sessionPermissionUpdates?: PermissionUpdate[];
   readonly decision: Deferred.Deferred<ProviderApprovalDecision>;
 }
 
@@ -374,6 +379,7 @@ type RuntimeFork = <A, E>(effect: Effect.Effect<A, E, never>) => Fiber.Fiber<A, 
 
 interface ClaudeSessionContext {
   session: ProviderSession;
+  readonly startupInput: ProviderSessionStartInput;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly query: ClaudeQueryRuntime;
   readonly runFork: RuntimeFork;
@@ -383,6 +389,8 @@ interface ClaudeSessionContext {
   readonly startedAt: string;
   readonly basePermissionMode: PermissionMode | undefined;
   currentPermissionMode: PermissionMode;
+  nativePermissionModeRevision: number;
+  permissionModeChanging: boolean;
   currentApiModelId: string | undefined;
   selectedContextWindowTokens: number | undefined;
   resumeSessionId: string | undefined;
@@ -423,7 +431,9 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   // interface has not exposed the method yet. Keep it optional for older SDKs.
   readonly cancelAsyncMessage?: (messageUuid: string) => Promise<boolean>;
   readonly setModel: (model?: string) => Promise<void>;
-  readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
+  readonly setPermissionMode: (
+    mode: PermissionMode,
+  ) => Promise<{ readonly mode?: PermissionMode } | void>;
   readonly setMaxThinkingTokens: (
     maxThinkingTokens: number | null,
     thinkingDisplay?: ClaudeSdkThinkingDisplay,
@@ -1567,6 +1577,59 @@ function classifyRequestType(toolName: string): CanonicalRequestType {
       : "dynamic_tool_call";
 }
 
+function sessionPermissionUpdatesFor(
+  toolName: string,
+  callbackOptions: Parameters<CanUseTool>[2],
+): PermissionUpdate[] | undefined {
+  const { suggestions, suppressAlwaysAllowRule, matchedAskRule } = callbackOptions;
+  // SDK 0.3.339+ marks Auto requests where a human approval covers one call.
+  const autoModeUnchecked =
+    "autoModeUnchecked" in callbackOptions && callbackOptions.autoModeUnchecked === true;
+  // SDK 0.3.341 forwards the native policy that disables always-allow rules.
+  const managedRulesOnly =
+    "managedRulesOnly" in callbackOptions && callbackOptions.managedRulesOnly === true;
+  if (
+    suppressAlwaysAllowRule ||
+    matchedAskRule !== undefined ||
+    autoModeUnchecked ||
+    managedRulesOnly ||
+    !Array.isArray(suggestions) ||
+    suggestions.length === 0
+  ) {
+    return undefined;
+  }
+
+  // The SDK can suggest localSettings for Bash. Keep its scoped rule
+  // content and apply it only to this session. Mode and directory updates and
+  // rules from other destinations are outside this approval action's scope.
+  const updates: PermissionUpdate[] = [];
+  for (const suggestion of suggestions) {
+    if (
+      suggestion?.type !== "addRules" ||
+      suggestion.behavior !== "allow" ||
+      (suggestion.destination !== "session" && suggestion.destination !== "localSettings") ||
+      !Array.isArray(suggestion.rules) ||
+      suggestion.rules.length === 0
+    ) {
+      return undefined;
+    }
+
+    const rules: typeof suggestion.rules = [];
+    for (const rule of suggestion.rules) {
+      if (
+        rule?.toolName !== toolName ||
+        typeof rule.ruleContent !== "string" ||
+        /^[\s*?:./\\]*$/.test(rule.ruleContent)
+      ) {
+        return undefined;
+      }
+      rules.push({ toolName, ruleContent: rule.ruleContent });
+    }
+    updates.push({ type: "addRules", behavior: "allow", destination: "session", rules });
+  }
+  return updates;
+}
+
 function isTodoTool(toolName: string): boolean {
   return toolName.toLowerCase().includes("todowrite");
 }
@@ -1952,6 +2015,14 @@ function nativeProviderRefs(
   return {};
 }
 
+function isClaudeUnfinishedTaskAtResume(message: SDKMessage): boolean {
+  return (
+    message.type === "system" &&
+    message.subtype === "task_notification" &&
+    message.reason === "unfinished_at_resume"
+  );
+}
+
 function extractAssistantTextBlocks(message: SDKMessage): Array<string> {
   if (message.type !== "assistant") {
     return [];
@@ -2248,6 +2319,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }) as ClaudeQueryRuntime);
 
   const sessions = new Map<ThreadId, ClaudeSessionContext>();
+  const pendingTurnStarts = new Map<
+    ThreadId,
+    { submitted: Deferred.Deferred<void>; stopped: boolean; closingQuery?: Deferred.Deferred<void> }
+  >();
   const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -2319,7 +2394,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(typeof message.session_id === "string"
             ? { providerThreadId: message.session_id }
             : {}),
-          ...(context.turnState
+          ...(context.turnState && !isClaudeUnfinishedTaskAtResume(message)
             ? {
                 turnId: asCanonicalTurnId(context.turnState.turnId),
               }
@@ -2713,7 +2788,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     message: SDKMessage,
   ) {
     const turnState = context.turnState;
-    if (!turnState) {
+    if (!turnState || isClaudeUnfinishedTaskAtResume(message)) {
       return;
     }
 
@@ -4089,14 +4164,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (message.type !== "system") {
       return;
     }
+    if (
+      (message.subtype === "init" || message.subtype === "status") &&
+      isClaudePermissionMode(message.permissionMode)
+    ) {
+      context.currentPermissionMode = message.permissionMode;
+      context.nativePermissionModeRevision += 1;
+    }
 
+    // Claude's resume scan closes transcribed tasks without starting a turn.
+    const unfinishedAtResume = isClaudeUnfinishedTaskAtResume(sdkMessage);
     const stamp = yield* makeEventStamp();
     const base = {
       eventId: stamp.eventId,
       provider: PROVIDER,
       createdAt: stamp.createdAt,
       threadId: context.session.threadId,
-      ...(context.turnState ? { turnId: asCanonicalTurnId(context.turnState.turnId) } : {}),
+      ...(context.turnState && !unfinishedAtResume
+        ? { turnId: asCanonicalTurnId(context.turnState.turnId) }
+        : {}),
       providerRefs: nativeProviderRefs(context),
       raw: {
         source: "claude.sdk.message" as const,
@@ -4560,18 +4646,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
-      case "task_notification":
+      case "task_notification": {
+        const durationMs = message.duration_ms;
         yield* offerRuntimeEvent({
           ...base,
           type: "task.completed",
           payload: {
             taskId: RuntimeTaskId.make(message.task_id),
             status: message.status,
+            ...(unfinishedAtResume ? { reason: "unfinished_at_resume" as const } : {}),
+            ...(unfinishedAtResume &&
+            (message.task_type === "local_agent" || message.task_type === "local_workflow")
+              ? { taskType: message.task_type }
+              : {}),
+            ...(typeof durationMs === "number" &&
+            Number.isSafeInteger(durationMs) &&
+            durationMs >= 0
+              ? { durationMs }
+              : {}),
             ...(message.summary ? { summary: message.summary } : {}),
             ...(message.usage ? { usage: message.usage } : {}),
           },
         });
         return;
+      }
       case "files_persisted":
         yield* offerRuntimeEvent({
           ...base,
@@ -5021,8 +5119,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     return Effect.succeed(context);
   };
 
-  const startSession: ClaudeAdapterShape["startSession"] = Effect.fn("startSession")(
-    function* (input) {
+  const startSession: (
+    input: ProviderSessionStartInput,
+    replaceIdleContext?: ClaudeSessionContext,
+  ) => ReturnType<ClaudeAdapterShape["startSession"]> = Effect.fn("startSession")(
+    function* (input, replaceIdleContext) {
       if (input.provider !== undefined && input.provider !== PROVIDER) {
         return yield* new ProviderAdapterValidationError({
           provider: PROVIDER,
@@ -5045,7 +5146,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ),
       );
       const existingContext = sessions.get(input.threadId);
-      if (existingContext) {
+      const admission =
+        replaceIdleContext === undefined ? undefined : pendingTurnStarts.get(input.threadId);
+      if (replaceIdleContext !== undefined) {
+        if (
+          existingContext !== replaceIdleContext ||
+          replaceIdleContext.stopped ||
+          replaceIdleContext.hasSubmittedUserPrompt ||
+          replaceIdleContext.turnState !== undefined
+        ) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "turn/setPermissionMode",
+            detail: "Claude session changed before the permission mode could be applied.",
+          });
+        }
+        const closingQuery = yield* Deferred.make<void>();
+        if (admission !== undefined) admission.closingQuery = closingQuery;
+        yield* stopSessionInternal(replaceIdleContext, { emitExitEvent: false }).pipe(
+          Effect.ensuring(Deferred.succeed(closingQuery, undefined)),
+        );
+      } else if (existingContext) {
         yield* Effect.logWarning("claude.session.replacing", {
           threadId: input.threadId,
           existingSessionStatus: existingContext.session.status,
@@ -5298,15 +5419,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : "Permission rule requires confirmation."
           : toolDetail;
         const decisionDeferred = yield* Deferred.make<ProviderApprovalDecision>();
+        const sessionPermissionUpdates = sessionPermissionUpdatesFor(toolName, callbackOptions);
         const pendingApproval: PendingApproval = {
           requestType,
           detail,
           decision: decisionDeferred,
-          ...(callbackOptions.suggestions ? { suggestions: callbackOptions.suggestions } : {}),
+          ...(sessionPermissionUpdates ? { sessionPermissionUpdates } : {}),
         };
 
         const requestedStamp = yield* makeEventStamp();
-        yield* offerRuntimeEvent({
+        const onAbort = () => {
+          if (!pendingApprovals.has(requestId)) {
+            return;
+          }
+          pendingApprovals.delete(requestId);
+          runFork(Deferred.succeed(decisionDeferred, "cancel"));
+        };
+        pendingApprovals.set(requestId, pendingApproval);
+        callbackOptions.signal.addEventListener("abort", onAbort, { once: true });
+        // The signal may have fired while the request was being prepared.
+        if (callbackOptions.signal.aborted) onAbort();
+
+        const decision = yield* offerRuntimeEvent({
           type: "request.opened",
           eventId: requestedStamp.eventId,
           provider: PROVIDER,
@@ -5317,6 +5451,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: {
             requestType,
             detail,
+            supportsSessionApproval: sessionPermissionUpdates !== undefined,
             args: {
               toolName,
               input: toolInput,
@@ -5336,25 +5471,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ...(matchedAskRule ? { matchedAskRule: true } : {}),
             },
           },
-        });
-
-        pendingApprovals.set(requestId, pendingApproval);
-
-        const onAbort = () => {
-          if (!pendingApprovals.has(requestId)) {
-            return;
-          }
-          pendingApprovals.delete(requestId);
-          runFork(Deferred.succeed(decisionDeferred, "cancel"));
-        };
-
-        callbackOptions.signal.addEventListener("abort", onAbort, {
-          once: true,
-        });
-        // The signal may have fired while the approval event was being emitted.
-        if (callbackOptions.signal.aborted) onAbort();
-
-        const decision = yield* Deferred.await(decisionDeferred).pipe(
+        }).pipe(
+          Effect.andThen(Deferred.await(decisionDeferred)),
           Effect.ensuring(
             Effect.sync(() => {
               callbackOptions.signal.removeEventListener("abort", onAbort);
@@ -5392,9 +5510,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return {
             behavior: "allow",
             updatedInput: toolInput,
-            ...(decision === "acceptForSession" && pendingApproval.suggestions
+            ...(decision === "acceptForSession" && pendingApproval.sessionPermissionUpdates
               ? {
-                  updatedPermissions: [...pendingApproval.suggestions],
+                  updatedPermissions: pendingApproval.sessionPermissionUpdates,
                 }
               : {}),
           } satisfies PermissionResult;
@@ -5709,6 +5827,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
+      if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
+        return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
+      }
       const queryRuntime = yield* Effect.try({
         try: () =>
           createQuery({
@@ -5751,6 +5872,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
       const context: ClaudeSessionContext = {
         session,
+        startupInput: input,
         promptQueue,
         query: queryRuntime,
         runFork,
@@ -5759,6 +5881,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         startedAt,
         basePermissionMode: permissionMode,
         currentPermissionMode: initialPermissionMode ?? "default",
+        nativePermissionModeRevision: 0,
+        permissionModeChanging: false,
         currentApiModelId: apiModelId,
         selectedContextWindowTokens,
         resumeSessionId: existingResumeSessionId,
@@ -5785,6 +5909,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         stopped: false,
       };
       yield* Ref.set(contextRef, context);
+      if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
+        yield* Queue.shutdown(promptQueue);
+        yield* Effect.sync(() => queryRuntime.close());
+        return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
+      }
       sessions.set(threadId, context);
 
       const sessionStartedStamp = yield* makeEventStamp();
@@ -5862,8 +5991,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
-  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
-    const context = yield* requireSession(input.threadId);
+  const startTurn = Effect.fn("sendTurn")(function* (input: ProviderSendTurnInput) {
+    let context = yield* requireSession(input.threadId);
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
@@ -5882,6 +6011,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           detail: `Claude turn '${context.turnState.turnId}' is already active; route additional input through turn/steer so Claude can queue it without interruption.`,
         });
       }
+    }
+
+    const desiredPermissionMode =
+      input.interactionMode === undefined
+        ? undefined
+        : (resolveClaudePermissionMode({
+            interactionMode: input.interactionMode,
+            basePermissionMode: context.basePermissionMode,
+          }) ?? "default");
+    if (
+      input.interactionMode !== undefined &&
+      desiredPermissionMode !== context.currentPermissionMode &&
+      !context.hasSubmittedUserPrompt
+    ) {
+      // A read can materialize a resumed query before the next mode is known.
+      // Reopen only an unused query with the exact cursor and startup options.
+      yield* startSession(
+        {
+          ...context.startupInput,
+          interactionMode: input.interactionMode,
+          resumeCursor: context.session.resumeCursor,
+        },
+        context,
+      );
+      context = yield* requireSession(input.threadId);
     }
 
     if (modelSelection?.model) {
@@ -5909,13 +6063,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // time; issuing a redundant setPermissionMode() before Claude Code has
     // attached the first streamed user message can fail with "No message
     // found" / "No conversation found" on current Claude Agent SDK releases.
-    const desiredPermissionMode =
-      input.interactionMode === undefined
-        ? undefined
-        : (resolveClaudePermissionMode({
-            interactionMode: input.interactionMode,
-            basePermissionMode: context.basePermissionMode,
-          }) ?? "default");
+    if (context.turnState !== undefined || context.permissionModeChanging) {
+      return yield* new ProviderAdapterPermissionModeChangePendingError();
+    }
     if (
       desiredPermissionMode !== undefined &&
       desiredPermissionMode !== context.currentPermissionMode
@@ -5929,10 +6079,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
       }
       yield* Effect.tryPromise({
-        try: () => context.query.setPermissionMode(desiredPermissionMode),
+        try: async () => {
+          const observedModeRevision = context.nativePermissionModeRevision;
+          context.permissionModeChanging = true;
+          try {
+            const receipt = await context.query.setPermissionMode(desiredPermissionMode);
+            if (receipt?.mode !== undefined) {
+              context.currentPermissionMode = receipt.mode;
+            } else if (context.nativePermissionModeRevision === observedModeRevision) {
+              // Prefer a native report that arrived during the request.
+              context.currentPermissionMode = desiredPermissionMode;
+            }
+          } finally {
+            context.permissionModeChanging = false;
+          }
+        },
         catch: (cause) => toRequestError(input.threadId, "turn/setPermissionMode", cause),
       });
-      context.currentPermissionMode = desiredPermissionMode;
     }
 
     const turnId = TurnId.make(yield* Random.nextUUIDv4);
@@ -5943,17 +6106,40 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       method: "turn/start",
       messageUuid: turnId,
     });
+    const updatedAt = yield* nowIso;
+    if (
+      context.stopped ||
+      sessions.get(input.threadId) !== context ||
+      pendingTurnStarts.get(input.threadId)?.stopped
+    ) {
+      return yield* new ProviderAdapterSessionClosedError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+      });
+    }
+    if (
+      desiredPermissionMode !== undefined &&
+      context.currentPermissionMode !== desiredPermissionMode
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "turn/setPermissionMode",
+        detail: `Claude reports permission mode '${context.currentPermissionMode}'. Select a supported mode and try again.`,
+      });
+    }
+    if (context.turnState !== undefined || context.permissionModeChanging) {
+      return yield* new ProviderAdapterPermissionModeChangePendingError();
+    }
 
     const turnState = makeClaudeTurnState({
       turnId,
-      startedAt: yield* nowIso,
+      startedAt: updatedAt,
       origin: "user",
     });
     turnState.promptTextBytes = Buffer.byteLength(buildPromptText(input, boundInstanceId), "utf8");
     turnState.promptAttachmentCount = input.attachments?.length ?? 0;
     turnState.originalPromptMessage = message;
 
-    const updatedAt = yield* nowIso;
     context.turnState = turnState;
     context.session = {
       ...context.session,
@@ -5974,6 +6160,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       providerRefs: {},
     });
 
+    if (pendingTurnStarts.get(input.threadId)?.stopped) {
+      if (context.turnState === turnState) yield* completeTurn(context, "interrupted");
+      return yield* new ProviderAdapterSessionClosedError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+      });
+    }
     context.promptLifecycleByUuid.set(turnId, "submitted");
     yield* Queue.offer(context.promptQueue, {
       type: "message",
@@ -6002,8 +6195,49 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     };
   });
 
+  const sendTurn: ClaudeAdapterShape["sendTurn"] = (input) =>
+    Effect.gen(function* () {
+      const submitted = yield* Deferred.make<void>();
+      return yield* Effect.acquireUseRelease(
+        Effect.suspend(() => {
+          if (pendingTurnStarts.has(input.threadId)) {
+            return Effect.fail(new ProviderAdapterPermissionModeChangePendingError());
+          }
+          pendingTurnStarts.set(input.threadId, { submitted, stopped: false });
+          return Effect.void;
+        }),
+        () => startTurn(input),
+        () =>
+          Effect.sync(() => {
+            pendingTurnStarts.delete(input.threadId);
+          }).pipe(Effect.andThen(Deferred.succeed(submitted, undefined))),
+      );
+    });
+
   const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
-    function* (threadId, _turnId) {
+    function* (threadId, turnId) {
+      const pending = pendingTurnStarts.get(threadId);
+      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
+      if (
+        turnId !== undefined &&
+        turnId !== activeTurnId &&
+        (activeTurnId !== undefined || pending !== undefined)
+      ) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/interrupt",
+          detail: "Claude no longer owns the requested turn.",
+        });
+      }
+      if (pending !== undefined) {
+        pending.stopped = true;
+        if (
+          activeTurnId === undefined ||
+          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
+        ) {
+          return;
+        }
+      }
       const context = yield* requireSession(threadId);
 
       // An explicit Stop always ends context-window recovery. Mark it cancelled
@@ -6182,6 +6416,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           detail: `Unknown pending approval request: ${requestId}`,
         });
       }
+      if (decision === "acceptForSession" && !pending.sessionPermissionUpdates) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "item/requestApproval/decision",
+          detail:
+            "Session approval is unavailable for this request. Select Approve once to allow it.",
+        });
+      }
 
       context.pendingApprovals.delete(requestId);
       yield* Deferred.succeed(pending.decision, decision);
@@ -6207,7 +6449,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopSession: ClaudeAdapterShape["stopSession"] = Effect.fn("stopSession")(
     function* (threadId) {
-      const context = sessions.get(threadId) ?? (yield* requireSession(threadId));
+      const pending = pendingTurnStarts.get(threadId);
+      if (pending !== undefined) pending.stopped = true;
+      if (pending?.closingQuery !== undefined) yield* Deferred.await(pending.closingQuery);
+      const existing = sessions.get(threadId);
+      if (!existing && pending !== undefined) return;
+      const context = existing ?? (yield* requireSession(threadId));
       yield* stopSessionInternal(context, {
         emitExitEvent: true,
       });
@@ -6220,16 +6467,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const hasSession: ClaudeAdapterShape["hasSession"] = (threadId) =>
     Effect.sync(() => {
       const context = sessions.get(threadId);
-      return context !== undefined && !context.stopped;
+      return (context !== undefined && !context.stopped) || pendingTurnStarts.has(threadId);
     });
 
   const steerTurn: ClaudeAdapterShape["steerTurn"] = Effect.fn("steerTurn")(function* (
     input: ProviderSteerTurnInput,
   ) {
+    const pendingStart = pendingTurnStarts.get(input.threadId);
+    if (pendingStart !== undefined) yield* Deferred.await(pendingStart.submitted);
     const context = yield* requireSession(input.threadId);
-    const activeTurnId = context.session.activeTurnId ?? context.turnState?.turnId;
+    const turnState = context.turnState;
+    const activeTurnId = context.session.activeTurnId ?? turnState?.turnId;
 
-    if (context.session.status !== "running" || !context.turnState || !activeTurnId) {
+    if (context.session.status !== "running" || !turnState || !activeTurnId) {
       return yield* new ProviderAdapterRequestError({
         provider: PROVIDER,
         method: "turn/steer",
@@ -6238,6 +6488,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     if (activeTurnId !== input.expectedTurnId) {
+      if (input.interactionMode !== undefined || input.runtimeMode !== undefined) {
+        return yield* new ProviderAdapterPermissionModeChangePendingError();
+      }
       return yield* new ProviderAdapterRequestError({
         provider: PROVIDER,
         method: "turn/steer",
@@ -6253,6 +6506,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       method: "turn/steer",
       messageUuid,
     });
+    if (context.stopped || context.turnState !== turnState) {
+      return yield* new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "turn/steer",
+        detail: `Claude session '${input.threadId}' has no active turn to steer.`,
+      });
+    }
+    if (
+      (input.runtimeMode !== undefined && input.runtimeMode !== context.session.runtimeMode) ||
+      (input.interactionMode !== undefined &&
+        (resolveClaudePermissionMode({
+          interactionMode: input.interactionMode,
+          basePermissionMode: context.basePermissionMode,
+        }) ?? "default") !== context.currentPermissionMode)
+    ) {
+      return yield* new ProviderAdapterPermissionModeChangePendingError();
+    }
 
     // Official Claude Agent SDK streaming input mode is the long-lived,
     // interactive path: `query({ prompt: AsyncIterable<SDKUserMessage> })`
@@ -6275,11 +6545,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     );
 
     context.hasSubmittedUserPrompt = true;
-    context.turnState.promptTextBytes =
-      (context.turnState.promptTextBytes ?? 0) +
-      Buffer.byteLength(input.input?.trim() ?? "", "utf8");
-    context.turnState.promptAttachmentCount =
-      (context.turnState.promptAttachmentCount ?? 0) + (input.attachments?.length ?? 0);
+    turnState.promptTextBytes =
+      (turnState.promptTextBytes ?? 0) + Buffer.byteLength(input.input?.trim() ?? "", "utf8");
+    turnState.promptAttachmentCount =
+      (turnState.promptAttachmentCount ?? 0) + (input.attachments?.length ?? 0);
 
     return {
       threadId: context.session.threadId,

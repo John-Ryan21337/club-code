@@ -144,6 +144,7 @@ describe("derivePendingApprovals", () => {
         requestId: "req-1",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
+        supportsSessionApproval: false,
         detail: "yarn lint",
       },
     ]);
@@ -160,6 +161,7 @@ describe("derivePendingApprovals", () => {
         payload: {
           requestId: "req-request-type",
           requestType: "command_execution_approval",
+          supportsSessionApproval: true,
           detail: "pwd",
         },
       }),
@@ -170,6 +172,7 @@ describe("derivePendingApprovals", () => {
         requestId: "req-request-type",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
+        supportsSessionApproval: true,
         detail: "pwd",
       },
     ]);
@@ -872,6 +875,45 @@ describe("deriveWorkLogEntries", () => {
 
     const entries = deriveWorkLogEntries(activities, TurnId.make("turn-2"));
     expect(entries.map((entry) => entry.id)).toEqual(["turn-2"]);
+  });
+
+  it("includes only the most recent Claude resume closures in the chat work log", () => {
+    const activity = makeActivity({
+      id: "task-closed-while-resuming",
+      kind: "task.completed",
+      summary: "Task closed during session resume",
+      tone: "info",
+      payload: {
+        reason: "unfinished_at_resume",
+        status: "failed",
+        detail: "The task had no recorded end.",
+      },
+    });
+    const closures = Array.from({ length: 7 }, (_, index) => ({
+      ...activity,
+      id: EventId.make(`resume-closure-${index}`),
+      sequence: index + 1,
+    }));
+    const activeTurnId = TurnId.make("active-turn");
+    const activities = [
+      ...closures.toReversed(),
+      makeActivity({ id: "active-work", turnId: activeTurnId, kind: "tool.completed" }),
+      makeActivity({ id: "other-session-task", kind: "task.completed" }),
+    ];
+    const entries = deriveWorkLogEntries(activities, activeTurnId, { includeResumeClosures: true });
+    expect(entries.map((entry) => entry.id)).toEqual([
+      "active-work",
+      ...closures.slice(1).map(({ id }) => id),
+    ]);
+    expect(entries.at(-1)).toMatchObject({
+      label: "Task closed during session resume",
+      turnId: null,
+      tone: "info",
+      detail: "The task had no recorded end.",
+    });
+    expect(deriveWorkLogEntries(activities, activeTurnId).map(({ id }) => id)).toEqual([
+      "active-work",
+    ]);
   });
 
   it("omits checkpoint captured info entries", () => {

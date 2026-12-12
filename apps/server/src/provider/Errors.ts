@@ -120,6 +120,15 @@ export class ProviderAdapterProcessError extends Schema.TaggedErrorClass<Provide
   }
 }
 
+export class ProviderAdapterPermissionModeChangePendingError extends Schema.TaggedErrorClass<ProviderAdapterPermissionModeChangePendingError>()(
+  "ProviderAdapterPermissionModeChangePendingError",
+  {},
+) {
+  override get message(): string {
+    return "Claude can apply this permission mode after the active turn ends.";
+  }
+}
+
 /**
  * ProviderValidationError - Invalid provider API input.
  */
@@ -228,6 +237,7 @@ export type ProviderAdapterError =
   | ProviderAdapterSessionClosedError
   | ProviderAdapterRequestError
   | ProviderAdapterRewindOutcomeUnknownError
+  | ProviderAdapterPermissionModeChangePendingError
   | ProviderAdapterProcessError;
 
 export type ProviderServiceError =

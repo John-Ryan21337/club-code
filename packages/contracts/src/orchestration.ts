@@ -1233,6 +1233,16 @@ const ThreadManualFollowUpReleaseCommand = Schema.Struct({
   releasedAt: IsoDateTime,
 });
 
+const ThreadManualFollowUpDeferCommand = Schema.Struct({
+  type: Schema.Literal("thread.manual-follow-up.defer"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  followUpId: ManualFollowUpId,
+  messageId: MessageId,
+  dispatch: ManualFollowUpDispatchOptions,
+  createdAt: IsoDateTime,
+});
+
 const ThreadMessageAssistantDeltaCommand = Schema.Struct({
   type: Schema.Literal("thread.message.assistant.delta"),
   commandId: CommandId,
@@ -1321,6 +1331,7 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadSessionSetCommand,
   ThreadManualFollowUpAcceptCommand,
   ThreadManualFollowUpReleaseCommand,
+  ThreadManualFollowUpDeferCommand,
   ThreadMessageAssistantDeltaCommand,
   ThreadMessageAssistantCompleteCommand,
   ThreadMessageAssistantRepairSuffixCommand,
@@ -1587,6 +1598,7 @@ export const ThreadMessageAssistantRepairAppliedPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
+  priorActiveTurnId: Schema.optional(TurnId),
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
   runtimeMode: RuntimeMode.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE))),

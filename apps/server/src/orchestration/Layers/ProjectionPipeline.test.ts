@@ -1,4 +1,5 @@
 import {
+  ApprovalRequestId,
   CheckpointRef,
   CommandId,
   CorrelationId,
@@ -3806,28 +3807,40 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
     }),
   );
 
-  it.effect("ignores non-stale provider approval response failures", () =>
+  it.effect.each(["live", "replay"])("keeps rejected session approvals pending (%s)", (mode) =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const eventStore = yield* OrchestrationEventStore;
       const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make(`project-nonstale-approval-${mode}`);
+      const threadId = ThreadId.make(`thread-nonstale-approval-${mode}`);
+      const requestId = ApprovalRequestId.make(`approval-request-nonstale-existing-${mode}`);
+      const missingRequestId = `approval-request-nonstale-missing-${mode}`;
       const appendAndProject = (event: Parameters<typeof eventStore.append>[0]) =>
         eventStore
-          .append(event)
-          .pipe(Effect.flatMap((savedEvent) => projectionPipeline.projectEvent(savedEvent)));
+          .append({
+            ...event,
+            eventId: EventId.make(`${event.eventId}-${mode}`),
+            commandId: CommandId.make(`${event.commandId}-${mode}`),
+          })
+          .pipe(
+            Effect.flatMap((savedEvent) =>
+              mode === "live" ? projectionPipeline.projectEvent(savedEvent) : Effect.void,
+            ),
+          );
 
       yield* appendAndProject({
         type: "project.created",
         eventId: EventId.make("evt-nonstale-approval-1"),
         aggregateKind: "project",
-        aggregateId: ProjectId.make("project-nonstale-approval"),
+        aggregateId: projectId,
         occurredAt: "2026-02-26T12:45:00.000Z",
         commandId: CommandId.make("cmd-nonstale-approval-1"),
         causationEventId: null,
         correlationId: CorrelationId.make("cmd-nonstale-approval-1"),
         metadata: {},
         payload: {
-          projectId: ProjectId.make("project-nonstale-approval"),
+          projectId,
           title: "Project Non-Stale Approval",
           workspaceRoot: "/tmp/project-nonstale-approval",
           defaultModelSelection: null,
@@ -3841,19 +3854,19 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
         type: "thread.created",
         eventId: EventId.make("evt-nonstale-approval-2"),
         aggregateKind: "thread",
-        aggregateId: ThreadId.make("thread-nonstale-approval"),
+        aggregateId: threadId,
         occurredAt: "2026-02-26T12:45:01.000Z",
         commandId: CommandId.make("cmd-nonstale-approval-2"),
         causationEventId: null,
         correlationId: CorrelationId.make("cmd-nonstale-approval-2"),
         metadata: {},
         payload: {
-          threadId: ThreadId.make("thread-nonstale-approval"),
-          projectId: ProjectId.make("project-nonstale-approval"),
+          threadId,
+          projectId,
           title: "Thread Non-Stale Approval",
           modelSelection: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-5-codex",
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-sonnet-5",
           },
           runtimeMode: "approval-required",
           interactionMode: "default",
@@ -3864,25 +3877,51 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
         },
       });
 
+      const createdAt = "2026-02-26T12:45:02.000Z";
+      yield* appendAndProject({
+        type: "thread.session-set",
+        eventId: EventId.make("evt-nonstale-approval-session"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: CommandId.make("cmd-nonstale-approval-session"),
+        causationEventId: null,
+        correlationId: CorrelationId.make("cmd-nonstale-approval-session"),
+        metadata: {},
+        payload: {
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "claudeAgent",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+        },
+      });
+
       yield* appendAndProject({
         type: "thread.activity-appended",
         eventId: EventId.make("evt-nonstale-approval-3"),
         aggregateKind: "thread",
-        aggregateId: ThreadId.make("thread-nonstale-approval"),
+        aggregateId: threadId,
         occurredAt: "2026-02-26T12:45:02.000Z",
         commandId: CommandId.make("cmd-nonstale-approval-3"),
         causationEventId: null,
         correlationId: CorrelationId.make("cmd-nonstale-approval-3"),
         metadata: {},
         payload: {
-          threadId: ThreadId.make("thread-nonstale-approval"),
+          threadId,
           activity: {
             id: EventId.make("activity-nonstale-approval-requested"),
             tone: "approval",
             kind: "approval.requested",
             summary: "Command approval requested",
             payload: {
-              requestId: "approval-request-nonstale-existing",
+              requestId,
               requestKind: "command",
             },
             turnId: null,
@@ -3892,25 +3931,38 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       });
 
       yield* appendAndProject({
+        type: "thread.approval-response-requested",
+        eventId: EventId.make("evt-nonstale-approval-session-response"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        commandId: CommandId.make("cmd-nonstale-approval-session-response"),
+        causationEventId: null,
+        correlationId: CorrelationId.make("cmd-nonstale-approval-session-response"),
+        metadata: { requestId },
+        payload: { threadId, requestId, decision: "acceptForSession", createdAt },
+      });
+
+      yield* appendAndProject({
         type: "thread.activity-appended",
         eventId: EventId.make("evt-nonstale-approval-4"),
         aggregateKind: "thread",
-        aggregateId: ThreadId.make("thread-nonstale-approval"),
+        aggregateId: threadId,
         occurredAt: "2026-02-26T12:45:03.000Z",
         commandId: CommandId.make("cmd-nonstale-approval-4"),
         causationEventId: null,
         correlationId: CorrelationId.make("cmd-nonstale-approval-4"),
         metadata: {},
         payload: {
-          threadId: ThreadId.make("thread-nonstale-approval"),
+          threadId,
           activity: {
             id: EventId.make("activity-nonstale-approval-failed-existing"),
             tone: "error",
             kind: "provider.approval.respond.failed",
             summary: "Provider approval response failed",
             payload: {
-              requestId: "approval-request-nonstale-existing",
-              detail: "Provider timed out while responding to approval request",
+              requestId,
+              detail: "Session approval is unavailable for this request.",
             },
             turnId: TurnId.make("turn-nonstale-failure"),
             createdAt: "2026-02-26T12:45:03.000Z",
@@ -3922,21 +3974,21 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
         type: "thread.activity-appended",
         eventId: EventId.make("evt-nonstale-approval-5"),
         aggregateKind: "thread",
-        aggregateId: ThreadId.make("thread-nonstale-approval"),
+        aggregateId: threadId,
         occurredAt: "2026-02-26T12:45:04.000Z",
         commandId: CommandId.make("cmd-nonstale-approval-5"),
         causationEventId: null,
         correlationId: CorrelationId.make("cmd-nonstale-approval-5"),
         metadata: {},
         payload: {
-          threadId: ThreadId.make("thread-nonstale-approval"),
+          threadId,
           activity: {
             id: EventId.make("activity-nonstale-approval-failed-missing"),
             tone: "error",
             kind: "provider.approval.respond.failed",
             summary: "Provider approval response failed",
             payload: {
-              requestId: "approval-request-nonstale-missing",
+              requestId: missingRequestId,
               detail: "Provider timed out while responding to approval request",
             },
             turnId: null,
@@ -3944,6 +3996,33 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           },
         },
       });
+
+      const switchedAt = "2026-02-26T12:45:05.000Z";
+      yield* appendAndProject({
+        type: "thread.session-set",
+        eventId: EventId.make("evt-nonstale-approval-provider-switch"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: switchedAt,
+        commandId: CommandId.make("cmd-nonstale-approval-provider-switch"),
+        causationEventId: null,
+        correlationId: CorrelationId.make("cmd-nonstale-approval-provider-switch"),
+        metadata: {},
+        payload: {
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: switchedAt,
+          },
+        },
+      });
+      if (mode === "replay") yield* projectionPipeline.bootstrap;
 
       const approvalRows = yield* sql<{
         readonly requestId: string;
@@ -3960,14 +4039,14 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           resolved_at AS "resolvedAt"
         FROM projection_pending_approvals
         WHERE request_id IN (
-          'approval-request-nonstale-existing',
-          'approval-request-nonstale-missing'
+          ${requestId},
+          ${missingRequestId}
         )
         ORDER BY request_id
       `;
       assert.deepEqual(approvalRows, [
         {
-          requestId: "approval-request-nonstale-existing",
+          requestId,
           status: "pending",
           turnId: null,
           createdAt: "2026-02-26T12:45:02.000Z",
@@ -3977,12 +4056,15 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
 
       const threadRows = yield* sql<{
         readonly pendingApprovalCount: number;
+        readonly providerName: string;
       }>`
-        SELECT pending_approval_count AS "pendingApprovalCount"
-        FROM projection_threads
-        WHERE thread_id = 'thread-nonstale-approval'
+        SELECT threads.pending_approval_count AS "pendingApprovalCount",
+          sessions.provider_name AS "providerName"
+        FROM projection_threads AS threads
+        JOIN projection_thread_sessions AS sessions USING (thread_id)
+        WHERE threads.thread_id = ${threadId}
       `;
-      assert.deepEqual(threadRows, [{ pendingApprovalCount: 1 }]);
+      assert.deepEqual(threadRows, [{ pendingApprovalCount: 1, providerName: "codex" }]);
     }),
   );
 
@@ -4193,7 +4275,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   );
 });
 
-it.effect("restores pending turn-start metadata across projection pipeline restart", () =>
+it.effect("preserves pending turn metadata and the active Claude session across catch-up", () =>
   Effect.gen(function* () {
     const { dbPath } = yield* ServerConfig;
     const persistenceLayer = makeSqlitePersistenceLive(dbPath);
@@ -4213,6 +4295,25 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
     const sourcePlanId = "plan-source";
     const turnStartedAt = "2026-02-26T14:00:00.000Z";
     const sessionSetAt = "2026-02-26T14:00:05.000Z";
+    const markedStart = (suffix: string, at: string) => ({
+      type: "thread.turn-start-requested" as const,
+      eventId: EventId.make(`evt-marked-start-${suffix}`),
+      aggregateKind: "thread" as const,
+      aggregateId: threadId,
+      occurredAt: at,
+      commandId: CommandId.make(`cmd-marked-start-${suffix}`),
+      causationEventId: null,
+      correlationId: CorrelationId.make(`cmd-marked-start-${suffix}`),
+      metadata: {},
+      payload: {
+        threadId,
+        messageId: MessageId.make(`follow-up-${suffix}`),
+        priorActiveTurnId: turnId,
+        runtimeMode: "full-access" as const,
+        interactionMode: "plan" as const,
+        createdAt: at,
+      },
+    });
 
     yield* Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
@@ -4248,6 +4349,7 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
       const sql = yield* SqlClient.SqlClient;
 
+      yield* eventStore.append(markedStart("before", "2026-02-26T14:00:04.000Z"));
       yield* eventStore.append({
         type: "thread.session-set",
         eventId: EventId.make("evt-restart-2"),
@@ -4263,7 +4365,7 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
           session: {
             threadId,
             status: "running",
-            providerName: "codex",
+            providerName: "claudeAgent",
             runtimeMode: "approval-required",
             activeTurnId: turnId,
             lastError: null,
@@ -4272,7 +4374,15 @@ it.effect("restores pending turn-start metadata across projection pipeline resta
         },
       });
 
+      yield* eventStore.append(markedStart("after", "2026-02-26T14:00:06.000Z"));
       yield* projectionPipeline.bootstrap;
+
+      const sessions = yield* sql<{ readonly status: string; readonly activeTurnId: string }>`
+        SELECT status, active_turn_id AS "activeTurnId"
+        FROM projection_thread_sessions
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(sessions, [{ status: "running", activeTurnId: turnId }]);
 
       const pendingRows = yield* sql<{ readonly threadId: string }>`
         SELECT thread_id AS "threadId"

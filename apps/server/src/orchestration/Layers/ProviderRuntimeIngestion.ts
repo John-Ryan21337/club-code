@@ -514,6 +514,9 @@ function runtimeEventToActivities(
             requestId: toApprovalRequestId(event.requestId),
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
+            supportsSessionApproval:
+              event.payload.supportsSessionApproval ??
+              (event.provider === "codex" || event.provider === "opencode"),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
           },
           turnId: toTurnId(event.turnId) ?? null,
@@ -731,14 +734,16 @@ function runtimeEventToActivities(
     }
 
     case "task.completed": {
+      const unfinishedAtResume = event.payload.reason === "unfinished_at_resume";
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
-          tone: event.payload.status === "failed" ? "error" : "info",
+          tone: event.payload.status === "failed" && !unfinishedAtResume ? "error" : "info",
           kind: "task.completed",
-          summary:
-            event.payload.status === "failed"
+          summary: unfinishedAtResume
+            ? "Task closed during session resume"
+            : event.payload.status === "failed"
               ? "Task failed"
               : event.payload.status === "stopped"
                 ? "Task stopped"
@@ -746,15 +751,24 @@ function runtimeEventToActivities(
           payload: {
             taskId: event.payload.taskId,
             status: event.payload.status,
+            ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+            ...(event.payload.taskType ? { taskType: event.payload.taskType } : {}),
+            ...(event.payload.durationMs !== undefined
+              ? { durationMs: event.payload.durationMs }
+              : {}),
             ...(event.payload.summary ? { detail: truncateDetail(event.payload.summary) } : {}),
             ...(event.payload.usage !== undefined ? { usage: event.payload.usage } : {}),
             // Pairs with the matching `task.started` attestation above; the
             // shared `toolId` is what lets a connector span the delegation.
-            observed: {
-              providerObserved: true,
-              activityType: "agent",
-              toolId: event.payload.taskId,
-            },
+            ...(unfinishedAtResume
+              ? {}
+              : {
+                  observed: {
+                    providerObserved: true,
+                    activityType: "agent",
+                    toolId: event.payload.taskId,
+                  },
+                }),
           },
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,

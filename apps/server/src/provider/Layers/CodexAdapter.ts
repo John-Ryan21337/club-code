@@ -74,7 +74,13 @@ import { getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
-import { resolveCodexContextWindow } from "../CodexContextWindow.ts";
+import { codexHostedModelSlug, resolveCodexContextWindow } from "../CodexContextWindow.ts";
+import {
+  codexRequestedServiceTier,
+  resolveCodexServiceTier,
+  type CodexModelCatalog,
+  type CodexServiceTier,
+} from "../CodexModelCatalog.ts";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import { codexSafetyBlockMessage, readCodexSafetyBlock } from "../CodexSafetyBlock.ts";
 import {
@@ -116,53 +122,8 @@ const CODEX_TURN_DIFF_PREVIEW_CHARS = 4_096;
 const CODEX_HOOK_OUTPUT_PREVIEW_CHARS = 4_096;
 const CODEX_PLUGIN_ATTRIBUTION_MAX_CHARS = 512;
 
-type CodexServiceTier = NonNullable<CodexSessionRuntimeOptions["serviceTier"]>;
-
 /**
- * The service tier the operator's model selection asks for, before the
- * per-instance paid-usage policy is applied.
- */
-function codexRequestedServiceTier(
-  modelSelection: ProviderSendTurnInput["modelSelection"],
-  instanceId: ProviderInstanceId,
-): CodexServiceTier {
-  if (modelSelection?.instanceId !== instanceId) {
-    return "default";
-  }
-  const tier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
-  if (tier === "default" || tier === "priority" || tier === "ultrafast") {
-    return tier;
-  }
-  if (modelSelection?.options?.some((option) => option.id === "serviceTier")) {
-    return "default";
-  }
-  const fastMode = getModelSelectionBooleanOptionValue(modelSelection, "fastMode");
-  // Codex 0.154.0 uses `priority` for Fast and `default` for an explicit
-  // standard route. An unset preference explicitly selects standard speed. A
-  // backend-advertised `ultrafast` tier is a distinct paid route and is never
-  // selected by this boolean.
-  return fastMode === true ? "priority" : "default";
-}
-
-/**
- * Resolve the service tier Club sends to app-server. `priority` (Fast) and
- * `ultrafast` (Ultra Fast) spend credits or extra allowance beyond the
- * included plan, so they are honored only when the instance's `allowPaidUsage`
- * provider setting is on (default off). A blocked request falls back to the
- * explicit standard tier rather than omitting the field, so the native CLI
- * default can never re-enable a paid route behind the operator's back.
- */
-function codexServiceTierOverride(
-  modelSelection: ProviderSendTurnInput["modelSelection"],
-  instanceId: ProviderInstanceId,
-  allowPaidUsage: boolean,
-): Pick<CodexSessionRuntimeOptions, "serviceTier"> {
-  const requested = codexRequestedServiceTier(modelSelection, instanceId);
-  return { serviceTier: allowPaidUsage || requested === "default" ? requested : "default" };
-}
-
-/**
- * Diagnostic companion to `codexServiceTierOverride`: the paid tier that the
+ * Diagnostic companion to the tier resolver: the paid tier that the
  * selection asked for but the paid-usage policy refused, or `undefined` when
  * nothing was blocked. Logged (tier name only, never prompt text) so an
  * operator wondering why a Fast selection ran at standard speed can find the
@@ -200,15 +161,18 @@ function logCodexBlockedPaidServiceTier(input: {
 function codexEffortOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
-  ossMode: boolean,
+  config: Pick<CodexSettings, "ossMode" | "modelProvider">,
 ): CodexSessionRuntimeOptions["effort"] {
   const selection = modelSelection?.instanceId === instanceId ? modelSelection : undefined;
   const explicit = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-  if (explicit && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
-    return explicit as CodexSessionRuntimeOptions["effort"];
+  const unsupportedPersistent =
+    explicit === "persistent" && !config.ossMode && config.modelProvider !== "openai";
+  if (explicit && !unsupportedPersistent && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
+    return explicit;
   }
   // Native/local custom models may not support reasoning effort.
-  return !ossMode && (!selection || /^gpt-[56](?:[.-]|$)/.test(selection.model))
+  return !config.ossMode &&
+    (!selection || /^gpt-[56](?:[.-]|$)/.test(codexHostedModelSlug(selection.model)))
     ? "high"
     : undefined;
 }
@@ -225,6 +189,8 @@ export interface CodexAdapterLiveOptions {
   readonly instanceId?: ProviderInstanceId;
   readonly environment?: NodeJS.ProcessEnv;
   readonly prepareRuntimeHome?: Effect.Effect<void, CodexShadowHomeError>;
+  readonly getModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
+  readonly loadNativeModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly makeRuntime?: (
     options: CodexSessionRuntimeOptions,
   ) => Effect.Effect<
@@ -2646,6 +2612,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   options?: CodexAdapterLiveOptions,
 ) {
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("codex");
+  const getModelCatalog = options?.getModelCatalog ?? Effect.succeed(undefined);
+  const loadNativeModelCatalog = options?.loadNativeModelCatalog ?? getModelCatalog;
+  const shouldReadPaidCatalog = (requested: CodexServiceTier) =>
+    requested !== "default" && codexConfig.allowPaidUsage && !codexConfig.ossMode;
+  const resolveServiceTier = (
+    selection: ProviderSendTurnInput["modelSelection"],
+    requested: CodexServiceTier,
+    catalog: CodexModelCatalog | undefined,
+  ) => resolveCodexServiceTier(selection, requested, codexConfig, catalog);
   const effectiveAutoCompactTokenLimit = resolveCodexAutoCompactTokenLimit({
     configuredLimit: codexConfig.autoCompactTokenLimit,
     ultraCaching: codexConfig.ultraCaching,
@@ -2665,7 +2640,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     isCodexTransportPolicyPersistenceEnabled(adapterEnvironment);
   const responsesWebsocketsAllowed = isCodexResponsesWebsocketsAllowed(adapterEnvironment);
   const initialTransportPolicy: CodexTransportPolicyEntry | undefined =
-    codexConfig.modelProvider === "gcp"
+    codexConfig.modelProvider !== "openai"
       ? undefined
       : responsesWebsocketsAllowed
         ? transportPolicyPersistenceEnabled
@@ -2677,7 +2652,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             observedAt: DateTime.formatIso(yield* DateTime.now),
             source: "cafe.operator-policy",
           };
-  if (!responsesWebsocketsAllowed && codexConfig.modelProvider !== "gcp") {
+  if (!responsesWebsocketsAllowed && codexConfig.modelProvider === "openai") {
     yield* Effect.logInfo("codex.transportPolicy.httpsOnly", {
       instanceId: boundInstanceId,
       reason: CODEX_HTTPS_ONLY_POLICY_REASON,
@@ -2948,13 +2923,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
           ),
         );
+        const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
+        const nativeCatalog =
+          !codexConfig.ossMode &&
+          (input.modelSelection === undefined || shouldReadPaidCatalog(requestedTier))
+            ? yield* loadNativeModelCatalog
+            : undefined;
+        const statusCatalog = yield* getModelCatalog;
+        const modelCatalog =
+          nativeCatalog ??
+          (statusCatalog?.modelCatalogSource === "native" ? undefined : statusCatalog);
+        const defaultModel =
+          modelCatalog?.modelCatalogSource === "native"
+            ? modelCatalog.models.find((model) => !model.isCustom)?.slug
+            : codexConfig.modelProvider === "openai"
+              ? (modelCatalog?.models.find(
+                  ({ slug, isCustom }) => slug === "gpt-6.3-astra" && !isCustom,
+                )?.slug ?? DEFAULT_MODEL_BY_PROVIDER[PROVIDER])
+              : undefined;
         const contextModelSelection =
           input.modelSelection?.instanceId === boundInstanceId
             ? input.modelSelection
-            : input.modelSelection === undefined && !codexConfig.ossMode
+            : input.modelSelection === undefined && !codexConfig.ossMode && defaultModel
               ? {
                   instanceId: boundInstanceId,
-                  model: DEFAULT_MODEL_BY_PROVIDER[PROVIDER] ?? "gpt-6-astra",
+                  model: defaultModel,
                 }
               : undefined;
         const modelContextWindow = resolveCodexContextWindow(
@@ -3004,12 +2997,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           modelProvider: codexConfig.modelProvider,
           agentBrowserMcp,
           ...(contextModelSelection !== undefined ? { model: contextModelSelection.model } : {}),
-          ...codexServiceTierOverride(
-            input.modelSelection,
-            boundInstanceId,
-            codexConfig.allowPaidUsage,
-          ),
-          effort: codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig.ossMode),
+          serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
+          effort: codexEffortOverride(contextModelSelection, boundInstanceId, codexConfig),
           ...(currentTransportPolicy !== undefined
             ? { transportPolicy: currentTransportPolicy }
             : {}),
@@ -3240,11 +3229,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const session = yield* requireSession(input.threadId);
-    const reasoningEffort = codexEffortOverride(
-      input.modelSelection,
-      boundInstanceId,
-      codexConfig.ossMode,
-    );
+    const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
+    const nativeCatalog = shouldReadPaidCatalog(requestedTier)
+      ? yield* loadNativeModelCatalog
+      : undefined;
+    const reasoningEffort = codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig);
     yield* logCodexBlockedPaidServiceTier({
       phase: "turn/start",
       threadId: input.threadId,
@@ -3272,11 +3261,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ? { model: input.modelSelection.model }
           : {}),
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
-        ...codexServiceTierOverride(
-          input.modelSelection,
-          boundInstanceId,
-          codexConfig.allowPaidUsage,
-        ),
+        serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),
       })

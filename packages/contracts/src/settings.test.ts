@@ -1398,12 +1398,14 @@ describe("provider settings", () => {
     });
   });
 
-  it("keeps OpenAI as the default and persists an explicit Vertex AI connection", () => {
+  it("keeps OpenAI as the default and persists an explicit native cloud provider", () => {
     expect(decodeCodexSettings({}).modelProvider).toBe("openai");
-    expect(decodeCodexSettings({ modelProvider: "gcp" }).modelProvider).toBe("gcp");
-    expect(decodeServerSettingsPatch({ providers: { codex: { modelProvider: "gcp" } } })).toEqual({
-      providers: { codex: { modelProvider: "gcp" } },
-    });
+    for (const modelProvider of ["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const) {
+      expect(decodeCodexSettings({ modelProvider }).modelProvider).toBe(modelProvider);
+      expect(decodeServerSettingsPatch({ providers: { codex: { modelProvider } } })).toEqual({
+        providers: { codex: { modelProvider } },
+      });
+    }
     expect(() => decodeUnknownCodexSettings({ modelProvider: "unexpected-provider" })).toThrow();
   });
 

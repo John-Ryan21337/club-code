@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/unstable/http";
@@ -50,10 +51,13 @@ import { makeCodexAdapter } from "../Layers/CodexAdapter.ts";
 import {
   checkCodexCliProviderStatus,
   checkCodexOssProviderStatus,
+  checkCodexProviderStatus,
   consumeCodexRateLimitResetCredit,
   isCodexCliLoginStatusProbeInconclusive,
   makePendingCodexProvider,
   readCodexAccountRateLimitsViaAppServer,
+  readCodexAuthRevision,
+  readCodexNativeModelCatalog,
 } from "../Layers/CodexProvider.ts";
 import { ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import {
@@ -61,6 +65,7 @@ import {
   type ManagedProviderProbePolicy,
 } from "../makeManagedServerProvider.ts";
 import type { ProviderDriver, ProviderInstance } from "../ProviderDriver.ts";
+import { makeCodexNativeCatalogReader, type CodexModelCatalog } from "../CodexModelCatalog.ts";
 import type { ServerProviderDraft } from "../providerSnapshot.ts";
 import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
 import { installBundledAuditAndRepairSkill } from "../BundledAuditAndRepairSkill.ts";
@@ -203,10 +208,14 @@ export function withDefaultCodexShadowHome(input: {
 
 export function resolveCodexAuthActions(input: {
   readonly ossMode: boolean;
+  readonly modelProvider: CodexSettings["modelProvider"];
   readonly runtimeSource: CodexSettings["runtimeSource"];
   readonly platform: NodeJS.Platform;
 }): ServerProvider["authActions"] | undefined {
-  return !input.ossMode && input.runtimeSource === "bundled" && input.platform === "win32"
+  return !input.ossMode &&
+    input.modelProvider === "openai" &&
+    input.runtimeSource === "bundled" &&
+    input.platform === "win32"
     ? { login: true }
     : undefined;
 }
@@ -270,6 +279,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         allowPaidUsage: config.allowPaidUsage,
         authActions: resolveCodexAuthActions({
           ossMode: layoutConfig.ossMode,
+          modelProvider: layoutConfig.modelProvider,
           runtimeSource: layoutConfig.runtimeSource,
           platform: process.platform,
         }),
@@ -329,6 +339,20 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         homePath: homeLayout.effectiveHomePath ?? "",
       } satisfies CodexSettings;
       const effectiveEnvironment = resolveCodexRuntimeEnvironment(effectiveConfig, runtime.env);
+      const usesNativeCloudCatalog =
+        !effectiveConfig.ossMode && effectiveConfig.modelProvider !== "openai";
+      const latestModelCatalog = yield* Ref.make<ServerProviderDraft | undefined>(undefined);
+      const nativeCatalogReader = yield* makeCodexNativeCatalogReader(
+        readCodexAuthRevision(effectiveConfig, effectiveEnvironment).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ),
+        readCodexNativeModelCatalog(
+          effectiveConfig,
+          effectiveEnvironment,
+          serverConfig.stateDir,
+        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+      );
       const maintenanceCapabilities =
         effectiveConfig.runtimeSource === "bundled"
           ? runtime.maintenanceCapabilities
@@ -352,6 +376,16 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         Effect.provideService(Path.Path, path),
       );
 
+      const loadNativeModelCatalog: Effect.Effect<CodexModelCatalog | undefined> =
+        nativeCatalogReader.refresh().pipe(
+          Effect.map((catalog) =>
+            catalog
+              ? ({ models: catalog.models, modelCatalogSource: "native" } as const)
+              : undefined,
+          ),
+          Effect.orElseSucceed(() => undefined),
+        );
+
       // `makeCodexAdapter` and `makeCodexTextGeneration` have `never` error
       // channels at construction time — their failure modes are all on the
       // per-operation closures they return. No `mapError` wrapper is needed
@@ -361,18 +395,26 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         instanceId,
         environment: effectiveEnvironment,
         prepareRuntimeHome: refreshCodexShadowHome,
+        getModelCatalog: Ref.get(latestModelCatalog),
+        loadNativeModelCatalog,
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
-      const textGeneration = yield* makeCodexTextGeneration(effectiveConfig, effectiveEnvironment);
+      const textGeneration = yield* makeCodexTextGeneration(
+        effectiveConfig,
+        effectiveEnvironment,
+        refreshCodexShadowHome.pipe(
+          Effect.andThen(loadNativeModelCatalog),
+          Effect.orElseSucceed(() => undefined),
+        ),
+      );
 
       // Build a managed snapshot whose settings never change — mutations come
       // in as instance rebuilds from the registry rather than in-place
-      // updates. The snapshot health check intentionally mirrors upstream
-      // Codex CLI's cheap `codex --version` + `codex login status` path.
-      // Starting `codex app-server` just to draw the provider badge can run
-      // model/skill metadata requests and block for long enough to show a
-      // false "provider unavailable" warning before the user has sent a
-      // message. OSS mode uses the same cheap version check plus LM Studio's
+      // updates. For OpenAI, automatic checks use `codex --version` and
+      // `codex login status`. The Refresh action also loads the current
+      // catalog. Configured cloud providers need native
+      // account and catalog discovery. OSS mode uses the cheap version
+      // check plus LM Studio's
       // `/v1/models` response, which supplies the exact callable inventory.
       // It must not start app-server under a status deadline: a fresh shadow
       // home blocks app-server startup on a one-time state-DB index, and a
@@ -381,7 +423,9 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       const checkCodexStatus =
         effectiveConfig.ossMode && effectiveConfig.enabled
           ? checkCodexOssProviderStatus(effectiveConfig, httpClient, effectiveEnvironment)
-          : checkCodexCliProviderStatus(effectiveConfig, effectiveEnvironment);
+          : usesNativeCloudCatalog
+            ? checkCodexProviderStatus(effectiveConfig, undefined, effectiveEnvironment)
+            : checkCodexCliProviderStatus(effectiveConfig, effectiveEnvironment);
       const checkProvider = Effect.gen(function* () {
         const prepareStartedAtMs = yield* Clock.currentTimeMillis;
         let prepareOutcome: ServerProviderProbePhaseDiagnostics["outcome"] = "success";
@@ -395,7 +439,21 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
           }),
         );
         const prepareFinishedAtMs = yield* Clock.currentTimeMillis;
-        const checked = yield* checkCodexStatus;
+        let checked = yield* checkCodexStatus;
+        if (usesNativeCloudCatalog) {
+          checked = { ...checked, modelCatalogSource: "native" };
+        } else if (!effectiveConfig.ossMode) {
+          const catalog = yield* nativeCatalogReader.getCachedCatalog;
+          if (
+            checked.auth.status === "unauthenticated" ||
+            (catalog && checked.version !== null && catalog.version !== checked.version)
+          ) {
+            yield* nativeCatalogReader.clear;
+          } else if (catalog) {
+            checked = { ...checked, modelCatalogSource: "native", models: catalog.models };
+          }
+        }
+        yield* Ref.set(latestModelCatalog, checked);
         return stampIdentity({
           ...checked,
           probePhases: [
@@ -418,8 +476,37 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         streamSettings: Stream.never,
         haveSettingsChanged: () => false,
         initialSnapshot: (settings) =>
-          makePendingCodexProvider(settings).pipe(Effect.map(stampIdentity)),
+          makePendingCodexProvider(settings).pipe(
+            Effect.map((pending) =>
+              stampIdentity(
+                usesNativeCloudCatalog ? { ...pending, modelCatalogSource: "native" } : pending,
+              ),
+            ),
+          ),
         checkProvider,
+        ...(enabled && !effectiveConfig.ossMode && !usesNativeCloudCatalog
+          ? {
+              enrichExplicitRefresh: (snapshot: ServerProvider) =>
+                Effect.gen(function* () {
+                  if (!snapshot.installed || snapshot.auth.status === "unauthenticated")
+                    return undefined;
+                  const native = yield* nativeCatalogReader.refresh(true);
+                  if (!native || (snapshot.version !== null && native.version !== snapshot.version))
+                    return undefined;
+                  const catalog = { models: native.models, modelCatalogSource: "native" } as const;
+                  yield* Ref.update(latestModelCatalog, (previous) =>
+                    previous ? { ...previous, ...catalog } : undefined,
+                  );
+                  return {
+                    ...catalog,
+                    models: applyPaidUsagePolicyToProviderModels(
+                      catalog.models,
+                      effectiveConfig.allowPaidUsage ? "allowed" : "blocked",
+                    ),
+                  };
+                }),
+            }
+          : {}),
         // Prompt sends need fresh rate-limit metadata, not another pair of
         // `codex --version` / `codex login status` subprocesses. Upstream
         // Codex obtains this data from BackendClient's account usage request;

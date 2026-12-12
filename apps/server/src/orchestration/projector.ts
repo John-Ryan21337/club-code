@@ -865,18 +865,22 @@ export function projectEvent(
                 : {}),
               runtimeMode: payload.runtimeMode,
               interactionMode: payload.interactionMode,
-              session: {
-                threadId: payload.threadId,
-                status: "starting",
-                providerName: thread.session?.providerName ?? null,
-                ...(thread.session?.providerInstanceId !== undefined
-                  ? { providerInstanceId: thread.session.providerInstanceId }
-                  : {}),
-                runtimeMode: payload.runtimeMode,
-                activeTurnId: null,
-                lastError: null,
-                updatedAt: payload.createdAt,
-              },
+              ...(payload.priorActiveTurnId !== undefined
+                ? {}
+                : {
+                    session: {
+                      threadId: payload.threadId,
+                      status: "starting",
+                      providerName: thread.session?.providerName ?? null,
+                      ...(thread.session?.providerInstanceId !== undefined
+                        ? { providerInstanceId: thread.session.providerInstanceId }
+                        : {}),
+                      runtimeMode: payload.runtimeMode,
+                      activeTurnId: null,
+                      lastError: null,
+                      updatedAt: payload.createdAt,
+                    },
+                  }),
               updatedAt: event.occurredAt,
             }),
           };

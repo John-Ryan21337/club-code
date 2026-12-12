@@ -19,9 +19,9 @@ import {
 } from "effect/unstable/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
-// Codex 0.169.1 release commit. Keep generation attached to an immutable
+// Codex 0.177.3 release commit. Keep generation attached to an immutable
 // upstream commit rather than a moving tag so regeneration is reproducible.
-const UPSTREAM_REF = "c376cf7396eff83ce4c6ac61b9553df142e7a0be";
+const UPSTREAM_REF = "58a34cdec07973026e933ce8ee6d436df11d22b9";
 const USER_AGENT = "effect-codex-app-server-generator";
 // These opt-in methods are deliberately absent from upstream's stable fixtures.
 // Read their exact release exports instead of maintaining handwritten wire shapes.
@@ -409,6 +409,8 @@ function resolveResponseTypeName(
     "config/value/write": "ConfigWriteResponse",
     "configRequirements/read": "ConfigRequirementsReadResponse",
     "externalAgentConfig/import/readHistories": "ExternalAgentConfigImportHistoriesReadResponse",
+    // The upstream request uses the shared config write result.
+    "modelProvider/default/set": "ConfigWriteResponse",
   };
 
   const override = overrides[method];

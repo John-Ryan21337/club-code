@@ -397,9 +397,9 @@ export function buildCodexAppServerArgs(
     // override does. See CODEX_LMSTUDIO_ROOT_ARGS for the verified reason.
     return [...CODEX_LMSTUDIO_ROOT_ARGS, "app-server", ...subagentThreadLimitArgs];
   }
-  if (modelProvider === "gcp") {
-    // Native Vertex AI already uses HTTPS and its own credential source.
-    return ["app-server", "-c", 'model_provider="gcp"', ...subagentThreadLimitArgs];
+  if (modelProvider !== "openai") {
+    // Native cloud providers use their own HTTP transport and credentials.
+    return ["app-server", "-c", `model_provider="${modelProvider}"`, ...subagentThreadLimitArgs];
   }
   if (transportPolicy?.responsesWebsockets !== "disabled") {
     return ["app-server", ...subagentThreadLimitArgs];
@@ -5052,7 +5052,7 @@ export const makeCodexSessionRuntime = (
       yield* emitSessionEvent("session/connecting", "Starting Codex App Server session.");
       if (
         !options.ossMode &&
-        options.modelProvider !== "gcp" &&
+        (options.modelProvider ?? "openai") === "openai" &&
         options.transportPolicy?.responsesWebsockets === "disabled"
       ) {
         yield* emitEvent({

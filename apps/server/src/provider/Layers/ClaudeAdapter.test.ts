@@ -9,6 +9,7 @@ import type {
   Options as ClaudeQueryOptions,
   PermissionMode,
   PermissionResult,
+  PermissionUpdate,
   SDKControlInterruptResponse,
   SDKMessage,
   SDKUserMessage,
@@ -22,6 +23,7 @@ import {
   type RuntimeMode,
   RuntimeTaskId,
   ThreadId,
+  TurnId,
   ProviderInstanceId,
 } from "@cafecode/contracts";
 import { createModelSelection } from "@cafecode/shared/model";
@@ -69,6 +71,9 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public readonly cancelAsyncMessageCalls: Array<string> = [];
   public readonly setModelCalls: Array<string | undefined> = [];
   public readonly setPermissionModeCalls: Array<string> = [];
+  public permissionModeReceipt: (
+    mode: PermissionMode,
+  ) => { mode?: PermissionMode } | undefined | Promise<undefined> = (mode) => ({ mode });
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
   public interruptResponse: SDKControlInterruptResponse | undefined;
   public cancelAsyncMessageResult = true;
@@ -122,8 +127,11 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     this.setModelCalls.push(model);
   };
 
-  readonly setPermissionMode = async (mode: PermissionMode): Promise<void> => {
+  readonly setPermissionMode = async (
+    mode: PermissionMode,
+  ): Promise<{ mode?: PermissionMode } | undefined> => {
     this.setPermissionModeCalls.push(mode);
+    return this.permissionModeReceipt(mode);
   };
 
   readonly setMaxThinkingTokens = async (
@@ -183,6 +191,7 @@ class PendingReadClaudeQuery extends FakeClaudeQuery {
   });
   readerFinished = false;
   failClose = false;
+  readonly closing = Promise.withResolvers<void>();
   readonly retirementGate: Promise<void>;
   releaseRetirement!: () => void;
 
@@ -196,6 +205,7 @@ class PendingReadClaudeQuery extends FakeClaudeQuery {
 
   override readonly close = () => {
     this.closeCalls++;
+    this.closing.resolve();
     if (this.failClose) throw new Error("fixture close failure");
     this.releaseRead();
   };
@@ -230,6 +240,7 @@ function makeHarness(config?: {
   readonly claudeConfig?: Partial<ClaudeSettings>;
   readonly instanceId?: ProviderInstanceId;
   readonly onAuthStatusChanged?: ClaudeAdapterLiveOptions["onAuthStatusChanged"];
+  readonly replacementQuery?: FakeClaudeQuery;
 }) {
   const query = new FakeClaudeQuery();
   let createInput:
@@ -243,8 +254,9 @@ function makeHarness(config?: {
     ...(config?.instanceId ? { instanceId: config.instanceId } : {}),
     environment: baseEnvWithoutClaudeConfigDir(),
     createQuery: (input) => {
+      const createdQuery = createInput === undefined ? query : (config?.replacementQuery ?? query);
       createInput = input;
-      return query;
+      return createdQuery;
     },
     ...(config?.nativeEventLogger
       ? {
@@ -3784,6 +3796,70 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("keeps tasks closed at Claude resume outside the active turn", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const taskEvents = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "task.completed",
+      ).pipe(Stream.take(2), Stream.runCollect, Effect.forkChild);
+      const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+      yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        resumeCursor: { threadId: RESUME_THREAD_ID, resume: sessionId, turnCount: 3 },
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({ threadId: RESUME_THREAD_ID, input: "Continue." });
+
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "old-agent",
+        task_type: "local_agent",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        output_file: "",
+        summary: "The task had no recorded end.",
+        session_id: sessionId,
+        uuid: "550e8400-e29b-41d4-a716-446655440001",
+      });
+      harness.query.emit({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "current-shell",
+        status: "completed",
+        duration_ms: 1_582,
+        output_file: "",
+        summary: "The task finished.",
+        session_id: sessionId,
+        uuid: "550e8400-e29b-41d4-a716-446655440002",
+      });
+
+      const [closed, completed] = Array.from(yield* Fiber.join(taskEvents));
+      assert.equal(closed?.turnId, undefined);
+      assert.deepEqual(closed?.payload, {
+        taskId: RuntimeTaskId.make("old-agent"),
+        taskType: "local_agent",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        summary: "The task had no recorded end.",
+      });
+      assert.equal(completed?.turnId, turn.turnId);
+      assert.deepEqual(completed?.payload, {
+        taskId: RuntimeTaskId.make("current-shell"),
+        status: "completed",
+        durationMs: 1_582,
+        summary: "The task finished.",
+      });
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("keeps Claude task progress usage out of context window updates", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -5594,9 +5670,10 @@ describe("ClaudeAdapterLive", () => {
           signal: new AbortController().signal,
           suggestions: [
             {
-              type: "setMode",
-              mode: "default",
+              type: "addRules",
+              behavior: "allow",
               destination: "session",
+              rules: [{ toolName: "Bash", ruleContent: "pwd" }],
             },
           ],
           toolUseID: "tool-use-1",
@@ -5613,6 +5690,7 @@ describe("ClaudeAdapterLive", () => {
       if (requested.value.type !== "request.opened") {
         return;
       }
+      assert.isTrue(requested.value.payload.supportsSessionApproval);
       assert.deepEqual(requested.value.providerRefs, {
         providerItemId: ProviderItemId.make("tool-use-1"),
       });
@@ -5644,12 +5722,128 @@ describe("ClaudeAdapterLive", () => {
       });
 
       const permissionResult = yield* Effect.promise(() => permissionPromise);
-      assert.equal((permissionResult as PermissionResult).behavior, "allow");
+      assert.deepEqual(permissionResult, { behavior: "allow", updatedInput: { command: "pwd" } });
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
   });
+
+  const sessionRule = {
+    type: "addRules",
+    behavior: "allow",
+    destination: "session",
+    rules: [{ toolName: "Bash", ruleContent: "pwd" }],
+  } satisfies PermissionUpdate;
+
+  for (const testCase of [
+    { label: "a scoped session rule", suggestions: [sessionRule], allowed: true },
+    { label: "missing suggestions" },
+    { label: "empty suggestions", suggestions: [] },
+    { label: "SDK suppression", suggestions: [sessionRule], suppress: true },
+    { label: "an explicit ask rule", suggestions: [sessionRule], matchedAskRule: true },
+    { label: "an unchecked Auto request", suggestions: [sessionRule], autoModeUnchecked: true },
+    { label: "managed-only permission rules", suggestions: [sessionRule], managedRulesOnly: true },
+    {
+      label: "a scoped local rule limited to the session",
+      suggestions: [{ ...sessionRule, destination: "localSettings" }],
+      allowed: true,
+    },
+    {
+      label: "a durable project rule",
+      suggestions: [{ ...sessionRule, destination: "projectSettings" }],
+    },
+    {
+      label: "a mixed destination batch",
+      suggestions: [sessionRule, { ...sessionRule, destination: "userSettings" }],
+    },
+    {
+      label: "a mode change",
+      suggestions: [{ type: "setMode", mode: "bypassPermissions", destination: "session" }],
+    },
+    {
+      label: "a whole-tool rule",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Bash" }] }],
+    },
+    {
+      label: "a universal wildcard rule",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Bash", ruleContent: "*" }] }],
+    },
+    {
+      label: "a rule for a different tool",
+      suggestions: [{ ...sessionRule, rules: [{ toolName: "Write", ruleContent: "note.md" }] }],
+    },
+  ] satisfies ReadonlyArray<{
+    label: string;
+    suggestions?: PermissionUpdate[];
+    allowed?: boolean;
+    suppress?: boolean;
+    matchedAskRule?: boolean;
+    autoModeUnchecked?: boolean;
+    managedRulesOnly?: boolean;
+  }>) {
+    it.effect(`validates session approval for ${testCase.label}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "approval-required",
+        });
+        yield* Stream.take(adapter.streamEvents, 3).pipe(Stream.runDrain);
+
+        const input = { command: "pwd" };
+        const permissionPromise = harness.getLastCreateQueryInput()!.options.canUseTool!(
+          "Bash",
+          input,
+          {
+            signal: new AbortController().signal,
+            ...(testCase.suggestions ? { suggestions: testCase.suggestions } : {}),
+            ...(testCase.suppress ? { suppressAlwaysAllowRule: true } : {}),
+            ...(testCase.autoModeUnchecked ? { autoModeUnchecked: true as const } : {}),
+            ...(testCase.managedRulesOnly ? { managedRulesOnly: true } : {}),
+            ...(testCase.matchedAskRule
+              ? { matchedAskRule: { toolName: "Bash", source: "projectSettings" } }
+              : {}),
+            toolUseID: "tool-session-permission",
+            requestId: "native-session-permission",
+          },
+        );
+
+        const requested = yield* Stream.runHead(adapter.streamEvents);
+        if (requested._tag !== "Some" || requested.value.type !== "request.opened") {
+          assert.fail("Expected a human approval request");
+        }
+        assert.isDefined(requested.value.requestId);
+        const requestId = ApprovalRequestId.make(requested.value.requestId!);
+        assert.equal(requested.value.payload.supportsSessionApproval, testCase.allowed === true);
+        assert.notProperty(requested.value.payload.args, "suggestions");
+        assert.notProperty(requested.value.raw?.payload, "suggestions");
+
+        if (!testCase.allowed) {
+          const failure = yield* Effect.flip(
+            adapter.respondToRequest(session.threadId, requestId, "acceptForSession"),
+          );
+          assert.include(failure.message, "Session approval is unavailable for this request.");
+        }
+
+        const decision = testCase.allowed ? "acceptForSession" : "accept";
+        yield* adapter.respondToRequest(session.threadId, requestId, decision);
+        const resolved = yield* Stream.runHead(adapter.streamEvents);
+        if (resolved._tag !== "Some" || resolved.value.type !== "request.resolved") {
+          assert.fail("Expected the user decision");
+        }
+        assert.equal(resolved.value.requestId, requested.value.requestId);
+        assert.equal(resolved.value.payload.decision, decision);
+        assert.deepEqual(yield* Effect.promise(() => permissionPromise), {
+          behavior: "allow",
+          updatedInput: input,
+          ...(testCase.allowed ? { updatedPermissions: [sessionRule] } : {}),
+        });
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
 
   it.effect("honors rule-forced Claude approvals even in full-access mode", () => {
     const harness = makeHarness();
@@ -6852,6 +7046,278 @@ describe("ClaudeAdapterLive", () => {
       });
 
       assert.deepEqual(harness.query.setPermissionModeCalls, ["auto"]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect.each(["init", "status"] as const)(
+    "uses native %s permission mode on the next explicit turn",
+    (subtype) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+          interactionMode: "auto",
+        });
+        const firstTurn = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Inspect this.",
+          interactionMode: "auto",
+          attachments: [],
+        });
+        const turnCompleted = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        const sessionId = "sdk-session-native-permission-mode";
+        const nativeModeReport = {
+          type: "system",
+          session_id: sessionId,
+          uuid: "12345678-1234-4234-8234-123456789abc",
+          permissionMode: "default",
+        } as const;
+        harness.query.emit(
+          subtype === "status"
+            ? { ...nativeModeReport, subtype, status: null }
+            : {
+                ...nativeModeReport,
+                subtype,
+                apiKeySource: "none" as const,
+                claude_code_version: "2.1.346",
+                cwd: process.cwd(),
+                tools: [],
+                mcp_servers: [],
+                model: "claude-sonnet-5",
+                slash_commands: [],
+                output_style: "default",
+                skills: [],
+                plugins: [],
+              },
+        );
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: sessionId,
+          uuid: "result-native-permission-mode",
+          user_message_uuid: firstTurn.turnId,
+        } as unknown as SDKMessage);
+        yield* Fiber.join(turnCompleted);
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Continue in Auto.",
+          interactionMode: "auto",
+          attachments: [],
+        });
+        assert.deepEqual(harness.query.setPermissionModeCalls, ["auto"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect.each(["named receipt", "status before empty receipt"] as const)(
+    "keeps the applied permission mode and blocks a mismatched Claude prompt from $0",
+    (report) => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const firstTurn = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Inspect this.",
+          interactionMode: "default",
+          attachments: [],
+        });
+        const turnCompleted = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-permission-mode-mismatch",
+          uuid: "result-permission-mode-mismatch",
+          user_message_uuid: firstTurn.turnId,
+        } as unknown as SDKMessage);
+        yield* Fiber.join(turnCompleted);
+
+        const receipt = Promise.withResolvers<undefined>();
+        const requestStarted = Promise.withResolvers<void>();
+        harness.query.permissionModeReceipt = () => {
+          requestStarted.resolve();
+          return report === "named receipt" ? { mode: "bypassPermissions" } : receipt.promise;
+        };
+        const deniedFiber = yield* Effect.flip(
+          adapter.sendTurn({
+            threadId: session.threadId,
+            input: "Only make a plan.",
+            interactionMode: "plan",
+            attachments: [],
+          }),
+        ).pipe(Effect.forkChild);
+        yield* Effect.promise(() => requestStarted.promise);
+        if (report === "status before empty receipt") {
+          const overlappingSend = yield* Effect.flip(
+            adapter.sendTurn({
+              threadId: session.threadId,
+              input: "Concurrent send in the old mode.",
+              interactionMode: "default",
+            }),
+          );
+          assert.equal(overlappingSend._tag, "ProviderAdapterPermissionModeChangePendingError");
+          assert.deepEqual(harness.query.setPermissionModeCalls, ["plan"]);
+          assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
+          const modeReported = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.raw?.method === "claude/system/status",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          harness.query.emit({
+            type: "system",
+            subtype: "status",
+            session_id: "sdk-session-permission-mode-mismatch",
+            uuid: "12345678-1234-4234-8234-123456789abc",
+            permissionMode: "bypassPermissions",
+            status: null,
+          });
+          yield* Fiber.join(modeReported);
+          receipt.resolve(undefined);
+        }
+        const denied = yield* Fiber.join(deniedFiber);
+        assert.equal(denied._tag, "ProviderAdapterRequestError");
+        assert.include(denied.message, "bypassPermissions");
+        assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, undefined);
+
+        // An older host can acknowledge a successful change without a mode.
+        harness.query.permissionModeReceipt = () => undefined;
+        const retry = yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "Try the plan again.",
+          interactionMode: "plan",
+          attachments: [],
+        });
+        assert.deepEqual(harness.query.setPermissionModeCalls, ["plan", "plan"]);
+        const prompts = yield* Effect.promise(() =>
+          readPromptMessages(harness.getLastCreateQueryInput(), 2),
+        );
+        assert.deepEqual(
+          prompts.map((prompt) => String(prompt.uuid)),
+          [firstTurn.turnId, retry.turnId],
+        );
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect.each(["stop session", "interrupt turn"] as const)(
+    "honors %s while the unused Claude query is closing for a reopen",
+    (operation) => {
+      const query = new PendingReadClaudeQuery(true);
+      let creations = 0;
+      const layer = Layer.effect(
+        ClaudeAdapter,
+        makeClaudeAdapter(decodeClaudeSettings({}), {
+          createQuery: () => {
+            creations++;
+            return creations === 1 ? query : new FakeClaudeQuery();
+          },
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({ threadId: THREAD_ID, runtimeMode: "full-access" });
+        yield* Effect.promise(() => query.readStarted);
+        const change = yield* adapter
+          .sendTurn({ threadId: THREAD_ID, input: "Only plan.", interactionMode: "plan" })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.promise(() => query.closing.promise);
+        assert.equal(yield* adapter.hasSession(THREAD_ID), true);
+        const staleInterrupt = yield* adapter
+          .interruptTurn(THREAD_ID, TurnId.make("already-finished"))
+          .pipe(Effect.flip);
+        assert.equal(staleInterrupt._tag, "ProviderAdapterRequestError");
+        const stop = yield* (
+          operation === "stop session"
+            ? adapter.stopSession(THREAD_ID)
+            : adapter.interruptTurn(THREAD_ID)
+        ).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        query.releaseRetirement();
+        yield* Fiber.join(stop);
+        assert.equal((yield* Fiber.join(change))._tag, "ProviderAdapterSessionClosedError");
+        assert.equal(creations, 1);
+        assert.equal(query.closeCalls, 1);
+        assert.deepEqual(query.interruptCalls, []);
+        assert.equal(yield* adapter.hasSession(THREAD_ID), false);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("reopens an unused resumed Claude query read before the first Plan send", () => {
+    const replacementQuery = new FakeClaudeQuery();
+    const harness = makeHarness({ replacementQuery });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const resume = "550e8400-e29b-41d4-a716-446655440000";
+      const session = yield* adapter.startSession({
+        threadId: RESUME_THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { threadId: RESUME_THREAD_ID, resume, turnCount: 3 },
+      });
+      yield* adapter.readThread(session.threadId);
+      const first = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Only plan.",
+        interactionMode: "plan",
+      });
+      assert.equal(harness.query.closeCalls, 1);
+      assert.equal(harness.getLastCreateQueryInput()?.options.permissionMode, "plan");
+      assert.equal(harness.getLastCreateQueryInput()?.options.resume, resume);
+      assert.deepEqual(first.resumeCursor, session.resumeCursor);
+      assert.deepEqual(replacementQuery.setPermissionModeCalls, []);
+      const blocked = yield* Effect.flip(
+        adapter.steerTurn({
+          threadId: session.threadId,
+          expectedTurnId: first.turnId,
+          input: "Use Auto instead.",
+          interactionMode: "auto",
+        }),
+      );
+      assert.equal(blocked._tag, "ProviderAdapterPermissionModeChangePendingError");
+      yield* adapter.steerTurn({
+        threadId: session.threadId,
+        expectedTurnId: first.turnId,
+        input: "Include a test plan.",
+        interactionMode: "plan",
+      });
+      const prompts = yield* Effect.promise(() =>
+        readPromptMessages(harness.getLastCreateQueryInput(), 2),
+      );
+      assert.deepEqual(prompts[1]?.message.content, [
+        { type: "text", text: "Include a test plan." },
+      ]);
+      assert.deepEqual(replacementQuery.setPermissionModeCalls, []);
+      assert.deepEqual(replacementQuery.interruptCalls, []);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

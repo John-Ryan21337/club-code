@@ -480,6 +480,7 @@ export type ContentDeltaPayload = typeof ContentDeltaPayload.Type;
 const RequestOpenedPayload = Schema.Struct({
   requestType: CanonicalRequestType,
   detail: Schema.optional(TrimmedNonEmptyStringSchema),
+  supportsSessionApproval: Schema.optional(Schema.Boolean),
   args: Schema.optional(Schema.Unknown),
 });
 export type RequestOpenedPayload = typeof RequestOpenedPayload.Type;
@@ -537,6 +538,9 @@ export type TaskProgressPayload = typeof TaskProgressPayload.Type;
 const TaskCompletedPayload = Schema.Struct({
   taskId: RuntimeTaskId,
   status: Schema.Literals(["completed", "failed", "stopped"]),
+  reason: Schema.optional(Schema.Literal("unfinished_at_resume")),
+  taskType: Schema.optional(Schema.Literals(["local_agent", "local_workflow"])),
+  durationMs: Schema.optional(NonNegativeInt),
   summary: Schema.optional(TrimmedNonEmptyStringSchema),
   usage: Schema.optional(Schema.Unknown),
 });

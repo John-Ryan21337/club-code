@@ -4735,33 +4735,43 @@ describe("ProviderRuntimeIngestion", () => {
     expect(reopened.latestTurn?.state).toBe("running");
   });
 
-  it("maps canonical request events into approval activities with requestKind", async () => {
+  it.each([
+    { provider: "codex", expectedSessionApproval: true },
+    { provider: "opencode", expectedSessionApproval: true },
+    { provider: "claudeAgent", expectedSessionApproval: false },
+    { provider: "claudeAgent", supportsSessionApproval: false, expectedSessionApproval: false },
+    { provider: "claudeAgent", supportsSessionApproval: true, expectedSessionApproval: true },
+  ])("projects approval actions for $provider ($supportsSessionApproval)", async (testCase) => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";
+    const decision = testCase.expectedSessionApproval ? "acceptForSession" : "accept";
 
     harness.emit({
       type: "request.opened",
       eventId: asEventId("evt-request-opened"),
-      provider: ProviderDriverKind.make("codex"),
+      provider: ProviderDriverKind.make(testCase.provider),
       createdAt: now,
       threadId: asThreadId("thread-1"),
       requestId: ApprovalRequestId.make("req-open"),
       payload: {
         requestType: "command_execution_approval",
         detail: "pwd",
+        ...(testCase.supportsSessionApproval !== undefined
+          ? { supportsSessionApproval: testCase.supportsSessionApproval }
+          : {}),
       },
     });
 
     harness.emit({
       type: "request.resolved",
       eventId: asEventId("evt-request-resolved"),
-      provider: ProviderDriverKind.make("codex"),
+      provider: ProviderDriverKind.make(testCase.provider),
       createdAt: now,
       threadId: asThreadId("thread-1"),
       requestId: ApprovalRequestId.make("req-open"),
       payload: {
         requestType: "command_execution_approval",
-        decision: "accept",
+        decision,
       },
     });
 
@@ -4789,6 +4799,7 @@ describe("ProviderRuntimeIngestion", () => {
         : undefined;
     expect(requestedPayload?.requestKind).toBe("command");
     expect(requestedPayload?.requestType).toBe("command_execution_approval");
+    expect(requestedPayload?.supportsSessionApproval).toBe(testCase.expectedSessionApproval);
 
     const resolved = thread?.activities.find(
       (activity: ProviderRuntimeTestActivity) => activity.id === "evt-request-resolved",
@@ -4799,6 +4810,7 @@ describe("ProviderRuntimeIngestion", () => {
         : undefined;
     expect(resolvedPayload?.requestKind).toBe("command");
     expect(resolvedPayload?.requestType).toBe("command_execution_approval");
+    expect(resolvedPayload?.decision).toBe(decision);
   });
 
   it("maps runtime.error into errored session state", async () => {
@@ -5700,6 +5712,45 @@ describe("ProviderRuntimeIngestion", () => {
         (entry: ProviderRuntimeTestProposedPlan) => entry.id === "plan:thread-1:turn:turn-task-1",
       )?.planMarkdown,
     ).toBe("# Plan title");
+  });
+
+  it("records tasks closed at Claude resume as session work-log entries", async () => {
+    const harness = await createHarness();
+    const eventId = asEventId("evt-resume-task-closed");
+    harness.emit({
+      type: "task.completed",
+      eventId,
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:00.000Z",
+      threadId: asThreadId("thread-1"),
+      payload: {
+        taskId: "old-workflow",
+        taskType: "local_workflow",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        summary: "The workflow had no recorded end.",
+      },
+    });
+    const thread = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some((activity: ProviderRuntimeTestActivity) => activity.id === eventId),
+    );
+    const activity = thread.activities.find(
+      (activity: ProviderRuntimeTestActivity) => activity.id === eventId,
+    );
+    expect(activity).toMatchObject({
+      kind: "task.completed",
+      tone: "info",
+      summary: "Task closed during session resume",
+      turnId: null,
+      payload: {
+        taskId: "old-workflow",
+        taskType: "local_workflow",
+        reason: "unfinished_at_resume",
+        status: "failed",
+        detail: "The workflow had no recorded end.",
+      },
+    });
+    expect(activity?.payload).not.toHaveProperty("observed");
   });
 
   it("projects provider hook lifecycle into bounded work-log activities", async () => {

@@ -2,7 +2,7 @@ import {
   type ChatAttachment,
   CommandId,
   EventId,
-  type ManualFollowUpId,
+  ManualFollowUpId,
   MessageId,
   type ModelSelection,
   type OrchestrationMessage,
@@ -28,6 +28,7 @@ import {
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -43,7 +44,11 @@ import {
   resolveThreadWorkspaceDirectories,
 } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
-import { ProviderAdapterProcessError, ProviderAdapterRequestError } from "../../provider/Errors.ts";
+import {
+  ProviderAdapterPermissionModeChangePendingError,
+  ProviderAdapterProcessError,
+  ProviderAdapterRequestError,
+} from "../../provider/Errors.ts";
 import type { ProviderServiceError } from "../../provider/Errors.ts";
 import { hasLiveProviderRuntimeOwner } from "../../provider/providerRuntimeOwnerEvidence.ts";
 import {
@@ -75,6 +80,9 @@ import {
 } from "../../systemPromptFile.ts";
 const isProviderAdapterRequestError = Schema.is(ProviderAdapterRequestError);
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
+const isClaudePermissionModeChangePendingError = Schema.is(
+  ProviderAdapterPermissionModeChangePendingError,
+);
 const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const RAW_PROVIDER_PROCESS_FAILURE_PATTERN =
   /\b(?:ProviderAdapterProcessError|Provider adapter process error|process exited with code|Claude Code process exited|Codex CLI .*failed to run)\b/i;
@@ -395,6 +403,15 @@ function isUnsupportedLiveSteerFailure(cause: Cause.Cause<unknown>): boolean {
   return detail.includes("does not support live steering");
 }
 
+function isClaudePermissionModeChangePending(cause: Cause.Cause<unknown>): boolean {
+  const error = cause.reasons.find(Cause.isFailReason)?.error;
+  return (
+    isClaudePermissionModeChangePendingError(error) ||
+    (isProviderAdapterRequestError(error) &&
+      error.remoteErrorTag === "ProviderAdapterPermissionModeChangePendingError")
+  );
+}
+
 function isCodexNoActiveTurnToSteerFailure(cause: Cause.Cause<unknown>): boolean {
   const providerError = findProviderAdapterRequestError(cause);
   const detail = `${providerError?.detail ?? ""}\n${Cause.pretty(cause)}`.toLowerCase();
@@ -510,6 +527,7 @@ const make = Effect.gen(function* () {
     );
 
   const threadModelSelections = new Map<string, ModelSelection>();
+  const claudeActiveSendAdmissions = new Map<ThreadId, Deferred.Deferred<void>>();
   const codexContextSessionKeys = new Map<string, string>();
 
   const transitionManualFollowUpHandoff = Effect.fnUntraced(function* (input: {
@@ -2278,6 +2296,86 @@ const make = Effect.gen(function* () {
       runtimeActiveSession !== undefined &&
       runtimeActiveSession.providerInstanceId !== undefined &&
       runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId;
+
+    const deferClaudePermissionModeChange = (blockingTurnId: TurnId | undefined) =>
+      Effect.gen(function* () {
+        if (event.payload.manualFollowUpId !== undefined) {
+          yield* releaseManualFollowUp();
+          return;
+        }
+        if (event.payload.dispatchSource === "auto-nudge") {
+          yield* appendProviderFailureActivity({
+            threadId: event.payload.threadId,
+            kind: "provider.turn.start.failed",
+            summary: "Claude Auto Nudge could not start",
+            detail: "The active turn requires a different Claude permission mode.",
+            turnId: blockingTurnId ?? null,
+            createdAt: event.payload.createdAt,
+          });
+          return;
+        }
+        yield* orchestrationEngine.dispatch({
+          type: "thread.manual-follow-up.defer",
+          commandId: CommandId.make(`provider:defer-claude:${event.eventId}`),
+          threadId: event.payload.threadId,
+          followUpId: ManualFollowUpId.make(event.payload.messageId),
+          messageId: event.payload.messageId,
+          dispatch: {
+            modelSelection: desiredModelSelection,
+            titleSeed: event.payload.titleSeed ?? thread.title,
+            runtimeMode: event.payload.runtimeMode,
+            interactionMode: event.payload.interactionMode,
+            ...(event.payload.sourceProposedPlan !== undefined
+              ? { sourceProposedPlan: event.payload.sourceProposedPlan }
+              : {}),
+          },
+          createdAt: event.payload.createdAt,
+        });
+      }).pipe(
+        Effect.catchCause((cause) =>
+          appendProviderFailureActivity({
+            threadId: event.payload.threadId,
+            kind: "provider.turn.start.failed",
+            summary: "Claude follow-up could not be queued",
+            detail: formatFailureDetail(cause),
+            turnId: blockingTurnId ?? null,
+            createdAt: event.payload.createdAt,
+            messageId: event.payload.messageId,
+          }).pipe(Effect.asVoid),
+        ),
+      );
+
+    const forkClaudeActiveSend = <A, E, R>(action: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const threadId = event.payload.threadId;
+        const previous = claudeActiveSendAdmissions.get(threadId);
+        const completed = yield* Deferred.make<void>();
+        claudeActiveSendAdmissions.set(threadId, completed);
+        const ordered =
+          previous === undefined ? action : Deferred.await(previous).pipe(Effect.andThen(action));
+        yield* ordered.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (claudeActiveSendAdmissions.get(threadId) === completed) {
+                claudeActiveSendAdmissions.delete(threadId);
+              }
+            }).pipe(Effect.andThen(Deferred.succeed(completed, undefined))),
+          ),
+          Effect.forkScoped,
+        );
+      });
+
+    const priorTurnId = event.payload.priorActiveTurnId;
+    if (
+      priorTurnId !== undefined &&
+      (!runtimeActiveSessionOwnsDesiredProvider ||
+        runtimeActiveSession?.status !== "running" ||
+        runtimeActiveSession.activeTurnId !== priorTurnId)
+    ) {
+      yield* forkClaudeActiveSend(deferClaudePermissionModeChange(priorTurnId));
+      return;
+    }
+
     if (
       runtimeActiveSession?.status === "running" &&
       runtimeActiveSession.activeTurnId !== undefined &&
@@ -2411,80 +2509,108 @@ const make = Effect.gen(function* () {
           ),
         );
 
-      yield* appendProviderDiagnosticActivity({
-        threadId: event.payload.threadId,
-        kind: "runtime.warning",
-        summary: "Turn start routed to active steer",
-        detail:
-          "Provider runtime still had an active turn while the projection accepted a new turn start. Club Code routed this message through the active turn's steering path instead of starting a second Codex turn, matching upstream Codex CLI/TUI pending-input behavior.",
-        turnId: activeTurnId,
-        createdAt: event.payload.createdAt,
-        payload: {
-          provider: runtimeActiveSession.provider,
-          providerInstanceId: runtimeActiveSession.providerInstanceId,
-          recovery: "turn-start-routed-to-active-steer",
-          messageId: event.payload.messageId,
-          activeTurnId,
-        },
-      });
-
-      yield* providerService
-        .steerTurn({
+      const steerActiveTurn = Effect.suspend(() =>
+        providerService.steerTurn({
           threadId: event.payload.threadId,
           expectedTurnId: activeTurnId,
+          ...(runtimeActiveSession.provider === "claudeAgent"
+            ? {
+                interactionMode: event.payload.interactionMode,
+                runtimeMode: event.payload.runtimeMode,
+              }
+            : {}),
           ...(normalizedInput ? { input: normalizedInput } : {}),
           ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
-        })
-        .pipe(
-          Effect.tap(() => acceptManualFollowUp()),
-          Effect.tap((turn) =>
-            Effect.gen(function* () {
-              const updatedAt = DateTime.formatIso(yield* DateTime.now);
-              yield* setThreadSession({
+        }),
+      ).pipe(
+        Effect.tap(() => acceptManualFollowUp()),
+        Effect.tap((turn) =>
+          Effect.gen(function* () {
+            const updatedAt = DateTime.formatIso(yield* DateTime.now);
+            yield* setThreadSession({
+              threadId: event.payload.threadId,
+              session: {
                 threadId: event.payload.threadId,
-                session: {
-                  threadId: event.payload.threadId,
-                  status: "running",
-                  providerName: runtimeActiveSession.provider,
-                  providerInstanceId: runtimeActiveSession.providerInstanceId,
-                  runtimeMode: runtimeActiveSession.runtimeMode ?? thread.runtimeMode,
-                  activeTurnId: turn.turnId,
-                  lastError: null,
-                  updatedAt,
-                },
-                createdAt: updatedAt,
-              });
-            }),
-          ),
-          Effect.catchCause((cause) => {
-            if (isCodexNoActiveTurnToSteerFailure(cause)) {
-              return recoverNoActiveTurnSteerAsStart(cause);
-            }
-            const codexNonSteerableTurnKind = detectCodexNonSteerableTurnKind(cause);
-            const unsupportedLiveSteer = isUnsupportedLiveSteerFailure(cause);
-            const retryableFollowUp =
-              codexNonSteerableTurnKind !== undefined || unsupportedLiveSteer;
-            if (retryableFollowUp) {
-              return appendProviderFailureActivity({
-                threadId: event.payload.threadId,
-                kind: "provider.turn.steer.failed",
-                summary: "Provider steer queued",
-                detail:
-                  codexNonSteerableTurnKind !== undefined
-                    ? codexNonSteerableDetail(codexNonSteerableTurnKind)
-                    : retryableFollowUpDetail(),
-                turnId: activeTurnId,
-                createdAt: event.payload.createdAt,
+                status: "running",
+                providerName: runtimeActiveSession.provider,
+                providerInstanceId: runtimeActiveSession.providerInstanceId,
+                runtimeMode: runtimeActiveSession.runtimeMode ?? thread.runtimeMode,
+                activeTurnId: turn.turnId,
+                lastError: null,
+                updatedAt,
+              },
+              createdAt: updatedAt,
+            });
+            yield* appendProviderDiagnosticActivity({
+              threadId: event.payload.threadId,
+              kind: "runtime.warning",
+              summary: "Turn start routed to active steer",
+              detail: "The provider accepted the message as input to its active turn.",
+              turnId: activeTurnId,
+              createdAt: event.payload.createdAt,
+              payload: {
+                provider: runtimeActiveSession.provider,
+                providerInstanceId: runtimeActiveSession.providerInstanceId,
+                recovery: "turn-start-routed-to-active-steer",
                 messageId: event.payload.messageId,
-                retryableFollowUp: true,
-                retryAfter: "active-turn",
-                ...(codexNonSteerableTurnKind !== undefined ? { codexNonSteerableTurnKind } : {}),
-              }).pipe(Effect.ensuring(releaseManualFollowUp()));
-            }
-            return recoverTurnStartFailure(cause);
+                activeTurnId,
+              },
+            });
           }),
-          Effect.forkScoped,
+        ),
+        Effect.catchCause((cause) => {
+          if (isClaudePermissionModeChangePending(cause)) {
+            return deferClaudePermissionModeChange(activeTurnId);
+          }
+          if (isCodexNoActiveTurnToSteerFailure(cause)) {
+            return runtimeActiveSession.provider === "claudeAgent"
+              ? deferClaudePermissionModeChange(activeTurnId)
+              : recoverNoActiveTurnSteerAsStart(cause);
+          }
+          const codexNonSteerableTurnKind = detectCodexNonSteerableTurnKind(cause);
+          const unsupportedLiveSteer = isUnsupportedLiveSteerFailure(cause);
+          const retryableFollowUp = codexNonSteerableTurnKind !== undefined || unsupportedLiveSteer;
+          if (retryableFollowUp) {
+            return appendProviderFailureActivity({
+              threadId: event.payload.threadId,
+              kind: "provider.turn.steer.failed",
+              summary: "Provider steer queued",
+              detail:
+                codexNonSteerableTurnKind !== undefined
+                  ? codexNonSteerableDetail(codexNonSteerableTurnKind)
+                  : retryableFollowUpDetail(),
+              turnId: activeTurnId,
+              createdAt: event.payload.createdAt,
+              messageId: event.payload.messageId,
+              retryableFollowUp: true,
+              retryAfter: "active-turn",
+              ...(codexNonSteerableTurnKind !== undefined ? { codexNonSteerableTurnKind } : {}),
+            }).pipe(Effect.ensuring(releaseManualFollowUp()));
+          }
+          return recoverTurnStartFailure(cause);
+        }),
+      );
+      if (runtimeActiveSession.provider === "claudeAgent") {
+        yield* forkClaudeActiveSend(
+          Effect.gen(function* () {
+            const currentThread = yield* resolveThread(event.payload.threadId);
+            if (
+              !currentThread ||
+              currentThread.deletedAt !== null ||
+              currentThread.session?.status === "stopped" ||
+              currentThread.session?.status === "interrupted" ||
+              currentThread.manualFollowUps.some(
+                (item) => item.id !== event.payload.manualFollowUpId,
+              )
+            ) {
+              return yield* deferClaudePermissionModeChange(activeTurnId);
+            }
+            return yield* steerActiveTurn;
+          }).pipe(Effect.catchCause(recoverTurnStartFailure)),
         );
+      } else {
+        yield* steerActiveTurn.pipe(Effect.forkScoped);
+      }
       return;
     }
 
@@ -2601,6 +2727,9 @@ const make = Effect.gen(function* () {
         }),
       ),
       Effect.catchCause((cause) => {
+        if (isClaudePermissionModeChangePending(cause)) {
+          return deferClaudePermissionModeChange(undefined);
+        }
         const activeTurnId = detectCodexActiveTurnRunningStartFailure(cause);
         return activeTurnId !== undefined
           ? recoverActiveCodexStartAsSteer(activeTurnId, cause)
@@ -2645,6 +2774,16 @@ const make = Effect.gen(function* () {
       projectedTurnId !== undefined &&
       runtimeActiveTurnId !== projectedTurnId
     ) {
+      if (runtimeSession?.provider === "claudeAgent") {
+        return yield* appendProviderFailureActivity({
+          threadId: event.payload.threadId,
+          kind: "provider.turn.interrupt.failed",
+          summary: "Claude turn interrupt expired",
+          detail: "Claude no longer owns the requested turn.",
+          turnId: projectedTurnId,
+          createdAt: event.payload.createdAt,
+        });
+      }
       const observedAt = DateTime.formatIso(yield* DateTime.now);
       yield* appendProviderDiagnosticActivity({
         threadId: event.payload.threadId,

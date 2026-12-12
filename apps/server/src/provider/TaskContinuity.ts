@@ -1,3 +1,5 @@
+import type { ProviderDriverKind } from "@cafecode/contracts";
+
 const TASK_CONTINUITY_GUIDANCE = `<club-code-task-continuity>
 Keep the current unfinished task and accepted additions in scope when a new message arrives.
 Treat additions and corrections as updates, not as replacement tasks.
@@ -13,7 +15,23 @@ If delegation is unavailable or not permitted, retain the addition and complete 
 Keep all existing tool, approval, and sandbox restrictions. Do not restart or interrupt active work merely to handle a message.
 </club-code-task-continuity>`;
 
+const CLAUDE_PERMISSION_GUIDANCE = `<club-code-permissions>
+If the user has authorized the operation for the current task, use Claude's normal tool permission flow.
+Do not ask for the same authorization again in chat.
+A one-time tool approval applies only to that call.
+Respect native permission prompts, denials, and sandbox restrictions.
+If the message steers an active turn, continue within that turn's current permission mode.
+Ask the user when the scope changes or a new decision is needed.
+</club-code-permissions>`;
+
 /** Append guidance only after the original user request has passed validation. */
-export function withTaskContinuityGuidance(input: string | undefined): string {
-  return input === undefined ? TASK_CONTINUITY_GUIDANCE : `${input}\n\n${TASK_CONTINUITY_GUIDANCE}`;
+export function withTaskContinuityGuidance(
+  input: string | undefined,
+  provider?: ProviderDriverKind,
+): string {
+  const guidance =
+    provider === "claudeAgent"
+      ? `${TASK_CONTINUITY_GUIDANCE}\n\n${CLAUDE_PERMISSION_GUIDANCE}`
+      : TASK_CONTINUITY_GUIDANCE;
+  return input === undefined ? guidance : `${input}\n\n${guidance}`;
 }

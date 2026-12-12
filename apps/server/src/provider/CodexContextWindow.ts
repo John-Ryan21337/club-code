@@ -1,12 +1,13 @@
 import type { ModelSelection, ProviderOptionDescriptor } from "@cafecode/contracts";
 
-// Exact input-context capacities from the pinned Codex 0.169.1 model catalog.
-// These are configurable budgets, not larger capacities for unknown/local models.
-const CAPACITIES: Readonly<Record<string, readonly [number, number]>> = {
+// Context capacities from the pinned Codex 0.177.3 model catalogs.
+// Keep the previously selectable 272K budget for GPT-6.1 Sol.
+const CAPACITIES: Readonly<Record<string, readonly number[]>> = {
+  "gpt-6.3-astra": [272_000, 872_000],
   "gpt-6.2-sol": [500_000, 872_000],
   "gpt-6.2-astra": [272_000, 872_000],
   "gpt-6-astra": [272_000, 872_000],
-  "gpt-6.1-sol": [272_000, 872_000],
+  "gpt-6.1-sol": [272_000, 500_000, 872_000],
   "gpt-6.1-terra": [500_000, 872_000],
   "gpt-6-sol": [272_000, 872_000],
   "gpt-6-luna": [272_000, 872_000],
@@ -18,8 +19,14 @@ const CAPACITIES: Readonly<Record<string, readonly [number, number]>> = {
   "gpt-5.5": [272_000, 272_000],
 };
 
+export function codexHostedModelSlug(model: string): string {
+  // Bedrock's bundled catalog may use the base id or a known routed id.
+  return model.replace(/^(?:(?:global|us)\.)?openai\.(?=gpt-)/, "");
+}
+
 export function codexContextWindowDescriptor(model: string): ProviderOptionDescriptor | undefined {
-  const capacity = Object.hasOwn(CAPACITIES, model) ? CAPACITIES[model] : undefined;
+  const slug = codexHostedModelSlug(model);
+  const capacity = Object.hasOwn(CAPACITIES, slug) ? CAPACITIES[slug] : undefined;
   if (!capacity) return undefined;
   return {
     id: "contextWindow",
