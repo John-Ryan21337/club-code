@@ -154,6 +154,13 @@ const HANDLED_TURN_START_KEY_TTL = Duration.minutes(30);
 // genuinely lost turn projected as running until the next restart.
 const STARTUP_REPAIR_RETRY_DELAY = Duration.seconds(15);
 const STARTUP_REPAIR_RETRY_LIMIT = 4;
+const REJECTED_PAID_TURN_RETRY_DELAYS = [
+  Duration.millis(250),
+  Duration.seconds(1),
+  Duration.seconds(4),
+  Duration.seconds(15),
+  Duration.seconds(30),
+];
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const DEFAULT_THREAD_TITLE = "New thread";
 const RESTART_RECOVERY_COMMAND_PREFIX = "server:restart-recovery:";
@@ -750,15 +757,18 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly session: OrchestrationSession;
     readonly createdAt: string;
-    readonly expectedPendingMessageId?: MessageId;
+    readonly expectedPendingTurnStart?: {
+      readonly messageId: MessageId;
+      readonly requestedAt: string;
+    };
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       session: input.session,
-      ...(input.expectedPendingMessageId !== undefined
-        ? { expectedPendingMessageId: input.expectedPendingMessageId }
+      ...(input.expectedPendingTurnStart !== undefined
+        ? { expectedPendingTurnStart: input.expectedPendingTurnStart }
         : {}),
       createdAt: input.createdAt,
     });
@@ -810,6 +820,37 @@ const make = Effect.gen(function* () {
       method: "thread.turn.start",
       detail: PAID_API_MANUAL_SEND_DETAIL,
     });
+
+  const settleRejectedPaidTurnStart = (
+    event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
+    resolution: ProviderSessionResolution,
+  ) =>
+    Effect.gen(function* () {
+      const { threadId, messageId, createdAt } = event.payload;
+      const pendingSession = (yield* resolveThread(threadId))?.session;
+      if (pendingSession?.status !== "starting" || pendingSession.activeTurnId !== null) {
+        return true;
+      }
+      if (!resolution.inventoryAvailable) {
+        return false;
+      }
+      if (resolution.session?.status === "running" || resolution.session?.status === "connecting") {
+        return true;
+      }
+      const settledAt = DateTime.formatIso(yield* DateTime.now);
+      yield* setThreadSession({
+        threadId,
+        expectedPendingTurnStart: { messageId, requestedAt: createdAt },
+        session: {
+          ...pendingSession,
+          status: "ready",
+          updatedAt: pendingSession.updatedAt > settledAt ? pendingSession.updatedAt : settledAt,
+          lastError: PAID_API_MANUAL_SEND_DETAIL,
+        },
+        createdAt: settledAt,
+      }).pipe(Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.void));
+      return true;
+    }).pipe(Effect.catch(() => Effect.succeed(false)));
 
   // A backend that restarts while the daemon is briefly busy (journal replay,
   // a large resume) must not lose its one chance to repair stale projections.
@@ -2408,24 +2449,16 @@ const make = Effect.gen(function* () {
         (runtimeActiveSession?.provider === GROK_API_DRIVER_KIND &&
           runtimeActiveSession.providerInstanceId === desiredInstanceId))
     ) {
-      const pendingSession = (yield* resolveThread(event.payload.threadId))?.session;
-      if (
-        providerSessionResolution.inventoryAvailable &&
-        runtimeActiveSession?.status !== "running" &&
-        runtimeActiveSession?.status !== "connecting" &&
-        pendingSession?.status === "starting" &&
-        pendingSession.activeTurnId === null
-      ) {
-        yield* setThreadSession({
-          threadId: event.payload.threadId,
-          expectedPendingMessageId: event.payload.messageId,
-          session: {
-            ...pendingSession,
-            status: "ready",
-            lastError: PAID_API_MANUAL_SEND_DETAIL,
-          },
-          createdAt: event.payload.createdAt,
-        }).pipe(Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.void));
+      if (!(yield* settleRejectedPaidTurnStart(event, providerSessionResolution))) {
+        yield* Effect.gen(function* () {
+          for (const delay of REJECTED_PAID_TURN_RETRY_DELAYS) {
+            yield* Effect.sleep(delay);
+            const resolution = yield* resolveProviderSessionForThread(event.payload.threadId);
+            if (yield* settleRejectedPaidTurnStart(event, resolution)) {
+              return;
+            }
+          }
+        }).pipe(Effect.forkScoped);
       }
       yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,

@@ -2013,11 +2013,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       if (
-        command.expectedPendingMessageId !== undefined &&
-        (thread.session?.status !== "starting" ||
-          thread.session.activeTurnId !== null ||
-          thread.messages.findLast((message) => message.role === "user")?.id !==
-            command.expectedPendingMessageId)
+        command.expectedPendingTurnStart !== undefined &&
+        (thread.session?.status !== "starting" || thread.session.activeTurnId !== null)
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,

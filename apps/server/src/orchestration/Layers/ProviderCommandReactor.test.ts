@@ -1444,93 +1444,136 @@ describe("ProviderCommandReactor", () => {
     ).toBe(false);
   });
 
-  it("rejects Auto Nudge for a custom Grok instance before opening a session", async () => {
-    const instanceId = ProviderInstanceId.make("paid_workspace");
-    const modelSelection = { instanceId, model: "grok-fixture" };
-    const harness = await createHarness({
-      providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
-      threadModelSelection: modelSelection,
-    });
-    const threadId = ThreadId.make("thread-1");
-    const completedTurnId = asTurnId("paid-auto-nudge-completed-turn");
-    const createdAt = "2026-01-01T00:00:01.000Z";
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.auto-nudge.configure",
-        commandId: CommandId.make("paid-auto-nudge-configure"),
-        threadId,
-        expectedAuthorityRevision: 0,
-        mode: "steady-progress",
-        prompt: "Continue",
-        backgroundContinuation: false,
-        maxRounds: 1,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.diff.complete",
-        commandId: CommandId.make("paid-auto-nudge-checkpoint"),
-        threadId,
-        turnId: completedTurnId,
-        completedAt: createdAt,
-        checkpointRef: CheckpointRef.make("refs/cafe/test"),
-        status: "ready",
-        files: [],
-        checkpointTurnCount: 1,
-        createdAt,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.auto-nudge.dispatch",
-        commandId: CommandId.make("paid-auto-nudge"),
-        threadId,
-        expectedAuthorityRevision: 1,
-        completedTurnId,
-        messageId: asMessageId("paid-auto-nudge"),
-        dispatchSource: "foreground",
-        createdAt,
-      }),
-    );
-    await waitFor(async () => {
-      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
-      return (
-        thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed") ===
-        true
+  it.each(["available", "reconnecting", "running successor"] as const)(
+    "rejects Auto Nudge for a custom Grok instance with %s inventory",
+    async (inventory) => {
+      const instanceId = ProviderInstanceId.make("paid_workspace");
+      const modelSelection = { instanceId, model: "grok-fixture" };
+      const listSessionsInventory = vi.fn<ProviderServiceShape["listSessionsInventory"]>(() =>
+        Effect.succeed({ available: true, sessions: [] }),
       );
-    });
-    expect(harness.startSession).not.toHaveBeenCalled();
-    expect(harness.sendTurn).not.toHaveBeenCalled();
-    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
-    expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
+      const harness = await createHarness({
+        providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
+        threadModelSelection: modelSelection,
+        listSessionsInventory,
+      });
+      const threadId = ThreadId.make("thread-1");
+      const completedTurnId = asTurnId("paid-auto-nudge-completed-turn");
+      const createdAt = "2026-01-01T00:00:01.000Z";
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.auto-nudge.configure",
+          commandId: CommandId.make("paid-auto-nudge-configure"),
+          threadId,
+          expectedAuthorityRevision: 0,
+          mode: "steady-progress",
+          prompt: "Continue",
+          backgroundContinuation: false,
+          maxRounds: 1,
+          createdAt,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("paid-auto-nudge-checkpoint"),
+          threadId,
+          turnId: completedTurnId,
+          completedAt: createdAt,
+          checkpointRef: CheckpointRef.make("refs/cafe/test"),
+          status: "ready",
+          files: [],
+          checkpointTurnCount: 1,
+          createdAt,
+        }),
+      );
+      listSessionsInventory.mockClear();
+      if (inventory !== "available") {
+        listSessionsInventory.mockImplementationOnce(() =>
+          Effect.succeed({ available: false, sessions: [] }),
+        );
+      }
+      if (inventory === "running successor") {
+        listSessionsInventory.mockImplementationOnce(() =>
+          Effect.succeed({
+            available: true,
+            sessions: [
+              {
+                threadId,
+                provider: GROK_API_DRIVER_KIND,
+                providerInstanceId: instanceId,
+                runtimeMode: "approval-required",
+                status: "running",
+                activeTurnId: asTurnId("successor-turn"),
+                createdAt,
+                updatedAt: createdAt,
+              },
+            ],
+          }),
+        );
+      }
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.auto-nudge.dispatch",
+          commandId: CommandId.make("paid-auto-nudge"),
+          threadId,
+          expectedAuthorityRevision: 1,
+          completedTurnId,
+          messageId: asMessageId("paid-auto-nudge"),
+          dispatchSource: "foreground",
+          createdAt,
+        }),
+      );
+      await waitFor(async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        return (
+          thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed") ===
+          true
+        );
+      });
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      if (inventory !== "available") {
+        await waitFor(() => listSessionsInventory.mock.calls.length >= 2);
+      }
+      if (inventory === "running successor") {
+        await waitForEventLoopTurn();
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        expect(thread?.session).toMatchObject({ status: "starting", activeTurnId: null });
+        return;
+      }
+      await waitFor(async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        return thread?.session?.status === "ready" && thread.session.activeTurnId === null;
+      });
 
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.make("paid-manual-after-rejected-nudge"),
-        threadId,
-        message: {
-          messageId: asMessageId("paid-manual-after-rejected-nudge"),
-          role: "user",
-          text: "Send manually",
-          attachments: [],
-        },
-        modelSelection,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        createdAt: "2026-01-01T00:00:02.000Z",
-      }),
-    );
-    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
-    expect(harness.sendTurn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        threadId,
-        input: "Send manually",
-        paidApiManualSendInstanceId: instanceId,
-      }),
-    );
-  });
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("paid-manual-after-rejected-nudge"),
+          threadId,
+          message: {
+            messageId: asMessageId("paid-manual-after-rejected-nudge"),
+            role: "user",
+            text: "Send manually",
+            attachments: [],
+          },
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: "2026-01-01T00:00:02.000Z",
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      expect(harness.sendTurn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          threadId,
+          input: "Send manually",
+          paidApiManualSendInstanceId: instanceId,
+        }),
+      );
+    },
+  );
 
   it.each(["restart-recovery", "startup-post-terminal-stale-steer", "manual without selection"])(
     "blocks an admitted %s command before opening a Grok session",
@@ -1538,10 +1581,35 @@ describe("ProviderCommandReactor", () => {
       const instanceId = ProviderInstanceId.make("paid_workspace");
       const modelSelection = { instanceId, model: "grok-fixture" };
       const harness = await createHarness({
+        startReactor: false,
         providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
         threadModelSelection: modelSelection,
       });
       const threadId = ThreadId.make("thread-1");
+      const recoveredMessageId = asMessageId("paid-recovery-message");
+      if (source === "startup-post-terminal-stale-steer") {
+        const messages = [
+          { messageId: recoveredMessageId, text: "Continue" },
+          { messageId: asMessageId("newer-user-message"), text: "Newer message" },
+        ];
+        for (const [index, message] of messages.entries()) {
+          const createdAt = `2026-01-01T00:00:00.00${index}Z`;
+          await Effect.runPromise(
+            harness.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make(`existing-message-${index}`),
+              threadId,
+              message: { ...message, role: "user", attachments: [] },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              modelSelection,
+              createdAt,
+            }),
+          );
+          await harness.markThreadReady(threadId, createdAt);
+        }
+      }
+      await harness.startReactor();
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.turn.start",
@@ -1552,7 +1620,7 @@ describe("ProviderCommandReactor", () => {
           ),
           threadId,
           message: {
-            messageId: asMessageId("paid-recovery-message"),
+            messageId: recoveredMessageId,
             role: "user",
             text: "Continue",
             attachments: [],
@@ -1572,6 +1640,8 @@ describe("ProviderCommandReactor", () => {
       });
       expect(harness.startSession).not.toHaveBeenCalled();
       expect(harness.sendTurn).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+      expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
     },
   );
 
