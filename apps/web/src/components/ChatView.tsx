@@ -5,7 +5,7 @@ import {
   GROK_API_DRIVER_KIND,
   type EnvironmentId,
   type DesktopRendererDebugSnapshot,
-  type CommandId,
+  CommandId,
   type ManualFollowUpActivationMode,
   type ManualFollowUpId,
   MessageId,
@@ -5887,7 +5887,7 @@ export default function ChatView(props: ChatViewProps) {
         commandId: newCommandId(),
         threadId: targetThread.id,
         followUpId: item.id,
-        dismissActivationCommandId: activationCommandId,
+        dismissActivationCommandId: CommandId.make(activationCommandId),
         createdAt: new Date().toISOString(),
       });
       removeFollowUpQueueItem(targetThread.environmentId, targetThread.id, item.id, true);

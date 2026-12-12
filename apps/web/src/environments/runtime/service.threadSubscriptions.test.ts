@@ -391,6 +391,7 @@ describe("retainThreadDetailSubscription", () => {
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenLastCalledWith({ threadId }, expect.any(Function), {
       retryNonTransportErrors: true,
+      onStreamEnd: expect.any(Function),
     });
 
     releaseFirst();
