@@ -1,4 +1,9 @@
-import { GetThreadAgentConversationsResult, ProjectId, ThreadId } from "@cafecode/contracts";
+import {
+  AGENT_CONVERSATION_ENTRY_LIMIT,
+  GetThreadAgentConversationsResult,
+  ProjectId,
+  ThreadId,
+} from "@cafecode/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -92,6 +97,11 @@ it.layer(SqlitePersistenceMemory)("Thread agent conversations", (it) => {
         taskId: "claude-child",
         detail: "Checking data",
       });
+      const clippedPrefix = "a".repeat(AGENT_CONVERSATION_ENTRY_LIMIT - 2);
+      yield* activity("agent-long-progress", "task.progress", {
+        taskId: "claude-child",
+        detail: clippedPrefix + "\u{1F680} More data",
+      });
       yield* activity("unrelated-progress", "task.progress", {
         taskId: "claude-shell",
         detail: "Shell output",
@@ -152,9 +162,15 @@ it.layer(SqlitePersistenceMemory)("Thread agent conversations", (it) => {
       assert.strictEqual(claudeChild.kind, "detail");
       if (claudeChild.kind !== "detail") return;
       assert.deepStrictEqual(
-        claudeChild.entries.map((entry) => entry.text),
+        claudeChild.entries.slice(0, 2).map((entry) => entry.text),
         ["Review completed", "Checking data"],
       );
+      assert.strictEqual(claudeChild.entries.length, 3);
+      const clippedEntry = claudeChild.entries[2]?.text;
+      assert.strictEqual(clippedEntry?.length, AGENT_CONVERSATION_ENTRY_LIMIT - 1);
+      assert.strictEqual(clippedEntry?.slice(-2), "a\u2026");
+      assert.strictEqual(clippedEntry?.isWellFormed(), true);
+      assert.deepStrictEqual(decodeResult(claudeChild), claudeChild);
 
       assert.deepStrictEqual(
         yield* read({ ...scope, projectId: ProjectId.make("other-project") }),

@@ -42,7 +42,9 @@ function visibleText(text: unknown, limit: number): string | undefined {
   if (typeof text !== "string") return undefined;
   const value = text.trim();
   if (!value) return undefined;
-  return value.length <= limit ? value : value.slice(0, limit - 1) + "…";
+  if (value.length <= limit) return value.toWellFormed();
+  const clipped = value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "");
+  return clipped.toWellFormed() + "…";
 }
 
 function codexLabel(path: string | null): string {

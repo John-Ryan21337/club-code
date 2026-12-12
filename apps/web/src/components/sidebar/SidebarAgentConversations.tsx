@@ -156,7 +156,7 @@ export function SidebarAgentConversations({ thread }: { thread: SidebarThreadSum
             disabled={query.isFetchingNextPage}
             onClick={() => void query.fetchNextPage()}
           >
-            {query.isFetchingNextPage ? "Loading?" : "Show older agents"}
+            {query.isFetchingNextPage ? "Loading…" : "Show older agents"}
           </Button>
         )}
       </div>
@@ -220,7 +220,7 @@ export function AgentConversationDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          {query.isPending && <p role="status">Loading agent activity?</p>}
+          {query.isPending && <p role="status">Loading agent activity…</p>}
           {unavailable && <p role="status">This agent conversation is unavailable.</p>}
           {query.isError && (
             <div className="flex items-center gap-2">
@@ -255,7 +255,7 @@ export function AgentConversationDialog({
               disabled={query.isFetchingNextPage}
               onClick={() => void query.fetchNextPage()}
             >
-              {query.isFetchingNextPage ? "Loading?" : "Show older activity"}
+              {query.isFetchingNextPage ? "Loading…" : "Show older activity"}
             </Button>
           )}
         </DialogPanel>
