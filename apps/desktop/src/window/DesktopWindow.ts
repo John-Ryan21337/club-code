@@ -597,14 +597,17 @@ const make = Effect.gen(function* () {
       if (!main || main.isDestroyed()) {
         return;
       }
-      const contents = main.webContents;
-      if (!contents.isDestroyed()) {
-        // A closing renderer may disappear during a backend restart. It will
-        // read from the current configuration if a new window is created.
-        yield* Effect.try(() =>
-          contents.send(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL),
-        ).pipe(Effect.ignore);
-      }
+      // A closing renderer may disappear during a backend restart. Its
+      // replacement reads from the current configuration on demand.
+      yield* Effect.try({
+        try: () => {
+          const contents = main.webContents;
+          if (!contents.isDestroyed()) {
+            contents.send(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL);
+          }
+        },
+        catch: (cause) => cause,
+      }).pipe(Effect.ignore);
     }).pipe(Effect.withSpan("desktop.window.invalidateLocalEnvironmentBootstrap")),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action) {
       yield* Effect.annotateCurrentSpan({ action });
