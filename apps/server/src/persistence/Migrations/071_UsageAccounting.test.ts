@@ -43,7 +43,7 @@ it.effect("preserves prior usage and rolls back an interrupted schema migration 
     assert.deepStrictEqual(yield* runMigrations(), []);
     assert.deepStrictEqual(yield* usage.listDays, [legacyDay]);
     assert.deepStrictEqual(yield* usage.listTokenBreakdownDays, [legacyModel]);
-    assert.deepStrictEqual(yield* usage.listAccountingDays, []);
+    assert.deepStrictEqual(yield* usage.listAccountingDays(legacyDay.day), []);
   }).pipe(
     Effect.provide(
       UsageStatsRepositoryLive.pipe(Layer.provideMerge(TestSqliteClient.layerMemory())),

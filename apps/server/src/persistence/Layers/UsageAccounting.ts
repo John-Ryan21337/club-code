@@ -123,16 +123,17 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
   });
 
   const listAccountingRows = SqlSchema.findAll({
-    Request: Schema.Struct({}),
+    Request: Schema.Struct({ today: UsageStatsDayKey }),
     Result: Schema.Struct({
       day: rowKey.fields.day,
       provider: rowKey.fields.provider,
       role: rowKey.fields.role,
       counters: modelJson,
     }),
-    execute: () => sql`
+    execute: ({ today }) => sql`
       SELECT day, provider_driver AS provider, role, model_json AS counters
       FROM usage_accounting_days
+      WHERE day BETWEEN date(${today}, '-29 days') AND ${today}
       ORDER BY day, provider_driver, role, model
     `,
   });
@@ -157,12 +158,11 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
     `,
   });
 
-  const listAccountingDays: UsageStatsRepositoryShape["listAccountingDays"] = listAccountingRows(
-    {},
-  ).pipe(
-    Effect.map((rows) => rows.map(({ counters, ...key }) => ({ ...key, ...counters }))),
-    Effect.mapError(toPersistenceDecodeCauseError("UsageStatsRepository.listAccountingDays")),
-  );
+  const listAccountingDays: UsageStatsRepositoryShape["listAccountingDays"] = (today) =>
+    listAccountingRows({ today }).pipe(
+      Effect.map((rows) => rows.map(({ counters, ...key }) => ({ ...key, ...counters }))),
+      Effect.mapError(toPersistenceDecodeCauseError("UsageStatsRepository.listAccountingDays")),
+    );
 
   const recordAccountingSnapshot: UsageStatsRepositoryShape["recordAccountingSnapshot"] = (input) =>
     sql

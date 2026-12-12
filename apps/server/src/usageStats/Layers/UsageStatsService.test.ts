@@ -219,6 +219,7 @@ describe("UsageStatsService", () => {
         Effect.gen(function* () {
           const base = {
             ...providerEventBase(THREAD_1, "accounting-1"),
+            createdAt: new Date(0).toISOString(),
             type: "thread.usage-accounting.updated",
           };
           const observation = (revision: number, inputTokens: number) => ({

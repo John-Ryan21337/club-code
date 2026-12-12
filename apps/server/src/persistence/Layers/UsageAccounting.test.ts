@@ -94,7 +94,7 @@ it.effect("records independent daily model and role deltas without double-counti
       snapshot: snapshot([counters("sonnet", 8)], 1),
     });
 
-    assert.deepStrictEqual(yield* ledger.listAccountingDays, [
+    assert.deepStrictEqual(yield* ledger.listAccountingDays(NEXT_DAY), [
       { day: DAY, provider: CLAUDE, role: "primary", ...counters("sonnet", 8) },
       { day: DAY, provider: CODEX, role: "child", ...child },
       { day: DAY, provider: CODEX, role: "primary", ...first },
@@ -142,7 +142,7 @@ it.effect(
         ...key,
         snapshot: snapshot([{ ...initial, inputTokens: 50, cachedInputTokens: 10 }], 2),
       });
-      assert.deepStrictEqual(yield* ledger.listAccountingDays, [
+      assert.deepStrictEqual(yield* ledger.listAccountingDays(NEXT_DAY), [
         {
           ...initial,
           day: DAY,
@@ -177,13 +177,13 @@ it.effect("rolls back every row and the replay checkpoint if one model write fai
       snapshot: snapshot([available, blocked], 1),
     };
     assert.isTrue(Exit.isFailure(yield* Effect.exit(ledger.recordAccountingSnapshot(observation))));
-    assert.deepStrictEqual(yield* ledger.listAccountingDays, []);
+    assert.deepStrictEqual(yield* ledger.listAccountingDays(NEXT_DAY), []);
 
     yield* sql`DROP TRIGGER reject_blocked_model`;
     // The same revision can consume all capacity now only if the failed
     // transaction rolled back both the checkpoint and the first model.
     yield* ledger.recordAccountingSnapshot(observation);
-    assert.deepStrictEqual(yield* ledger.listAccountingDays, [
+    assert.deepStrictEqual(yield* ledger.listAccountingDays(NEXT_DAY), [
       { ...available, day: DAY, provider: CODEX, role: "primary" },
       { ...blocked, day: DAY, provider: CODEX, role: "primary" },
     ]);
@@ -202,6 +202,31 @@ it.effect("rolls back every row and the replay checkpoint if one model write fai
         ),
       ),
     );
-    assert.lengthOf(yield* ledger.listAccountingDays, 2);
+    assert.lengthOf(yield* ledger.listAccountingDays(NEXT_DAY), 2);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("reads only the last 30 local calendar days through the requested day", () =>
+  Effect.gen(function* () {
+    const ledger = yield* UsageStatsRepository;
+    const days = ["2026-02-28", "2026-03-01", "2026-03-30", "2026-03-31"];
+    for (const [index, day] of days.entries()) {
+      yield* ledger.recordAccountingSnapshot({
+        day,
+        provider: CODEX,
+        enabled: true,
+        snapshot: snapshot([counters("sol", index + 1)], index + 1),
+      });
+    }
+    const rows = yield* ledger.listAccountingDays("2026-03-30");
+    assert.deepStrictEqual(
+      rows.map((row) => row.day),
+      ["2026-03-01", "2026-03-30"],
+    );
+    const older = yield* ledger.listAccountingDays("2026-02-28");
+    assert.deepStrictEqual(
+      older.map((row) => row.day),
+      ["2026-02-28"],
+    );
   }).pipe(Effect.provide(layer)),
 );

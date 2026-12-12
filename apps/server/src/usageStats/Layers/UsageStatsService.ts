@@ -730,11 +730,13 @@ const makeUsageStatsService = Effect.gen(function* () {
 
   const get: UsageStatsServiceShape["get"] = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
-    const accountingDays = yield* repository.listAccountingDays.pipe(
-      Effect.catch(() =>
-        Effect.as(Effect.logWarning("usage stats: could not read accounting days"), undefined),
-      ),
-    );
+    const accountingDays = yield* repository
+      .listAccountingDays(localDayKey(now))
+      .pipe(
+        Effect.catch(() =>
+          Effect.as(Effect.logWarning("usage stats: could not read accounting days"), undefined),
+        ),
+      );
     const state = liveState(now);
     const dayRows = Array.from(days.entries(), ([day, dayTotals]) => ({
       day,

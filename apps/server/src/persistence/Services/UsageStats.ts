@@ -74,10 +74,10 @@ export interface UsageStatsRepositoryShape {
     deltas: UsageStatsFlushDeltas,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
 
-  readonly listAccountingDays: Effect.Effect<
-    ReadonlyArray<UsageStatsAccountingDayEntry>,
-    ProjectionRepositoryError
-  >;
+  /** Indexed chart window, inclusive of the server-local day. */
+  readonly listAccountingDays: (
+    today: UsageStatsDayKey,
+  ) => Effect.Effect<ReadonlyArray<UsageStatsAccountingDayEntry>, ProjectionRepositoryError>;
 
   /** Commit the cumulative checkpoint and its newly observed daily deltas together. */
   readonly recordAccountingSnapshot: (input: {
