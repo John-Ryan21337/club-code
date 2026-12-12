@@ -150,6 +150,7 @@ describe("065_ForkLineageCompatibility", () => {
           [68, "ProjectionThreadGoals"],
           [69, "MigrateAutoNudgeBuiltInPrompts"],
           [70, "CollaborationEvents"],
+          [71, "UsageAccounting"],
         ],
       );
 
