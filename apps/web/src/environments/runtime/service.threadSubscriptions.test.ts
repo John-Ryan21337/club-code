@@ -459,8 +459,11 @@ describe("retainThreadDetailSubscription", () => {
       snapshotSequence: 98,
       thread: { ...detail, title: "Late obsolete snapshot" },
     });
-    const delayedDigest = Promise.withResolvers<ArrayBuffer>();
-    vi.spyOn(globalThis.crypto.subtle, "digest").mockReturnValueOnce(delayedDigest.promise);
+    let resolveDigest!: (digest: ArrayBuffer) => void;
+    const delayedDigest = new Promise<ArrayBuffer>((resolve) => {
+      resolveDigest = resolve;
+    });
+    vi.spyOn(globalThis.crypto.subtle, "digest").mockReturnValueOnce(delayedDigest);
     for (const chunk of chunks) {
       oldStream(chunk);
     }
@@ -497,7 +500,7 @@ describe("retainThreadDetailSubscription", () => {
     });
     expect(getThread().messages).toEqual([]);
     newStream(snapshot);
-    delayedDigest.resolve(
+    resolveDigest(
       Uint8Array.from(chunks[0]!.sha256.match(/../g)!, (octet) => Number.parseInt(octet, 16))
         .buffer,
     );
