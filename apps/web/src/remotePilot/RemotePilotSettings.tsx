@@ -1,0 +1,441 @@
+import type { EnvironmentId, ThreadId } from "@cafecode/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+
+import { SettingsRow, SettingsSection } from "~/components/settings/settingsLayout";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Textarea } from "~/components/ui/textarea";
+import { isLoopbackHostname, usePrimaryEnvironmentId } from "~/environments/primary";
+import { selectEnvironmentState, useStore } from "~/store";
+
+import { bindClubPilotScope } from "./clubScope";
+import { REMOTE_PILOT_SIGNAL_LIMIT } from "./relay";
+import { createRemotePilotSession, INITIAL_PILOT_VIEW, type PilotView } from "./session";
+
+type PilotSession = ReturnType<typeof createRemotePilotSession>;
+type PilotMode = "host" | "viewer";
+
+export function RemotePilotSettings({ isOwner }: { isOwner: boolean }) {
+  const [enabled, setEnabled] = useState(false);
+  const environmentId = usePrimaryEnvironmentId();
+  const supported = window.isSecureContext && typeof RTCPeerConnection === "function";
+  const canHost =
+    isOwner && (Boolean(window.desktopBridge) || isLoopbackHostname(window.location.hostname));
+
+  return (
+    <SettingsSection id="remote-pilot" title="Remote pilot">
+      <SettingsRow
+        title="Share live conversation status"
+        description="Pair two devices on a private network. The host chooses one conversation and reviews Stop requests in Club Code."
+        control={
+          <Button
+            variant="outline"
+            disabled={!supported || !environmentId}
+            onClick={() => setEnabled(!enabled)}
+          >
+            {enabled ? "Close remote pilot" : "Open remote pilot"}
+          </Button>
+        }
+      />
+      {enabled && supported && environmentId ? (
+        <PilotPanel
+          key={`${environmentId}:${canHost}`}
+          environmentId={environmentId}
+          canHost={canHost}
+        />
+      ) : null}
+      {!supported ? (
+        <p className="border-t border-border/60 px-4 py-3 text-xs text-muted-foreground sm:px-5">
+          Open Club Code in its desktop app or a browser that supports WebRTC on a secure
+          connection.
+        </p>
+      ) : null}
+    </SettingsSection>
+  );
+}
+
+function PilotPanel({
+  environmentId,
+  canHost,
+}: {
+  environmentId: EnvironmentId;
+  canHost: boolean;
+}) {
+  const navigate = useNavigate();
+  const [mode, setMode] = useState<PilotMode>("viewer");
+  const [threadId, setThreadId] = useState<ThreadId | "">("");
+  const [offerText, setOfferText] = useState("");
+  const [view, setView] = useState<PilotView | null>(null);
+  const [activeSession, setActiveSession] = useState<PilotSession | null>(null);
+  const controller = useRef<PilotSession | null>(null);
+  const inputId = useId();
+  const threadIds = useStore((state) => selectEnvironmentState(state, environmentId).threadIds);
+  const threadShells = useStore(
+    (state) => selectEnvironmentState(state, environmentId).threadShellById,
+  );
+  const projects = useStore((state) => selectEnvironmentState(state, environmentId).projectById);
+  const threads = useMemo(
+    () =>
+      threadIds.flatMap((id) => {
+        const thread = threadShells[id];
+        return thread?.archivedAt === null ? [thread] : [];
+      }),
+    [threadIds, threadShells],
+  );
+
+  useEffect(() => {
+    const onPageHide = () => controller.current?.close();
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      const session = controller.current;
+      controller.current = null;
+      session?.close();
+    };
+  }, []);
+
+  function begin() {
+    if (controller.current) return;
+    const selectedThreadId = mode === "host" ? threadId : "";
+    if (
+      mode === "host" &&
+      (!canHost || !selectedThreadId || threadShells[selectedThreadId]?.archivedAt !== null)
+    )
+      return;
+    try {
+      const binding = bindClubPilotScope(environmentId, selectedThreadId || undefined);
+      const session = createRemotePilotSession(
+        selectedThreadId
+          ? {
+              role: "host",
+              readActivity: binding.readActivity,
+              openConversation: () => {
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: { environmentId, threadId: selectedThreadId },
+                });
+              },
+            }
+          : { role: "viewer", offer: offerText.trim() },
+        binding,
+        (next) => {
+          if (controller.current === session) setView(next);
+        },
+      );
+      controller.current = session;
+      setActiveSession(session);
+      setOfferText("");
+      setView(INITIAL_PILOT_VIEW);
+      void session.start();
+    } catch {
+      setView({
+        ...INITIAL_PILOT_VIEW,
+        phase: "closed",
+        message: "Club Code could not open the remote pilot. Check your connection and try again.",
+      });
+    }
+  }
+
+  function reset() {
+    const session = controller.current;
+    controller.current = null;
+    session?.close();
+    setActiveSession(null);
+    setView(null);
+  }
+
+  const selectedThreadTitle = threadId ? threadShells[threadId]?.title : undefined;
+  return (
+    <div className="grid gap-3 border-t border-border/60 px-4 py-4 text-sm sm:px-5">
+      {!view ? (
+        <>
+          {canHost ? (
+            <div className="flex flex-wrap gap-2" aria-label="Remote pilot role">
+              <Button
+                variant={mode === "host" ? "default" : "outline"}
+                aria-pressed={mode === "host"}
+                onClick={() => setMode("host")}
+              >
+                Share a conversation
+              </Button>
+              <Button
+                variant={mode === "viewer" ? "default" : "outline"}
+                aria-pressed={mode === "viewer"}
+                onClick={() => setMode("viewer")}
+              >
+                Join a remote pilot
+              </Button>
+            </div>
+          ) : null}
+          {mode === "host" && canHost ? (
+            <>
+              <label htmlFor={inputId} className="text-xs font-medium">
+                Conversation to share
+              </label>
+              <select
+                id={inputId}
+                className="min-h-9 w-full rounded-lg border border-input bg-background px-2.5 text-sm text-foreground outline-ring/60"
+                value={threadId}
+                onChange={(event) =>
+                  setThreadId(
+                    threads.find((thread) => thread.id === event.currentTarget.value)?.id ?? "",
+                  )
+                }
+              >
+                <option value="">Select a conversation</option>
+                {threads.map((thread) => (
+                  <option key={thread.id} value={thread.id}>
+                    {projects[thread.projectId]?.name
+                      ? `${projects[thread.projectId]?.name} / `
+                      : ""}
+                    {thread.title}
+                  </option>
+                ))}
+              </select>
+              <div>
+                <Button
+                  disabled={!threadId || threadShells[threadId]?.archivedAt !== null}
+                  onClick={begin}
+                >
+                  Create offer
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <label htmlFor={inputId} className="text-xs font-medium">
+                Offer from the host
+              </label>
+              <Textarea
+                id={inputId}
+                value={offerText}
+                maxLength={REMOTE_PILOT_SIGNAL_LIMIT}
+                spellCheck={false}
+                onChange={(event) => setOfferText(event.target.value)}
+              />
+              <div>
+                <Button disabled={!offerText.trim()} onClick={begin}>
+                  Create answer
+                </Button>
+              </div>
+            </>
+          )}
+        </>
+      ) : null}
+      {view?.phase === "starting" ? <p role="status">Preparing the direct connection…</p> : null}
+      {view?.phase === "pairing" && activeSession ? (
+        <PairingControls mode={mode} view={view} session={activeSession} />
+      ) : null}
+      {view?.phase === "connected" && activeSession ? (
+        <PilotActivityControls
+          mode={mode}
+          view={view}
+          session={activeSession}
+          conversationTitle={selectedThreadTitle}
+        />
+      ) : null}
+      {view?.message ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          {view.message}
+        </p>
+      ) : null}
+      {view ? (
+        <div>
+          <Button variant="outline" onClick={reset}>
+            {view.phase === "closed" ? "Start again" : "End session"}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PairingControls({
+  mode,
+  view,
+  session,
+}: {
+  mode: PilotMode;
+  view: PilotView;
+  session: PilotSession;
+}) {
+  const [answer, setAnswer] = useState("");
+  const [code, setCode] = useState("");
+  const [copyMessage, setCopyMessage] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const outgoingId = useId();
+  const incomingId = useId();
+  const codeId = useId();
+  const outgoingLabel = mode === "host" ? "Offer" : "Answer";
+
+  function submit(action: () => Promise<void>) {
+    setIsSubmitting(true);
+    void action().finally(() => setIsSubmitting(false));
+  }
+
+  return (
+    <div className="grid gap-3">
+      <p className="text-xs text-muted-foreground">
+        Send the {outgoingLabel.toLowerCase()} only to the person you want to pair with. Use the
+        same private network.
+      </p>
+      <label htmlFor={outgoingId} className="text-xs font-medium">
+        {outgoingLabel} to share
+      </label>
+      <Textarea id={outgoingId} value={view.signalingText} readOnly spellCheck={false} />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          variant="outline"
+          onClick={() => {
+            if (!navigator.clipboard) {
+              setCopyMessage("Select and copy the text above.");
+              return;
+            }
+            void navigator.clipboard.writeText(view.signalingText).then(
+              () => setCopyMessage(`${outgoingLabel} copied.`),
+              () => setCopyMessage("Select and copy the text above."),
+            );
+          }}
+        >
+          Copy {outgoingLabel.toLowerCase()}
+        </Button>
+        {copyMessage ? (
+          <span role="status" className="text-xs text-muted-foreground">
+            {copyMessage}
+          </span>
+        ) : null}
+      </div>
+      {mode === "host" && !view.verificationCode ? (
+        <>
+          <label htmlFor={incomingId} className="text-xs font-medium">
+            Answer from the other device
+          </label>
+          <Textarea
+            id={incomingId}
+            value={answer}
+            maxLength={REMOTE_PILOT_SIGNAL_LIMIT}
+            spellCheck={false}
+            onChange={(event) => setAnswer(event.target.value)}
+          />
+          <div>
+            <Button
+              disabled={!answer.trim() || isSubmitting}
+              onClick={() => submit(() => session.acceptAnswer(answer.trim()))}
+            >
+              Use answer
+            </Button>
+          </div>
+        </>
+      ) : null}
+      {view.verificationCode ? (
+        <>
+          <p className="text-xs text-muted-foreground">
+            Verify the person's identity in person or on a trusted call. Compare the verification
+            codes on both screens.
+          </p>
+          <p className="text-xs">
+            Verification code{" "}
+            <code className="ml-1 break-all rounded bg-muted px-1.5 py-0.5 text-sm">
+              {view.verificationCode}
+            </code>
+          </p>
+          {view.confirmed ? null : (
+            <>
+              <label htmlFor={codeId} className="text-xs font-medium">
+                Code from the other device
+              </label>
+              <Input
+                id={codeId}
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                maxLength={29}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div>
+                <Button
+                  disabled={!code.trim() || isSubmitting}
+                  onClick={() => submit(() => session.confirmPairing(code))}
+                >
+                  Confirm pairing
+                </Button>
+              </div>
+            </>
+          )}
+        </>
+      ) : null}
+      {view.confirmed ? <p role="status">Waiting for the direct connection.</p> : null}
+    </div>
+  );
+}
+
+function PilotActivityControls({
+  mode,
+  view,
+  session,
+  conversationTitle,
+}: {
+  mode: PilotMode;
+  view: PilotView;
+  session: PilotSession;
+  conversationTitle: string | undefined;
+}) {
+  const [reviewing, setReviewing] = useState(false);
+  return (
+    <>
+      <p role="status" className="font-medium">
+        Direct connection active
+      </p>
+      {mode === "host" && conversationTitle ? (
+        <p className="break-words">Sharing {conversationTitle}</p>
+      ) : null}
+      <p role="status" className="text-xs text-muted-foreground">
+        {view.activity?.phase === "running"
+          ? "A turn is running."
+          : view.activity?.phase === "idle"
+            ? "No turn is running."
+            : "Conversation status unavailable."}
+      </p>
+      {mode === "host" && view.stopPending ? (
+        <div className="grid gap-2 rounded-lg border border-border/60 p-3">
+          <p role="status">The other device requests a Stop.</p>
+          <p className="text-xs text-muted-foreground">
+            Open the conversation to review the request. Use Stop in the conversation if you want to
+            stop the current turn.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              disabled={reviewing}
+              onClick={() => {
+                setReviewing(true);
+                void session.reviewStop().finally(() => setReviewing(false));
+              }}
+            >
+              Review in conversation
+            </Button>
+            <Button variant="outline" onClick={session.declineStop}>
+              Decline
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {mode === "viewer" ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            disabled={view.stopPending || !view.activity?.canRequestStop}
+            onClick={session.requestStop}
+          >
+            Request Stop
+          </Button>
+          {view.stopPending ? (
+            <p role="status" className="text-xs text-muted-foreground">
+              Waiting for the host to review your request.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
+}
