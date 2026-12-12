@@ -1,12 +1,62 @@
+import type { ProviderOptionChoice } from "@cafecode/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
-import { makeCodexNativeCatalogReader, type CodexNativeCatalog } from "./CodexModelCatalog.ts";
+import {
+  makeCodexNativeCatalogReader,
+  resolveCodexReasoningEffort,
+  type CodexNativeCatalog,
+} from "./CodexModelCatalog.ts";
 
 const native: CodexNativeCatalog = {
   version: "0.177.3",
   models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
 };
+
+it("uses only supported concrete fallbacks for a rejected Persistent selection", () => {
+  const low = { id: "low", label: "Low" };
+  const medium = { id: "medium", label: "Medium" };
+  const high = { id: "high", label: "High" };
+  const cliDefault = { id: "cliDefault", label: "CLI Default", isDefault: true };
+  for (const { choices, currentValue, expected } of [
+    { choices: [low, { ...medium, isDefault: true }, high], currentValue: "low", expected: "high" },
+    { choices: [low, { ...medium, isDefault: true }], currentValue: "low", expected: "medium" },
+    { choices: [cliDefault, low, medium], currentValue: "medium", expected: "medium" },
+    { choices: [cliDefault, low, medium], currentValue: "xhigh", expected: "low" },
+    { choices: [cliDefault], currentValue: "cliDefault", expected: undefined },
+  ] satisfies Array<{
+    choices: ProviderOptionChoice[];
+    currentValue: string;
+    expected: string | undefined;
+  }>) {
+    const model = "gpt-6.3-astra";
+    const catalog = {
+      modelCatalogSource: "native",
+      models: [
+        {
+          slug: model,
+          name: "Astra",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                options: choices,
+                currentValue,
+              },
+            ],
+          },
+        },
+      ],
+    } as const;
+    assert.equal(
+      resolveCodexReasoningEffort("persistent", model, { ossMode: false }, catalog, "high"),
+      expected,
+    );
+  }
+});
 
 it.effect("loads capabilities in each owner and rechecks when credentials change", () =>
   Effect.gen(function* () {

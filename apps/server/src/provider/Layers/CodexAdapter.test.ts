@@ -599,10 +599,34 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       // A successful native list takes precedence over the cold-start fallback.
       nativeCatalog = {
         modelCatalogSource: "native",
-        models: [{ ...persistentAstraModel, capabilities: null }],
+        models: [
+          {
+            ...persistentAstraModel,
+            capabilities: createModelCapabilities({
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning",
+                  type: "select",
+                  options: [
+                    { id: "cli-default", label: "CLI Default", isDefault: true },
+                    { id: "low", label: "Low" },
+                  ],
+                  currentValue: "cli-default",
+                },
+              ],
+            }),
+          },
+        ],
       };
+      yield* adapter.startSession({
+        threadId: asThreadId("stale-persistent-admission"),
+        runtimeMode: "approval-required",
+        modelSelection: persistent,
+      });
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].effort, "low");
       yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });
-      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "low");
 
       nativeCatalog = { modelCatalogSource: "native", models: [persistentAstraModel] };
       yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });

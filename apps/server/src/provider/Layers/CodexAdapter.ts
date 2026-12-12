@@ -81,6 +81,7 @@ import { codexHostedModelSlug, resolveCodexContextWindow } from "../CodexContext
 import {
   codexRequestedReasoningEffort,
   codexRequestedServiceTier,
+  isCodexCliDefaultReasoningEffort,
   resolveCodexReasoningEffort,
   resolveCodexServiceTier,
   type CodexModelCatalog,
@@ -182,8 +183,9 @@ function codexEffortOverride(
     selection?.model,
     config,
     catalog,
+    "high",
   );
-  if (explicit && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
+  if (explicit && !isCodexCliDefaultReasoningEffort(explicit)) {
     return explicit;
   }
   // Native/local custom models may not support reasoning effort.

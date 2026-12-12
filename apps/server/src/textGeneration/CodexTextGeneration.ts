@@ -223,6 +223,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           modelSelection.model,
           codexConfig,
           effortCatalog,
+          CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT,
         ) ?? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT;
       const command = ChildProcess.make(
         codexConfig.binaryPath || "codex",

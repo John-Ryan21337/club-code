@@ -292,7 +292,7 @@ function withFakeCodexSpawner<A, E, R>(
     stdinMustNotContain?: string;
     allowPaidUsage?: boolean;
     nativeFast?: boolean;
-    nativePersistent?: "supported" | "custom";
+    nativePersistent?: "supported" | "custom" | "high-only";
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -405,7 +405,10 @@ function withFakeCodexSpawner<A, E, R>(
                           id: "reasoningEffort",
                           type: "select",
                           label: "Reasoning",
-                          options: [{ id: "persistent", label: "Persistent" }],
+                          options:
+                            input.nativePersistent === "high-only"
+                              ? [{ id: "high", label: "High" }]
+                              : [{ id: "persistent", label: "Persistent" }],
                         },
                       ],
                     }),
@@ -592,6 +595,13 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
       effort: "low",
     },
     { model: "gpt-6.3-astra", instance: "codex", native: "custom", ossMode: false, effort: "low" },
+    {
+      model: "gpt-6.3-astra",
+      instance: "codex",
+      native: "high-only",
+      ossMode: false,
+      effort: "high",
+    },
     {
       model: "gpt-6.3-astra",
       instance: "codex",

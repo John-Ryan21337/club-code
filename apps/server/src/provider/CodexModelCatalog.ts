@@ -28,23 +28,36 @@ export function codexRequestedReasoningEffort(
     : undefined;
 }
 
+export function isCodexCliDefaultReasoningEffort(effort: string): boolean {
+  return /^(?:cli[\s_-]*)?default$/i.test(effort);
+}
+
 export function resolveCodexReasoningEffort(
   requested: string | undefined,
   model: string | undefined,
   settings: Pick<CodexSettings, "ossMode">,
   catalog: CodexModelCatalog | undefined,
+  preferredFallback: "high" | "low",
 ): string | undefined {
   if (requested !== "persistent") return requested;
   if (settings.ossMode || !model) return undefined;
 
   const entry = catalog?.models.find(({ slug, isCustom }) => slug === model && !isCustom);
-  const supportsPersistent = entry?.capabilities?.optionDescriptors?.some(
-    (option) =>
-      option.id === "reasoningEffort" &&
-      option.type === "select" &&
-      option.options.some(({ id }) => id === "persistent"),
+  const descriptor = entry?.capabilities?.optionDescriptors?.find(
+    (option) => option.id === "reasoningEffort" && option.type === "select",
   );
-  return supportsPersistent ? requested : undefined;
+  if (descriptor?.type !== "select") return undefined;
+  if (descriptor.options.some(({ id }) => id === requested)) return requested;
+
+  const concreteChoices = descriptor.options.filter(
+    ({ id }) => !isCodexCliDefaultReasoningEffort(id),
+  );
+  return (
+    concreteChoices.find(({ id }) => id === preferredFallback)?.id ??
+    concreteChoices.find(({ isDefault }) => isDefault)?.id ??
+    concreteChoices.find(({ id }) => id === descriptor.currentValue)?.id ??
+    concreteChoices[0]?.id
+  );
 }
 
 export function codexRequestedServiceTier(
