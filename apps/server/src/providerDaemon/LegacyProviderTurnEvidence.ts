@@ -6,6 +6,7 @@ import {
   type TurnId,
 } from "@cafecode/contracts";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
+import { ASSISTANT_COMPLETION_MAX_BYTES } from "@cafecode/shared/providerRuntimeEventCompaction";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -41,10 +42,11 @@ const MAX_TARGETS = 128;
 // The 50,000-row journals may temporarily exceed retention between prunes.
 const MAX_ROWS_PER_OWNER = 60_000;
 const PAGE_ROWS = PROVIDER_PIPELINE_POLICY.daemonReplayPageRecords;
-const MAX_EVENT_BYTES = PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes;
-const PAGE_MATCHES = Math.floor(PROVIDER_PIPELINE_POLICY.daemonReplayPageBytes / MAX_EVENT_BYTES);
-const MAX_TURN_BYTES = 4 * MAX_EVENT_BYTES;
-const MAX_BATCH_BYTES = 8 * MAX_TURN_BYTES;
+const PAGE_BYTES = PROVIDER_PIPELINE_POLICY.daemonReplayPageBytes;
+const MAX_TURN_COMPLETION_BYTES = PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes;
+const PAGE_MATCHES = Math.floor(PAGE_BYTES / MAX_TURN_COMPLETION_BYTES);
+const MAX_TURN_BYTES = 2 * ASSISTANT_COMPLETION_MAX_BYTES;
+const MAX_BATCH_BYTES = 4 * MAX_TURN_BYTES;
 const MAX_ITEMS_PER_TURN = 64;
 
 const decodeEvent = Schema.decodeUnknownExit(Schema.fromJsonString(ProviderRuntimeEvent));
@@ -63,6 +65,7 @@ interface JournalPageRow {
   readonly encodedBytes: number;
   readonly targetKey: string | null;
   readonly visited: number | null;
+  readonly remaining: number | null;
 }
 
 function readJournalPage(
@@ -81,13 +84,14 @@ function readJournalPage(
       LIMIT ${limit}
     ),
     candidates AS MATERIALIZED (
-      SELECT page.cursor,
-        CASE WHEN length(CAST(journal.event_json AS BLOB)) <= ${MAX_EVENT_BYTES} THEN
+      SELECT page.cursor, octet_length(journal.event_json) AS "encodedBytes",
+        CASE WHEN octet_length(journal.event_json) <= ${ASSISTANT_COMPLETION_MAX_BYTES} THEN
           CASE WHEN (
             instr(journal.event_json, '"turn.completed"') > 0 OR
             instr(journal.event_json, '"assistant_message"') > 0
           ) AND json_valid(journal.event_json) THEN
-            CASE WHEN json_extract(journal.event_json, '$.type') = 'turn.completed'
+            CASE WHEN (json_extract(journal.event_json, '$.type') = 'turn.completed'
+                        AND octet_length(journal.event_json) <= ${MAX_TURN_COMPLETION_BYTES})
               OR (json_extract(journal.event_json, '$.type') = 'item.completed'
                   AND json_extract(journal.event_json, '$.payload.itemType') = 'assistant_message') THEN
               json_array(
@@ -102,25 +106,34 @@ function readJournalPage(
       FROM page
       JOIN provider_daemon_events journal ON journal.cursor = page.cursor AND journal.owner_key = ${owner}
     ),
-    matches AS MATERIALIZED (
-      SELECT cursor, "targetKey"
+    ordered_matches AS MATERIALIZED (
+      SELECT cursor, "targetKey", "encodedBytes",
+        SUM("encodedBytes") OVER (ORDER BY cursor DESC ROWS UNBOUNDED PRECEDING) AS "pageBytes"
       FROM candidates
       WHERE "targetKey" IN (SELECT value FROM json_each(${keys}))
+      ORDER BY cursor DESC
+      LIMIT ${PAGE_MATCHES + 1}
+    ),
+    matches AS MATERIALIZED (
+      SELECT cursor, "targetKey", "encodedBytes"
+      FROM ordered_matches
+      WHERE "pageBytes" <= ${PAGE_BYTES}
       ORDER BY cursor DESC
       LIMIT ${PAGE_MATCHES}
     ),
     boundary AS (
-      SELECT CASE WHEN COUNT(*) = ${PAGE_MATCHES} THEN MIN(cursor)
+      SELECT CASE WHEN COUNT(*) < (SELECT COUNT(*) FROM ordered_matches) THEN MIN(cursor)
                   ELSE (SELECT MIN(cursor) FROM page) END AS cursor
       FROM matches
     )
     SELECT matches.cursor, journal.event_json AS "eventJson",
-      length(CAST(journal.event_json AS BLOB)) AS "encodedBytes",
-      "targetKey", NULL AS visited
+      "encodedBytes", "targetKey", NULL AS visited, NULL AS remaining
     FROM matches
     JOIN provider_daemon_events journal ON journal.cursor = matches.cursor AND journal.owner_key = ${owner}
     UNION ALL
-    SELECT cursor, NULL, 0, NULL, (SELECT COUNT(*) FROM page WHERE page.cursor >= boundary.cursor)
+    SELECT cursor, NULL, 0, NULL,
+      (SELECT COUNT(*) FROM page WHERE page.cursor >= boundary.cursor),
+      (SELECT COUNT(*) FROM page WHERE page.cursor < boundary.cursor)
     FROM boundary
   `;
 }
@@ -230,7 +243,7 @@ export function readLegacyProviderTurnEvidence(
           retainedBytes += row.encodedBytes;
           seenEvents.set(event.eventId, { owner: result, json: row.eventJson });
         }
-        if (boundary.visited < PAGE_ROWS && rows.length - 1 < PAGE_MATCHES) break;
+        if (boundary.visited < PAGE_ROWS && boundary.remaining === 0) break;
         // Give queued provider writes an opportunity to run between pages.
         yield* Effect.sleep("1 millis");
       }

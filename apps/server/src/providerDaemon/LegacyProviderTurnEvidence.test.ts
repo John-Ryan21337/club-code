@@ -1,5 +1,6 @@
 import {
   EventId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderRuntimeEvent,
   ThreadId,
@@ -11,6 +12,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect, it } from "vitest";
 
+import { nativeCodexAssistantCompletionProof } from "../orchestration/providerAssistantCompletionText.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
   readLegacyProviderTurnEvidence,
@@ -23,7 +25,7 @@ const CREATED_AT = "2026-12-12T00:00:00.000Z";
 const MAIN: LegacyProviderTurnTarget = {
   threadId: ThreadId.make('main "日本語"'),
   turnId: TurnId.make("main-turn"),
-  provider: "codex",
+  provider: ProviderDriverKind.make("codex"),
   providerInstanceId: ProviderInstanceId.make("codex-custom"),
 };
 const CHILD: LegacyProviderTurnTarget = {
@@ -181,6 +183,33 @@ describe("retained legacy provider turn evidence", () => {
         });
         expect(child?.itemCompletions[0]?.event).toEqual(validChild);
         expect(child?.inconclusive).toBe(false);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("continues byte-limited pages to recover exact long finals", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const targets = [MAIN, CHILD, { ...MAIN, turnId: TurnId.make("third-turn") }];
+        const fullText = `  Long answer\n${"a".repeat(300 * 1024)}\n日本語  `;
+        const answers = targets.map((target, index) =>
+          completedAssistantItem(target, `large-${index}`, fullText),
+        );
+        for (const answer of answers) yield* appendRow(sql, "provider-daemon", answer);
+
+        const evidence = yield* readLegacyProviderTurnEvidence(sql, targets);
+        expect(evidence.map((row) => row.inconclusive)).toEqual([false, false, false]);
+        expect(evidence.flatMap((row) => row.itemCompletions.map(({ event }) => event))).toEqual(
+          answers,
+        );
+        expect(
+          evidence.map((row) =>
+            row.itemCompletions.map(
+              ({ event }) => nativeCodexAssistantCompletionProof(event)?.phase,
+            ),
+          ),
+        ).toEqual([["final_answer"], ["final_answer"], ["final_answer"]]);
       }).pipe(Effect.provide(SqlitePersistenceMemory)),
     );
   });
