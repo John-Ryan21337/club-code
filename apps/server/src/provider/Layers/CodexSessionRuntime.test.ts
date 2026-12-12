@@ -1242,6 +1242,35 @@ it.each(["original", "successor", "mismatch"] as const)(
 );
 
 describe("buildTurnStartParams", () => {
+  it.each(["default", "plan"] as const)(
+    "sends Persistent in both native effort fields without changing %s mode or permissions",
+    (interactionMode) => {
+      const build = (effort: "high" | "persistent") =>
+        Effect.runSync(
+          buildTurnStartParams({
+            threadId: "provider-thread-1",
+            runtimeMode: "approval-required",
+            prompt: "Check the migration",
+            model: "gpt-6.3-astra",
+            serviceTier: "default",
+            effort,
+            interactionMode,
+          }),
+        );
+      const high = build("high");
+      const persistent = build("persistent");
+      assert.equal(persistent.collaborationMode?.mode, interactionMode);
+      assert.deepStrictEqual(persistent, {
+        ...high,
+        effort: "persistent",
+        collaborationMode: {
+          ...high.collaborationMode,
+          settings: { ...high.collaborationMode?.settings, reasoning_effort: "persistent" },
+        },
+      });
+    },
+  );
+
   it("includes plan collaboration mode when requested", () => {
     const params = Effect.runSync(
       buildTurnStartParams({
@@ -2241,14 +2270,14 @@ describe("openCodexThread", () => {
           },
         },
       };
-      for (const effort of ["high", "low"] as const) {
+      for (const effort of ["high", "low", "persistent"] as const) {
         await Effect.runPromise(
           openCodexThread({
             client,
             threadId: ThreadId.make("effort-config"),
             cwd: "/tmp/project",
             runtimeMode: "approval-required",
-            requestedModel: "gpt-6-astra",
+            requestedModel: effort === "persistent" ? "gpt-6.3-astra" : "gpt-6-astra",
             serviceTier: "default",
             effort,
             resumeThreadId,

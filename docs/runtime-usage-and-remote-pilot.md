@@ -6,6 +6,14 @@ Open **Task Atrium** in the sidebar. Choose the environment and project, then se
 
 When Codex or Claude delegates work, the parent conversation groups the native agents in the sidebar. Open an agent to inspect the available activity and give it a local display name. Older conversations can lack reply links. The group grants no execution rights. Its entries refer to native work under the parent. They do not start separate Club Code sessions.
 
+## Select Persistent reasoning
+
+1. In the main composer, select a Codex model that offers Persistent reasoning, such as hosted GPT-6.3 Astra.
+2. Select **Persistent** beside the reasoning effort menu. The menu shows **Persistent** when the option is on.
+3. Send your prompt. To change the effort for a later turn, select a different effort in the menu.
+
+The button and the menu use the same saved effort. High remains the default when available. Persistent does not enable paid speed or change approval settings. It does not restart stopped work.
+
 ## Read cache and generation measurements
 
 Open **Settings > Usage > Detailed token usage**. Choose a role and period, then select a day to inspect the counts. Older usage totals stay intact. Detailed records start with supported reports received after the upgrade.
