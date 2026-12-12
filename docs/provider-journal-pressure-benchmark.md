@@ -72,7 +72,9 @@ The release's oversized search measured 36.894 ms at p95. An experimental partia
 
 The same harness and Node version ran again on `820c24b6`. It admitted 120,000 events at 243.72 writes per second with a write p95 of 10.36 ms. The two pauses occurred at the same points. Replay read 113,333 retained events in 7.057 seconds, verified all three watched records, accounted for 6,666 disposable skips, and durably acknowledged 120,000 with zero remaining lag. Replay page p95 was 14.63 ms. The contended write succeeded in 81.75 ms. The indexed metadata lookup took 0.0193 ms at p95. HTTP heartbeat p95 was 3.37 ms with no failures, timer drift p95 was 1.09 ms, and peak RSS reached 364.08 MiB.
 
-The two candidate runs bracketed the release's write rate. Both used more memory than the release and kept the HTTP heartbeat responsive. These runs do not establish a sustained write throughput improvement or a memory saving.
+A third run on `8415aec4` with the updated accounting and draft-plan schema admitted 347.27 events per second. Write p95 was 5.53 ms and page p95 was 5.49 ms. Replay took 4.235 seconds with the same two pauses, 113,333 records delivered, all three verified, 6,666 disposable skips and zero remaining lag. The contended write succeeded in 83.66 ms. The indexed lookup took 0.013 ms at p95, HTTP heartbeat p95 was 3.36 ms with no failures, and timer drift p95 was 1.08 ms. Peak RSS was 343.63 MiB.
+
+The three candidate runs bracketed the release's write rate. All used more memory than the release and kept the HTTP heartbeat responsive. These runs do not establish a sustained write throughput improvement or a memory saving.
 
 ## Application recovery
 
