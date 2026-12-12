@@ -6092,7 +6092,7 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([]);
   });
 
-  it.each(["idle", "switch", "abort"] as const)(
+  it.each(["idle", "switch", "abort", "stale-exit"] as const)(
     "keeps pending tokens in order across %s",
     async (mode) => {
       const harness = await createHarness({
@@ -6135,6 +6135,37 @@ describe("ProviderRuntimeIngestion", () => {
             s.updateSettings({ enableAssistantStreaming: true }),
           ),
         );
+      }
+      if (mode === "stale-exit") {
+        harness.setProviderSession({
+          provider: base.provider,
+          threadId: base.threadId,
+          activeTurnId: base.turnId,
+          status: "running",
+          runtimeMode: "approval-required",
+          createdAt: base.createdAt,
+          updatedAt: base.createdAt,
+        });
+        harness.emit({
+          ...base,
+          providerInstanceId: ProviderInstanceId.make("other-codex-instance"),
+          type: "turn.aborted",
+          eventId: asEventId("foreign-abort"),
+          payload: { reason: "unrelated" },
+        });
+        harness.emit({
+          provider: base.provider,
+          threadId: base.threadId,
+          createdAt: base.createdAt,
+          type: "session.exited",
+          eventId: asEventId("stale-exit"),
+          payload: {},
+        });
+        await vi.waitFor(() => expect(harness.countSessionInventoryReads()).toBeGreaterThan(0));
+        await harness.drain();
+        const current = (await harness.readModel()).threads.find((t) => t.id === base.threadId);
+        expect(current?.session?.status).toBe("running");
+        expect(current?.messages.map((m) => [m.text, m.streaming])).toEqual([["A", true]]);
       }
       const now = Date.now;
       const time = vi.spyOn(Date, "now").mockImplementation(() => now() + 3 * 3600_000);

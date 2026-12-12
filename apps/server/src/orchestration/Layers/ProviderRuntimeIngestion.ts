@@ -2342,6 +2342,42 @@ const make = Effect.gen(function* () {
       const eventTurnId = toTurnId(event.turnId);
       const activeTurnId = thread.session?.activeTurnId ?? null;
 
+      if (event.type === "session.exited" || event.type === "turn.aborted") {
+        const session = thread.session;
+        const defaultId = defaultInstanceIdForDriver(event.provider);
+        if (
+          session &&
+          (session.providerName !== event.provider ||
+            (event.providerInstanceId ?? defaultId) !== (session.providerInstanceId ?? defaultId))
+        )
+          return;
+        if (
+          event.type === "session.exited" &&
+          activeTurnId &&
+          eventTurnId &&
+          eventTurnId !== activeTurnId
+        )
+          return;
+        if (activeTurnId && !eventTurnId) {
+          // An unscoped exit can arrive from the previous process after a new
+          // one has taken ownership. Never finalize on an unavailable inventory.
+          const inventory = yield* providerService.listSessionsInventory();
+          if (
+            !inventory.available ||
+            inventory.sessions.some(
+              (live) =>
+                live.threadId === thread.id &&
+                (live.activeTurnId != null ||
+                  live.status === "running" ||
+                  live.status === "connecting"),
+            )
+          ) {
+            replayGap = true;
+            return;
+          }
+        }
+      }
+
       if (event.type === "thread.goal.updated" || event.type === "thread.goal.cleared") {
         const goalIsActive =
           event.type === "thread.goal.updated" && event.payload.goal.status === "active";

@@ -1997,6 +1997,14 @@ describe("ClaudeAdapterLive", () => {
       yield* TestClock.adjust(1);
       assert.equal(harness.query.interruptCalls.length, 1);
       assert.deepEqual(harness.query.cancelAsyncMessageCalls, [steerUuid]);
+      const afterReceipt = yield* adapter.steerTurn(steer).pipe(Effect.flip);
+      assert.instanceOf(afterReceipt, ProviderAdapterRequestError);
+      assert.equal(afterReceipt.detail, "Stop confirmation pending");
+      const next = yield* adapter
+        .sendTurn({ threadId: session.threadId, input: "Next prompt" })
+        .pipe(Effect.flip);
+      assert.instanceOf(next, ProviderAdapterRequestError);
+      assert.equal(next.detail, "Stop confirmation pending");
       assert.equal(harness.query.closeCalls, 0);
       assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
     }).pipe(Effect.provide(harness.layer));

@@ -435,6 +435,7 @@ interface ClaudeSessionContext {
   readonly fastModeRequested: boolean;
   turnState: ClaudeTurnState | undefined;
   pendingInterrupt?: ClaudePendingInterrupt;
+  unconfirmedInterruptInputs?: Set<string>;
   deferredTurnResult: ClaudeDeferredTurnResult | undefined;
   /**
    * A context-recovery `/compact` whose turn was already settled from its
@@ -6235,6 +6236,19 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
+  const hasUnconfirmedInterrupt = (context: ClaudeSessionContext) => {
+    if (context.pendingInterrupt !== undefined) return true;
+    // A late negative cancellation is ambiguous. Wait for the original
+    // query's terminal lifecycle frames, never retry or close a successor.
+    if (context.unconfirmedInterruptInputs) {
+      for (const uuid of context.unconfirmedInterruptInputs) {
+        if (context.promptLifecycleByUuid.has(uuid)) return true;
+      }
+      delete context.unconfirmedInterruptInputs;
+    }
+    return false;
+  };
+
   const stopConfirmationPending = () =>
     new ProviderAdapterRequestError({
       provider: PROVIDER,
@@ -6244,7 +6258,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const startTurn = Effect.fn("sendTurn")(function* (input: ProviderSendTurnInput) {
     let context = yield* requireSession(input.threadId);
-    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
@@ -6611,6 +6625,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       if (!ownsTurn() || (yield* Clock.currentTimeMillis) >= interrupt.deadline) {
+        if (isCurrentQuery()) context.unconfirmedInterruptInputs = cancellationCandidates;
         return yield* stopConfirmationPending();
       }
       // A false cancel result is ambiguous once Claude has dequeued a coalesced
@@ -6643,6 +6658,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const pending = pendingTurnStarts.get(threadId);
       const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
       if (turnId !== undefined && turnId !== activeTurnId) {
+        const current = sessions.get(threadId);
+        if (
+          current &&
+          current.session.status === "ready" &&
+          activeTurnId === undefined &&
+          pending === undefined &&
+          !hasUnconfirmedInterrupt(current) &&
+          current.promptLifecycleByUuid.size === 0
+        )
+          return;
         return yield* new ProviderAdapterRequestError({
           provider: PROVIDER,
           method: "turn/interrupt",
@@ -6788,7 +6813,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const pendingStart = pendingTurnStarts.get(input.threadId);
     if (pendingStart !== undefined) yield* Deferred.await(pendingStart.submitted);
     const context = yield* requireSession(input.threadId);
-    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     const turnState = context.turnState;
     const activeTurnId = context.session.activeTurnId ?? turnState?.turnId;
 
@@ -6826,7 +6851,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         detail: `Claude session '${input.threadId}' has no active turn to steer.`,
       });
     }
-    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+    if (hasUnconfirmedInterrupt(context)) return yield* stopConfirmationPending();
     if (
       (input.runtimeMode !== undefined && input.runtimeMode !== context.session.runtimeMode) ||
       (input.interactionMode !== undefined &&
