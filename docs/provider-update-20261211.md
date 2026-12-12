@@ -8,7 +8,6 @@ The regenerated bindings include `modelProvider/default/set`, `thread/sample/tex
 
 The release bundles GPT-6.3 Astra as the catalog default. It also reports different Persistent reasoning and Fast support for Bedrock and Vertex AI. Live model discovery provides the runtime catalog and its model options. Codex 0.176.0 changed the native approval reviewer default, and 0.177.0 improved handling of steers during automatic compaction. These upstream changes apply to Codex runtime behavior. [Codex 0.176.0 release](https://github.com/openai/codex/releases/tag/rust-v0.176.0), [Codex 0.177.0 release](https://github.com/openai/codex/releases/tag/rust-v0.177.0), [Codex 0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3)
 
-
 ### Model controls
 
 On the Windows x64 0.177.3 app-server, the hosted catalog reported GPT-6.3 Astra as its default and offered Low, Medium, High, XHigh, Max, Ultra and Persistent reasoning. Fast was its only paid speed. Club Code defaults to High, 200K context and Standard speed. Astra also offers 272K and 872K context. Paid speed requires the provider instance's Allow paid usage switch.
