@@ -154,7 +154,7 @@ input.on("line", (line) => {
         };
         if (scenario === "mode-before-ack") send(modeUpdate);
         response(id, {});
-        if (scenario === "mode-after-ack") setTimeout(() => send(modeUpdate), 200);
+        if (scenario === "mode-after-ack") setTimeout(() => send(modeUpdate), 1_500);
         else if (scenario !== "mode-before-ack" && scenario !== "mode-no-update") send(modeUpdate);
       }
       break;

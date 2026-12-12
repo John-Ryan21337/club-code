@@ -40,7 +40,6 @@ const MAX_TURN_UPDATES = 8_192;
 const MAX_DELTA_CHARS = 8_192;
 const STARTUP_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MODE_CONFIRMATION_TIMEOUT_MS = 1_000;
 const PROMPT_TIMEOUT_MS = 20 * 60_000;
 const CANCEL_TIMEOUT_MS = 3_000;
 const STOP_REASONS = new Set([
@@ -380,7 +379,7 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
               resolve(update);
             };
             const aborted = () => finish();
-            const timer = setTimeout(finish, MODE_CONFIRMATION_TIMEOUT_MS);
+            const timer = setTimeout(finish, REQUEST_TIMEOUT_MS);
             startup.addEventListener("abort", aborted, { once: true });
             slot.onSetupModeUpdate = finish;
           });
