@@ -2095,11 +2095,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.message.assistant.complete": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      const expected = command.expectedRepairSession;
+      if (expected && (command.expectedAssistantProjection === undefined ||
+        thread.session === null || thread.session.threadId !== expected.threadId ||
+        thread.session.providerInstanceId !== expected.providerInstanceId ||
+        thread.session.providerName !== expected.providerName ||
+        thread.session.activeTurnId !== expected.activeTurnId ||
+        thread.session.updatedAt !== expected.updatedAt ||
+        thread.session.status !== expected.status ||
+        thread.latestTurn?.turnId !== command.turnId || thread.deletedAt !== null ||
+        thread.archivedAt !== null)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type, detail: "The session changed before assistant reconciliation.",
+        });
+      }
       return {
         ...withEventBase({
           aggregateKind: "thread",

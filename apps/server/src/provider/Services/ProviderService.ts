@@ -63,6 +63,8 @@ export interface ProviderThreadReadResult {
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
+  /** The daemon bridge coalesces loss reports until the projection monitor takes them. */
+  readonly takeReplayGap?: () => boolean;
   readonly codexExperimental?: (
     input: CodexExperimentalInput,
   ) => Effect.Effect<CodexExperimentalResult, ProviderServiceError>;

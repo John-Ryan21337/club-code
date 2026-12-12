@@ -407,6 +407,7 @@ const makeRemoteProviderService = Effect.gen(function* () {
         }).pipe(Effect.as(Option.none())),
       ),
     );
+  let gapReported = false;
   let eventCursor = Option.match(initialProjectionState, {
     onNone: () => 0,
     onSome: (state) =>
@@ -416,46 +417,8 @@ const makeRemoteProviderService = Effect.gen(function* () {
       ),
   });
 
-  if (
-    Option.isNone(initialProjectionState) &&
-    remoteCursorProjector === PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR
-  ) {
-    eventCursor = yield* Effect.tryPromise({
-      try: async () => {
-        const health = await readRemoteHealth(daemonConfig);
-        // A newly-upgraded daemon has no dedicated daemon->supervisor cursor yet.
-        // If the supervisor is idle, start near its live tail rather than replaying
-        // every retained historical event into the daemon again. If sessions are
-        // active, prefer correctness and replay from zero because events may have
-        // arrived while the daemon was down.
-        if (health.activeSessionCount > 0) {
-          return 0;
-        }
-        return rewindProviderDaemonCursorForReplay(
-          health.eventCursor,
-          PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-        );
-      },
-      catch: (cause) => toRemoteRequestError("health", cause),
-    }).pipe(
-      Effect.tap((cursor) =>
-        cursor > 0
-          ? Effect.logInfo("provider supervisor event stream bootstrapping near idle tail", {
-              projector: remoteCursorProjector,
-              afterCursor: cursor,
-              replayOverlapEvents: PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-            })
-          : Effect.void,
-      ),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("provider supervisor event cursor bootstrap failed", {
-          projector: remoteCursorProjector,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(0)),
-      ),
-    );
-  }
-
+  // An idle supervisor may just have completed a turn while the daemon
+  // was away. Only an acknowledged durable checkpoint can skip its records.
   if (eventCursor > 0) {
     yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
       projector: remoteCursorProjector,
@@ -477,6 +440,7 @@ const makeRemoteProviderService = Effect.gen(function* () {
               : { idleIntervalMs: PROVIDER_DAEMON_EVENT_IDLE_INTERVAL_MS }),
             onRecord: async (record) => {
               if (isProviderDaemonQuarantineGap(record.event)) {
+                gapReported = true;
                 // The daemon made a durable payload-free forward-progress
                 // decision. Re-read live session inventory before advancing the
                 // bridge cursor so the backend does not infer session truth from
@@ -524,6 +488,11 @@ const makeRemoteProviderService = Effect.gen(function* () {
   );
 
   const service: ProviderServiceShape = {
+    takeReplayGap: () => {
+      const pending = gapReported;
+      gapReported = false;
+      return pending;
+    },
     grantAgentBrowser: (input) =>
       rpc(daemonConfig, { method: "agentBrowserGrant", payload: input }),
     revokeAgentBrowser: (input) =>

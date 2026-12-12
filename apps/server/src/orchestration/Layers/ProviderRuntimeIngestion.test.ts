@@ -5626,6 +5626,44 @@ describe("ProviderRuntimeIngestion", () => {
     await harness.drain();
   }
 
+  it("keeps buffered assistant bytes replayable until a failed projection can commit", async () => {
+    const harness = await createHarness({ serverSettings: { enableAssistantStreaming: false } });
+    const base = {
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T12:00:00.000Z",
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-storage"),
+      itemId: asItemId("item-storage"),
+    };
+    harness.emit(attachProviderDaemonRuntimeEventCursor({
+      ...base,
+      eventId: asEventId("buffered-start"),
+      type: "content.delta",
+      payload: { streamKind: "assistant_text", delta: "durable buffered text" },
+    }, 2_001));
+    await harness.run(Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TRIGGER transient_message_error BEFORE INSERT ON projection_thread_messages
+      BEGIN SELECT RAISE(ABORT, 'temporary fixture write failure'); END`;
+    }));
+    await vi.waitFor(async () => expect(await harness.run(readAccountingCursor)).toBe(2_000));
+    harness.emit(attachProviderDaemonRuntimeEventCursor({
+      ...base, eventId: asEventId("buffered-final"), type:"item.completed",
+      payload:{itemType:"assistant_message",status:"completed"},
+    }, 5_001));
+    await Effect.runPromise(Effect.sleep(150));
+    expect(await harness.run(readAccountingCursor)).toBe(2_000);
+    await harness.run(Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TRIGGER transient_message_error`;
+    }));
+    await vi.waitFor(async () => expect(await harness.run(readAccountingCursor)).toBe(5_001), {timeout:3_000});
+    const thread = (await harness.readModel()).threads.find(thread => thread.id === base.threadId);
+    expect(thread?.messages.filter(message => message.role==="assistant")).toEqual([
+      expect.objectContaining({text:"durable buffered text", streaming:false}),
+    ]);
+  });
+
   it("holds the durable cursor at a failed final accounting write while chat proceeds, then settles replay after restart", async () => {
     const persistenceScope = await Effect.runPromise(Scope.make("sequential"));
     onTestFinished(async () => {
