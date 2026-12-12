@@ -1,0 +1,53 @@
+# Provider journal pressure benchmark
+
+Run this opt-in benchmark from a disposable Club Code checkout with its usual dependencies installed. It uses synthetic events, a fresh database under the checkout's `.task-tmp` directory, and a loopback HTTP endpoint in the same process as the server persistence layer. The benchmark lowers its process priority and deletes the fixture database after SQLite closes.
+
+```powershell
+node scripts/benchmark-provider-journal.ts --label checkout
+```
+
+Use one benchmark process at a time. The default publishes 120,000 events, retains a nominal 50,000 rows, and gives each revision 20 seconds to replay from cursor 1 through the post-write snapshot. The caller finishes any in-progress page before checking the deadline again. Use `--events 128 --capacity 32 --replay-ms 500` for a smoke run. The benchmark sets its own journal capacity and SQLite contention deadline independently of release settings.
+
+## Compare revisions
+
+Extract the same files at each exact commit into distinct directories within the benchmark checkout. Link each archive's workspace packages to that archive so Node resolves its contracts and shared code from the same revision. The archive uses the benchmark checkout's installed third-party dependencies. Compare lockfiles first and use matching dependencies if they differ.
+
+```powershell
+$revision = git rev-parse --verify '16246138^{commit}'
+$short = $revision.Substring(0, 12)
+$source = Join-Path (Get-Location).Path ".task-tmp/benchmark-source-$short"
+$archive = "$source.tar"
+New-Item -ItemType Directory -Path $source -ErrorAction Stop | Out-Null
+git archive --format=tar "--output=$archive" $revision package.json apps/server/package.json apps/server/src packages/contracts packages/shared
+if ($LASTEXITCODE -ne 0) { throw "git archive failed" }
+tar -xf $archive -C $source
+if ($LASTEXITCODE -ne 0) { throw "archive extraction failed" }
+$scopedPackages = Join-Path $source 'node_modules/@cafecode'
+New-Item -ItemType Directory -Path $scopedPackages -Force | Out-Null
+foreach ($package in @('contracts', 'shared')) {
+  New-Item -ItemType Junction -Path (Join-Path $scopedPackages $package) -Target (Join-Path $source "packages/$package") -ErrorAction Stop | Out-Null
+}
+node scripts/benchmark-provider-journal.ts --source-root $source --label $revision
+```
+
+On macOS and Linux, create symlinks for the same two workspace packages inside the extracted source directory. Run the same Node script with the same arguments.
+
+## Read the result
+
+- **Publish** measures sequential calls to the production persistent journal, including encoding and the revision's normal write and prune operations. The runner yields every 32 writes so both SQLite implementations have the same explicit opportunity to serve timers.
+- **Replay** tracks the oldest retained row, initial and remaining lag, measured pages, cursor jumps, and three records for one exact thread and turn. The expected records are an early assistant delta, an assistant item completion, and a genuine turn completion. At the default size the latter two arrive at cursors 59,994 and 59,995. Reaching the boundary can coexist with skipped records.
+- **Responsiveness** samples timer overshoot, loopback HTTP round-trip time, and process RSS at 50 ms intervals. It includes the database worker where the revision owns one. HTTP round-trip timing starts when the heartbeat callback runs, so read it alongside timer overshoot.
+- **Contention** takes a second SQLite connection's write lock for a scheduled 60 ms, then runs one production journal publish with a 150 ms SQLite busy timeout. A blocked main event loop can delay the timer that releases the lock. This measures contention separately from the steady-state publish sample.
+- **Index probe** times the historical oversized-row query for 12 cursors using a bound threshold, adds a matching partial index to the same disposable database, then repeats the bound and literal threshold variants. It reports the query plans and one index build time. The synthetic payloads fit within the canonical size ceiling, so these samples measure searching a retained journal without a matching oversized row.
+
+The workload exercises the persistent journal and SQLite client in one process. Provider history availability, projection correctness, and renderer behavior need separate end-to-end checks. The bounded replay reports the events delivered within its fixed budget.
+
+## Baseline measurement
+
+The `a00e5ae5` run used Windows and Node 24.18.0. It published 120,000 events at 332.5 events per second, with a sampled write p95 of 14.33 ms. The snapshot retained 50,000 records starting at cursor 70,001.
+
+Replay from cursor 1 jumped silently to 70,001, skipping 69,999 events. Within the 20-second window it read 4,392 records and stopped 45,608 cursors behind the snapshot. Page p95 was 43.10 ms. The three selected records had already been pruned, including the genuine turn completion at cursor 59,995.
+
+The contended write succeeded in 84.69 ms. Timer overshoot p95 was 1.20 ms, loopback HTTP p95 was 6.63 ms, and all heartbeat requests succeeded. Peak sampled process RSS was 245.1 MiB. These responsiveness samples span the run, including startup, replay, contention, and the native index probe.
+
+The oversized-row lookup selected the owner/cursor index and took 38.502 ms at p95. Adding the partial index took 37.39 ms. SQLite then selected it for the same bound query and the literal-threshold variant, at p95 values of 0.040 ms and 0.014 ms respectively. These are single-run samples from a synthetic retained journal.
