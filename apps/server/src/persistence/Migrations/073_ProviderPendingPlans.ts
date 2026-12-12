@@ -6,7 +6,7 @@ export default Effect.gen(function* () {
   // A plan may remain open while other conversations cross a retention
   // boundary. Preserve its unfinished text privately, never as an actionable plan.
   yield* sql`CREATE TABLE provider_pending_plans (
-    plan_id TEXT PRIMARY KEY NOT NULL, through_cursor INTEGER NOT NULL,
+    plan_id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, through_cursor INTEGER NOT NULL,
     markdown TEXT NOT NULL, created_at TEXT NOT NULL
   )`;
 });

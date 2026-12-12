@@ -11,6 +11,7 @@ export default Effect.gen(function* () {
       provider_driver TEXT NOT NULL,
       scope_id TEXT NOT NULL CHECK(length(scope_id) = 36),
       revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+      gap_through INTEGER NOT NULL DEFAULT 0,
       snapshot_json TEXT NOT NULL CHECK(length(snapshot_json) <= 131072),
       PRIMARY KEY (provider_driver, scope_id)
     ) STRICT

@@ -126,7 +126,6 @@ interface AssistantTurnSegmentState {
 const TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY = 10_000;
 const TURN_MESSAGE_IDS_BY_TURN_TTL = Duration.minutes(120);
 const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY = 20_000;
-const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_TTL = Duration.minutes(120);
 const BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY = 10_000;
 const PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY = 100_000;
 const PROCESSED_RUNTIME_EVENT_IDS_TTL = Duration.minutes(120);
@@ -136,7 +135,6 @@ const ACCOUNTING_RETRY_INTERVAL = Duration.millis(500);
 const ACCOUNTING_RETRY_LIMIT = 3;
 const ACCOUNTING_RETRY_BATCH_SIZE = 8;
 const MAX_PENDING_ACCOUNTING_OBSERVATIONS = 128;
-const MAX_REBASELINED_ACCOUNTING_SCOPES = 1_024;
 const USAGE_ACCOUNTING_GAP_PROJECTOR = "provider-usage-accounting-gap";
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const STREAMED_MESSAGE_IDS_CACHE_CAPACITY = 20_000;
@@ -1078,7 +1076,10 @@ const make = Effect.gen(function* () {
     retryProjectionSql(Effect.suspend(() => orchestrationEngine.dispatch(command)));
   const replayBarrier = makeBufferedReplayBarrier();
   const sql = yield* SqlClient.SqlClient;
-  const requestActivities = pendingRequestActivities(sql, orchestrationEngine);
+  let replayGap = false;
+  const requestActivities = pendingRequestActivities(sql, orchestrationEngine, () => {
+    replayGap = true;
+  });
   // This map holds only identifiers, never the raw notification.
   const providerCoverage = (event: ProviderRuntimeEvent) => {
     const providerCursor = readProviderDaemonRuntimeEventCursor(event);
@@ -1098,7 +1099,7 @@ const make = Effect.gen(function* () {
     }
   >();
   const pendingPlans = new Map<string, { first: number; last: number }>();
-  const stagedPlans = new Map<string, number>();
+  const stagedPlans = new Map<string, { cursor: number; threadId: ThreadId }>();
   const recovery = yield* makeProviderReplayRecovery;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
@@ -1108,14 +1109,12 @@ const make = Effect.gen(function* () {
   const serverSettingsService = yield* ServerSettingsService;
   const usageStatsRepository = yield* UsageStatsRepository;
   const pendingAccounting: PendingAccountingObservation[] = [];
-  const rebaselinedAccountingScopes = new Set<string>();
   let accountingGapLoaded = false;
   let persistedAccountingGap: number | undefined;
   let pendingAccountingGap: number | undefined;
   let nextAccountingGapWarningAt = 0;
   let scheduledAccountingRetry = false;
   let checkpointScheduled = false;
-  let replayGap = false;
   let nextAccountingRetry = 0;
   let lastPersistedProviderDaemonCursor = 0;
   let pendingProviderDaemonCursor = 0;
@@ -1236,10 +1235,8 @@ const make = Effect.gen(function* () {
         return true;
 
       const { input } = observation;
-      const scope = `${input.provider}:${input.snapshot.scopeId}`;
-      const needsBaseline = gap !== undefined && !rebaselinedAccountingScopes.has(scope);
       const result = yield* usageStatsRepository
-        .recordAccountingSnapshot(needsBaseline ? { ...input, enabled: false } : input)
+        .recordAccountingSnapshot(gap === undefined ? input : { ...input, gapThrough: gap })
         .pipe(
           Effect.as("written" as const),
           Effect.catchTag("UsageAccountingObservationRejected", ({ reason }) =>
@@ -1258,15 +1255,6 @@ const make = Effect.gen(function* () {
               : Effect.succeed("deferred" as const),
           ),
         );
-      if (needsBaseline && result === "written") {
-        // Forgetting a baseline can only cause the next sample to be
-        // watermark-only, so this cache remains bounded without overcounting.
-        if (rebaselinedAccountingScopes.size >= MAX_REBASELINED_ACCOUNTING_SCOPES) {
-          const oldest = rebaselinedAccountingScopes.values().next().value;
-          if (oldest !== undefined) rebaselinedAccountingScopes.delete(oldest);
-        }
-        rebaselinedAccountingScopes.add(scope);
-      }
       return result !== "deferred";
     });
 
@@ -1278,7 +1266,6 @@ const make = Effect.gen(function* () {
       }
       pendingAccountingGap = through;
       pendingAccounting.length = 0;
-      rebaselinedAccountingScopes.clear();
       recordProviderRuntimeIngestionGapSuspected();
       const now = Date.now();
       if (now >= nextAccountingGapWarningAt) {
@@ -1372,7 +1359,7 @@ const make = Effect.gen(function* () {
 
   const bufferedAssistantTextByMessageId = yield* Cache.make<MessageId, string>({
     capacity: BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY,
-    timeToLive: BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_TTL,
+    // An uncommitted buffer owns a replay barrier until a write or explicit cancellation.
     lookup: () => Effect.succeed(""),
   });
   const streamedAssistantMessageIds = yield* Cache.make<MessageId, true>({
@@ -1398,11 +1385,14 @@ const make = Effect.gen(function* () {
       ),
   });
 
-  const bufferedProposedPlanById = yield* Cache.make<string, { text: string; createdAt: string }>({
+  const bufferedProposedPlanById = yield* Cache.make<
+    string,
+    { text: string; createdAt: string; threadId: ThreadId }
+  >({
     capacity: BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY,
     // Uncommitted deltas may wait on an approval indefinitely. A spill
     // evicts text explicitly after it becomes durable.
-    lookup: () => Effect.succeed({ text: "", createdAt: "" }),
+    lookup: () => Effect.die(new Error("plan buffer requires explicit initialization")),
   });
   const processedRuntimeEventIds = yield* Cache.make<string, true>({
     capacity: PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY,
@@ -1748,8 +1738,8 @@ const make = Effect.gen(function* () {
         yield* Cache.getOption(bufferedProposedPlanById, planId),
       );
       if (cached || !stagedPlans.has(planId)) return cached;
-      const [stored] = yield* sql<{ text: string; createdAt: string }>`
-        SELECT markdown AS text, created_at AS createdAt FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
+      const [stored] = yield* sql<{ text: string; createdAt: string; threadId: ThreadId }>`
+        SELECT thread_id AS threadId, markdown AS text, created_at AS createdAt FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
         Effect.mapError(toPersistenceSqlError("provider.pendingPlan:read")),
         retryProjectionSql,
         Effect.orDie,
@@ -1757,10 +1747,16 @@ const make = Effect.gen(function* () {
       return stored;
     });
 
-  const appendBufferedProposedPlan = (planId: string, delta: string, createdAt: string) =>
+  const appendBufferedProposedPlan = (
+    threadId: ThreadId,
+    planId: string,
+    delta: string,
+    createdAt: string,
+  ) =>
     takeBufferedProposedPlan(planId).pipe(
       Effect.flatMap((existing) => {
         return Cache.set(bufferedProposedPlanById, planId, {
+          threadId,
           text: `${existing?.text ?? ""}${delta}`,
           createdAt:
             existing?.createdAt && existing.createdAt.length > 0 ? existing.createdAt : createdAt,
@@ -1811,14 +1807,14 @@ const make = Effect.gen(function* () {
         const plan = yield* takeBufferedProposedPlan(id);
         if (!plan) continue;
         if (stagedPlans.size >= 256 && !stagedPlans.has(id)) break;
-        yield* sql`INSERT INTO provider_pending_plans(plan_id,through_cursor,markdown,created_at)
-        VALUES(${id},${range.last},${plan.text},${plan.createdAt})
+        yield* sql`INSERT INTO provider_pending_plans(plan_id,thread_id,through_cursor,markdown,created_at)
+        VALUES(${id},${plan.threadId},${range.last},${plan.text},${plan.createdAt})
         ON CONFLICT(plan_id) DO UPDATE SET through_cursor=excluded.through_cursor,markdown=excluded.markdown
         WHERE excluded.through_cursor>provider_pending_plans.through_cursor`.pipe(
           Effect.mapError(toPersistenceSqlError("provider.pendingPlan:stage")),
           retryProjectionSql,
         );
-        stagedPlans.set(id, range.last);
+        stagedPlans.set(id, { cursor: range.last, threadId: plan.threadId });
         yield* Cache.invalidate(bufferedProposedPlanById, id);
         pendingPlans.delete(id);
         replayBarrier.release("plan:" + id);
@@ -1938,6 +1934,7 @@ const make = Effect.gen(function* () {
         yield* dispatchProjection({
           type: "thread.message.assistant.complete",
           commandId: providerCommandId(input.event, "assistant-complete-exact", input.messageId),
+          ...providerCoverage(input.event),
           threadId: input.threadId,
           messageId: input.messageId,
           finalText: input.authoritativeFinalText,
@@ -2184,18 +2181,22 @@ const make = Effect.gen(function* () {
       yield* clearBufferedProposedPlan(input.planId);
     });
 
-  const clearTurnStateForSession = (threadId: ThreadId) =>
+  const clearTurnStateForSession = (threadId: ThreadId, onlyTurn?: TurnId) =>
     Effect.gen(function* () {
       const prefix = `${JSON.stringify(threadId)}:`;
-      const proposedPlanPrefix = `plan:${threadId}:`;
+      const matchesTurn = (key: string) =>
+        onlyTurn ? key === providerTurnKey(threadId, onlyTurn) : key.startsWith(prefix);
       const turnKeys = Array.from(yield* Cache.keys(turnMessageIdsByTurnKey));
       const assistantSegmentKeys = Array.from(yield* Cache.keys(assistantSegmentStateByTurnKey));
-      const proposedPlanKeys = Array.from(yield* Cache.keys(bufferedProposedPlanById));
+      const proposedPlanKeys = new Set([
+        ...(yield* Cache.keys(bufferedProposedPlanById)),
+        ...stagedPlans.keys(),
+      ]);
       yield* Effect.forEach(
         turnKeys,
         (key) =>
           Effect.gen(function* () {
-            if (!key.startsWith(prefix)) {
+            if (!matchesTurn(key)) {
               return;
             }
 
@@ -2217,17 +2218,16 @@ const make = Effect.gen(function* () {
       yield* Effect.forEach(
         assistantSegmentKeys,
         (key) =>
-          key.startsWith(prefix)
-            ? Cache.invalidate(assistantSegmentStateByTurnKey, key)
-            : Effect.void,
+          matchesTurn(key) ? Cache.invalidate(assistantSegmentStateByTurnKey, key) : Effect.void,
         { concurrency: 1 },
       ).pipe(Effect.asVoid);
-      yield* Effect.forEach(
-        proposedPlanKeys,
-        (key) =>
-          key.startsWith(proposedPlanPrefix) ? clearBufferedProposedPlan(key) : Effect.void,
-        { concurrency: 1 },
-      ).pipe(Effect.asVoid);
+      for (const key of proposedPlanKeys) {
+        if (onlyTurn && key !== proposedPlanIdForTurn(threadId, onlyTurn)) continue;
+        const owner =
+          stagedPlans.get(key)?.threadId ??
+          Option.getOrUndefined(yield* Cache.getOption(bufferedProposedPlanById, key))?.threadId;
+        if (owner === threadId) yield* clearBufferedProposedPlan(key);
+      }
     });
 
   const getSourceProposedPlanReferenceForPendingTurnStart = Effect.fn(
@@ -2840,8 +2840,8 @@ const make = Effect.gen(function* () {
       if (proposedPlanDelta && proposedPlanDelta.length > 0) {
         const planId = proposedPlanIdFromEvent(event, thread.id);
         const cursor = readProviderDaemonRuntimeEventCursor(event);
-        if (cursor === undefined || cursor > (stagedPlans.get(planId) ?? 0)) {
-          yield* appendBufferedProposedPlan(planId, proposedPlanDelta, now);
+        if (cursor === undefined || cursor > (stagedPlans.get(planId)?.cursor ?? 0)) {
+          yield* appendBufferedProposedPlan(thread.id, planId, proposedPlanDelta, now);
           if (cursor !== undefined) {
             pendingPlans.set(planId, {
               first: pendingPlans.get(planId)?.first ?? cursor,
@@ -3080,7 +3080,10 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "turn.aborted" || event.type === "session.exited") {
-        yield* clearTurnStateForSession(thread.id);
+        yield* clearTurnStateForSession(
+          thread.id,
+          event.type === "turn.aborted" ? eventTurnId : undefined,
+        );
       }
 
       if (event.type === "runtime.error") {
@@ -3375,6 +3378,29 @@ const make = Effect.gen(function* () {
                       cursor,
                       eventType: event.type,
                     });
+                    // An earlier read or flush can fail before we reach the normal activity append.
+                    // Retry only the idempotent display command, never a provider callback.
+                    if (
+                      event.type === "request.opened" ||
+                      event.type === "request.resolved" ||
+                      event.type === "user-input.requested" ||
+                      event.type === "user-input.resolved"
+                    ) {
+                      for (const activity of runtimeEventToActivities(event)) {
+                        const command = {
+                          type: "thread.activity.append",
+                          commandId: providerCommandId(
+                            event,
+                            "thread-activity-append",
+                            activity.id,
+                          ),
+                          threadId: event.threadId,
+                          activity,
+                          createdAt: activity.createdAt,
+                        } as const;
+                        if (isRequestProjection(command)) yield* requestActivities.append(command);
+                      }
+                    }
                     yield* preserveFailedProjection(sql, cursor, event);
                     replayGap = true;
                     yield* Cache.set(
@@ -3477,16 +3503,17 @@ const make = Effect.gen(function* () {
       yield* Effect.forkScoped(requestActivities.monitor);
       const pending = yield* sql<{
         planId: string;
+        threadId: ThreadId;
         cursor: number;
       }>`
-        SELECT plan_id AS "planId", through_cursor AS "cursor"
+        SELECT plan_id AS "planId", thread_id AS "threadId", through_cursor AS "cursor"
         FROM provider_pending_plans LIMIT 256`.pipe(
         Effect.mapError(toPersistenceSqlError("provider.pendingPlan:hydrate")),
         retryProjectionSql,
         Effect.orDie,
       );
       for (const plan of pending) {
-        stagedPlans.set(plan.planId, plan.cursor);
+        stagedPlans.set(plan.planId, { cursor: plan.cursor, threadId: plan.threadId });
       }
       // Rehydrate the bounded process-local continuation index from the
       // message-free command read model. Loading thread detail on every token

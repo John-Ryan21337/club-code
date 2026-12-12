@@ -2,8 +2,25 @@ import type { ProviderRuntimeEvent } from "@cafecode/contracts";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import { isSqlError } from "effect/unstable/sql/SqlError";
 import * as Schedule from "effect/Schedule";
 import { recordProviderRuntimeIngestionRetry } from "../providerDaemon/ProviderRuntimeIngestionProgress.ts";
+
+function isDatabaseLock(error: unknown) {
+  if (!(error && typeof error === "object" && "cause" in error && isSqlError(error.cause)))
+    return false;
+  const reason = error.cause.reason;
+  if (reason._tag === "LockTimeoutError") return true;
+  // node:sqlite can supply only errcode when used without the worker.
+  const native = reason.cause;
+  return (
+    !!native &&
+    typeof native === "object" &&
+    "errcode" in native &&
+    typeof native.errcode === "number" &&
+    [5, 6].includes(native.errcode & 0xff)
+  );
+}
 
 // Retry the exact SQL-backed read or idempotent command, not the event handler.
 // Handler replay might append the same token to a mutable buffer twice. Never
@@ -16,7 +33,10 @@ export function retryProjectionSql<A, E extends { readonly _tag: string }, R>(
     while (true) {
       const result = yield* Effect.result(operation);
       if (Result.isSuccess(result)) return result.success;
-      if (result.failure._tag !== "PersistenceSqlError" || attempts >= 6) {
+      if (
+        result.failure._tag !== "PersistenceSqlError" ||
+        (attempts >= 6 && !isDatabaseLock(result.failure))
+      ) {
         return yield* Effect.fail(result.failure);
       }
       recordProviderRuntimeIngestionRetry();

@@ -181,8 +181,8 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
             Effect.mapError(rejectObservation),
           );
           const day = yield* decodeDay(input.day).pipe(Effect.mapError(rejectObservation));
-          const rows = yield* sql<{ revision: number; snapshot_json: string }>`
-        SELECT revision, snapshot_json FROM usage_accounting_checkpoints
+          const rows = yield* sql<{ revision: number; snapshot_json: string; gap_through: number }>`
+        SELECT revision, snapshot_json, gap_through FROM usage_accounting_checkpoints
         WHERE provider_driver = ${input.provider} AND scope_id = ${snapshot.scopeId}
       `;
           const checkpoint = rows[0];
@@ -204,7 +204,12 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
           if (processed > MAX_PROCESSED_TOKENS_PER_OBSERVATION) {
             return yield* Effect.fail(rejectObservation());
           }
-          if (input.enabled && deltas.length > 0) {
+          // A genuinely new epoch starts at revision one with no skipped work.
+          // Older scopes need one watermark after a gap, even across restarts.
+          const gapThrough = Math.max(input.gapThrough ?? 0, checkpoint?.gap_through ?? 0);
+          const needsBaseline =
+            gapThrough > (checkpoint?.gap_through ?? 0) && snapshot.revision > 1;
+          if (input.enabled && !needsBaseline && deltas.length > 0) {
             const capacity = yield* sql<{ id: number }>`
           UPDATE usage_accounting_capacity SET processed_tokens = processed_tokens + ${processed}
           WHERE id = 1 AND processed_tokens <= 9007199254740991 - ${processed}
@@ -237,10 +242,10 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
           // next accepted revision must only count work after this observation.
           const encoded = yield* encodeSnapshotJson(snapshot);
           yield* sql`
-        INSERT INTO usage_accounting_checkpoints (provider_driver, scope_id, revision, snapshot_json)
-        VALUES (${input.provider}, ${snapshot.scopeId}, ${snapshot.revision}, ${encoded})
+        INSERT INTO usage_accounting_checkpoints (provider_driver, scope_id, revision, snapshot_json, gap_through)
+        VALUES (${input.provider}, ${snapshot.scopeId}, ${snapshot.revision}, ${encoded}, ${gapThrough})
         ON CONFLICT (provider_driver, scope_id) DO UPDATE SET
-          revision = excluded.revision, snapshot_json = excluded.snapshot_json
+          revision = excluded.revision, snapshot_json = excluded.snapshot_json, gap_through = excluded.gap_through
       `;
         }),
       )

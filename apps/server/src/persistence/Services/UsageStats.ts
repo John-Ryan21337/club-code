@@ -89,6 +89,7 @@ export interface UsageStatsRepositoryShape {
     readonly day: UsageStatsDayKey;
     readonly provider: ProviderDriverKind;
     readonly enabled: boolean;
+    readonly gapThrough?: number;
     readonly snapshot: UsageAccountingSnapshot;
   }) => Effect.Effect<void, ProjectionRepositoryError | UsageAccountingObservationRejected>;
 }

@@ -30,6 +30,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import {
@@ -350,6 +351,24 @@ export function remoteProviderCursorProjectorForConfig(config: {
     : PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR;
 }
 
+// Once checkpointed, individual message coverage can be garbage-collected.
+// Only an absent row means zero. A failed read must leave the bridge waiting.
+export const readInitialProviderCursor = <E>(
+  read: Effect.Effect<Option.Option<{ readonly lastAppliedSequence: number }>, E>,
+) =>
+  read.pipe(
+    Effect.tapError(() => Effect.logWarning("provider daemon checkpoint unavailable, retrying")),
+    Effect.retry({ schedule: Schedule.spaced("1 second") }),
+    Effect.orDie,
+    Effect.map(
+      Option.match({
+        onNone: () => 0,
+        onSome: (state: { readonly lastAppliedSequence: number }) =>
+          Math.max(0, Math.trunc(state.lastAppliedSequence)),
+      }),
+    ),
+  );
+
 /** Attach the durable consumer before opening remote replay. Merely having a
  * usage/settings observer on the hot PubSub does not mean canonical ingestion
  * is ready: replay published during layer construction would otherwise vanish. */
@@ -391,35 +410,20 @@ const makeRemoteProviderService = Effect.gen(function* () {
   const bridge = yield* makeRemoteProviderEventBridge(bridgeQueueCapacity);
   const publishContext = yield* Effect.context<never>();
   const publishRuntimeEvent = Effect.runPromiseWith(publishContext);
-  const initialProjectionState = yield* projectionStateRepository
-    .getByProjector({ projector: remoteCursorProjector })
-    .pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("provider daemon event cursor read failed", {
-          projector: remoteCursorProjector,
-          cause: Cause.pretty(cause),
-        }).pipe(Effect.as(Option.none())),
-      ),
-    );
-  let eventCursor = Option.match(initialProjectionState, {
-    onNone: () => 0,
-    // The durable checkpoint already stops before any uncommitted text.
-    // Rewinding an arbitrary window could append committed tokens twice
-    // when a restarted process chooses different coalescing boundaries.
-    onSome: (state) => Math.max(0, Math.trunc(state.lastAppliedSequence)),
-  });
-
-  // An idle supervisor may just have completed a turn while the daemon
-  // was away. Only an acknowledged durable checkpoint can skip its records.
-  if (eventCursor > 0) {
-    yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
-      projector: remoteCursorProjector,
-      afterCursor: eventCursor,
-    });
-  }
-
   yield* Effect.gen(function* () {
     yield* bridge.awaitCanonicalConsumer;
+    let eventCursor = yield* readInitialProviderCursor(
+      projectionStateRepository.getByProjector({ projector: remoteCursorProjector }),
+    );
+    // An idle supervisor may just have completed a turn while the daemon
+    // was away. Only an acknowledged durable checkpoint can skip its records.
+    if (eventCursor > 0) {
+      yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
+        projector: remoteCursorProjector,
+        afterCursor: eventCursor,
+      });
+    }
+
     while (true) {
       yield* Effect.tryPromise({
         try: (signal) =>

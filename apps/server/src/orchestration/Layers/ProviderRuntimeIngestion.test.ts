@@ -16,6 +16,7 @@ import {
 } from "@cafecode/contracts";
 import {
   ApprovalRequestId,
+  RuntimeRequestId,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
@@ -6091,100 +6092,198 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([]);
   });
 
-  it("does not append committed B twice when replay regroups a chunk after a crash", async () => {
+  it.each([false, true])(
+    "does not append committed B twice after a crash (exact final %s)",
+    async (exact) => {
+      const scope = await Effect.runPromise(Scope.make("sequential"));
+      onTestFinished(async () => {
+        await stopHarness();
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+      });
+      const persistence = Layer.succeedContext(
+        await Effect.runPromise(Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(scope))),
+      );
+      const options = { persistence, serverSettings: { enableAssistantStreaming: true } };
+      const base = {
+        threadId: asThreadId("thread-1"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T12:00:01.000Z",
+        turnId: asTurnId("turn-regroup"),
+      };
+      const delta = (cursor: number, text: string) =>
+        attachProviderDaemonRuntimeEventCursor(
+          {
+            ...base,
+            type: "content.delta",
+            itemId: RuntimeItemId.make("regroup"),
+            eventId: asEventId("piece-" + cursor),
+            payload: { streamKind: "assistant_text", delta: text },
+          },
+          cursor,
+        );
+      const pin = attachProviderDaemonRuntimeEventCursor(
+        {
+          ...base,
+          type: "turn.proposed.delta",
+          eventId: asEventId("uncommitted-plan"),
+          payload: { delta: "private" },
+        },
+        2002,
+      );
+      const first = await createHarness(options);
+      first.emit(
+        attachProviderDaemonRuntimeEventCursor(
+          { ...base, eventId: asEventId("regroup-start"), type: "turn.started", payload: {} },
+          2000,
+        ),
+      );
+      first.emit(delta(2001, "A"));
+      first.emit(pin);
+      first.emit(delta(2003, "B"));
+      const boundary = exact
+        ? attachProviderDaemonRuntimeEventCursor(
+            exactCodexCompletion({
+              turnId: base.turnId,
+              eventId: "regroup-exact",
+              itemId: asItemId("regroup"),
+              text: "AB",
+              createdAt: base.createdAt,
+            }),
+            2004,
+          )
+        : delta(2004, "C\n");
+      first.emit(boundary);
+      await waitForThread(
+        first.readModel,
+        (t) =>
+          t.messages[0]?.text === (exact ? "AB" : "ABC\n") && t.messages[0]?.streaming === !exact,
+      );
+      await stopHarness();
+      const next = await createHarness(options);
+      expect(await next.run(readAccountingCursor)).toBe(2001);
+      next.emit(pin);
+      next.emit(delta(2003, "B"));
+      next.emit(boundary);
+      if (exact) {
+        next.emit(
+          attachProviderDaemonRuntimeEventCursor(
+            {
+              ...base,
+              type: "turn.completed",
+              eventId: asEventId("regroup-finish"),
+              payload: { state: "completed" },
+            },
+            2005,
+          ),
+        );
+        const settled = await waitForThread(next.readModel, (t) => t.session?.status === "ready");
+        expect(settled.messages.map((m) => m.text)).toEqual(["AB"]);
+        return;
+      }
+      next.emit(delta(2005, "D\n"));
+      const done = await waitForThread(
+        next.readModel,
+        (t) => t.messages[0]?.text.endsWith("D\n") === true,
+      );
+      expect(done.messages.map((m) => m.text)).toEqual(["ABC\nD\n"]);
+    },
+  );
+
+  it("cleans up only the aborted turn's spilled plan after reopening storage", async () => {
     const scope = await Effect.runPromise(Scope.make("sequential"));
     onTestFinished(async () => {
       await stopHarness();
       await Effect.runPromise(Scope.close(scope, Exit.void));
     });
-    const persistence = Layer.succeedContext(
-      await Effect.runPromise(Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(scope))),
+    const storage = await Effect.runPromise(
+      Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(scope)),
     );
-    const options = { persistence, serverSettings: { enableAssistantStreaming: true } };
-    const base = {
-      threadId: asThreadId("thread-1"),
+    const plans = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{
+        id: string;
+      }>`SELECT plan_id AS id FROM provider_pending_plans ORDER BY plan_id`;
+    });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO provider_pending_plans(plan_id, thread_id,through_cursor,markdown,created_at)
+        VALUES ('plan:thread-1:turn:old', 'thread-1',1,'draft','2026-01-01T00:00:00.000Z'),
+        ('plan:thread-1:turn:new', 'thread-1',2,'active','2026-01-01T00:00:00.000Z')`;
+      }).pipe(Effect.provide(storage)),
+    );
+    const harness = await createHarness({ persistence: Layer.succeedContext(storage) });
+    harness.emit({
+      type: "turn.aborted",
       provider: ProviderDriverKind.make("codex"),
-      createdAt: "2026-01-01T12:00:01.000Z",
-      turnId: asTurnId("turn-regroup"),
-    };
-    const delta = (cursor: number, text: string) =>
-      attachProviderDaemonRuntimeEventCursor(
-        {
-          ...base,
-          type: "content.delta",
-          itemId: RuntimeItemId.make("regroup"),
-          eventId: asEventId("piece-" + cursor),
-          payload: { streamKind: "assistant_text", delta: text },
-        },
-        cursor,
-      );
-    const pin = attachProviderDaemonRuntimeEventCursor(
-      {
-        ...base,
-        type: "turn.proposed.delta",
-        eventId: asEventId("uncommitted-plan"),
-        payload: { delta: "private" },
-      },
-      2002,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("old"),
+      eventId: asEventId("abort-old"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+      payload: { reason: "cancelled" },
+    });
+    await vi.waitFor(async () =>
+      expect(await harness.run(plans)).toEqual([{ id: "plan:thread-1:turn:new" }]),
     );
-    const first = await createHarness(options);
-    first.emit(delta(2001, "A"));
-    first.emit(pin);
-    first.emit(delta(2003, "B"));
-    first.emit(delta(2004, "C\n"));
-    await waitForThread(first.readModel, (t) => t.messages[0]?.text === "ABC\n");
-    await stopHarness();
-    const next = await createHarness(options);
-    expect(await next.run(readAccountingCursor)).toBe(2001);
-    next.emit(pin);
-    next.emit(delta(2003, "B"));
-    next.emit(delta(2004, "C\n"));
-    next.emit(delta(2005, "D\n"));
-    const done = await waitForThread(
-      next.readModel,
-      (t) => t.messages[0]?.text.endsWith("D\n") === true,
-    );
-    expect(done.messages.map((m) => m.text)).toEqual(["ABC\nD\n"]);
   });
 
-  it("retries request display and resolution in order after a prolonged projection outage", async () => {
-    let blocked = true;
-    const harness = await createHarness({
-      failDispatch: (command) => command.type === "thread.activity.append" && blocked,
-    });
-    const base = {
-      provider: ProviderDriverKind.make("codex"),
-      threadId: asThreadId("thread-1"),
-      createdAt: "2026-01-01T00:00:01.000Z",
-      requestId: ApprovalRequestId.make("queued-display"),
-    };
-    harness.emit({
-      ...base,
-      type: "request.opened",
-      eventId: asEventId("open-pending"),
-      payload: { requestType: "command_execution_approval" },
-    });
-    harness.emit({
-      ...base,
-      type: "request.resolved",
-      eventId: asEventId("resolve-pending"),
-      payload: { requestType: "command_execution_approval", decision: "decline" },
-    });
-    const queueSize = Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return (yield* sql`SELECT command_id FROM provider_pending_activities`).length;
-    });
-    await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(2));
-    await vi.waitFor(() => expect(harness.rejectedCommands.length).toBeGreaterThan(1), {
-      timeout: 3500,
-    });
-    blocked = false;
-    await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(0), { timeout: 4000 });
-    const thread = (await harness.readModel()).threads.find((entry) => entry.id === base.threadId);
-    expect(
-      thread?.activities.filter((row) => row.kind.startsWith("approval.")).map((row) => row.kind),
-    ).toEqual(["approval.requested", "approval.resolved"]);
-  });
+  it.each([false, true])(
+    "retries request display and resolution in order after a prolonged projection outage (failed shell read %s)",
+    async (failRead) => {
+      let failNext = false;
+      let blocked = true;
+      const harness = await createHarness({
+        wrapThreadShellRead: (read) =>
+          Effect.suspend(() => {
+            if (!failNext) return read;
+            failNext = false;
+            return Effect.die(new Error("shell unavailable"));
+          }),
+        failDispatch: (command) => command.type === "thread.activity.append" && blocked,
+      });
+      const base = {
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        createdAt: "2026-01-01T00:00:01.000Z",
+        requestId: RuntimeRequestId.make("queued-display"),
+      };
+      failNext = failRead;
+      harness.emit(
+        attachProviderDaemonRuntimeEventCursor(
+          {
+            ...base,
+            type: "request.opened",
+            eventId: asEventId("open-pending"),
+            payload: { requestType: "command_execution_approval" },
+          },
+          2001,
+        ),
+      );
+      harness.emit({
+        ...base,
+        type: "request.resolved",
+        eventId: asEventId("resolve-pending"),
+        payload: { requestType: "command_execution_approval", decision: "decline" },
+      });
+      const queueSize = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return (yield* sql`SELECT command_id FROM provider_pending_activities`).length;
+      });
+      await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(2));
+      expect(failNext).toBe(false);
+      await vi.waitFor(() => expect(harness.rejectedCommands.length).toBeGreaterThan(1), {
+        timeout: 3500,
+      });
+      blocked = false;
+      await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(0), { timeout: 4000 });
+      const thread = (await harness.readModel()).threads.find(
+        (entry) => entry.id === base.threadId,
+      );
+      expect(
+        thread?.activities.filter((row) => row.kind.startsWith("approval.")).map((row) => row.kind),
+      ).toEqual(["approval.requested", "approval.resolved"]);
+    },
+  );
 
   it("isolates a rejected event durably without pinning the next projection", async () => {
     const harness = await createHarness({
@@ -6408,6 +6507,12 @@ describe("ProviderRuntimeIngestion", () => {
     await emitAccountingFence(restarted, 10_500);
     expect(await restarted.run(readAccountingInput)).toEqual([57]);
     expect(await restarted.run(readAccountingCursor)).toBe(10_500);
+    await stopHarness();
+    const again = await createHarness({ persistence });
+    again.emit(accountingObservation(133, 311, 10_501));
+    again.emit(accountingObservation(1, 20, 10_502, "77536999-7c94-4d17-87ba-afa5cc6f169f"));
+    await emitAccountingFence(again, 12_000);
+    expect(await again.run(readAccountingInput)).toEqual([81]);
   });
 
   it("releases the checkpoint after bounded accounting retries even if the failed row is the tail", async () => {

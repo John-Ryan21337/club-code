@@ -23,6 +23,7 @@ const decode = Schema.decodeUnknownExit(Schema.fromJsonString(OrchestrationComma
 export function pendingRequestActivities(
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
+  onDelivered: () => void,
 ) {
   const append = (command: Append) =>
     Effect.gen(function* () {
@@ -91,9 +92,21 @@ export function pendingRequestActivities(
       const result = yield* Effect.exit(engine.dispatch(parsed.value));
       if (result._tag === "Failure") {
         if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
+        // A thread may have been explicitly deleted during an outage. Only
+        // a durable tombstone makes a deferred request permanently obsolete.
+        // An absent projection may just be lagging and must remain queued.
+        const removed = yield* sql`DELETE FROM provider_pending_activities
+          WHERE thread_id=${row.threadId} AND EXISTS (
+            SELECT 1 FROM projection_threads WHERE thread_id=${row.threadId} AND deleted_at IS NOT NULL
+          ) RETURNING ordinal`;
+        if (removed.length)
+          yield* Effect.logInfo("retired deferred displays for a deleted thread", {
+            count: removed.length,
+          });
         continue;
       }
       yield* sql`DELETE FROM provider_pending_activities WHERE ordinal=${row.ordinal} AND command_id=${row.commandId}`;
+      onDelivered();
     }
   });
   return {

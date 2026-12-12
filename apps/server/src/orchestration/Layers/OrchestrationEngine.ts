@@ -181,11 +181,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               const command = envelope.command;
               if (command.type === "thread.session.reconcile-terminal") {
                 const { threadId, turnId } = command;
-                const [thread, session, turn, pending] = yield* Effect.all([
+                const [thread, session, turn, pending, deferredRequests] = yield* Effect.all([
                   projectionThreadRepository.getById({ threadId }),
                   projectionThreadSessionRepository.getByThreadId({ threadId }),
                   projectionTurnRepository.getByTurnId({ threadId, turnId }),
                   projectionTurnRepository.getPendingTurnStartByThreadId({ threadId }),
+                  sql`SELECT 1 FROM provider_pending_activities WHERE thread_id=${threadId} LIMIT 1`,
                 ]);
                 if (
                   Option.isNone(thread) ||
@@ -193,6 +194,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   thread.value.pendingApprovalCount > 0 ||
                   thread.value.pendingUserInputCount > 0 ||
                   Option.isSome(pending) ||
+                  deferredRequests.length > 0 ||
                   !canReconcileTerminalSession(
                     {
                       id: thread.value.threadId,
