@@ -13,7 +13,8 @@
   TurnId,
 } from "@cafecode/contracts";
 import {
-  isAcpChatProviderKind,
+  GROK_API_DRIVER_KIND,
+  isChatOnlyProviderKind,
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -130,7 +131,7 @@ import { proposedPlanTitle } from "../../proposedPlan";
 import { getProviderInteractionModeToggle } from "../../providerModels";
 import {
   deriveProviderInstanceEntries,
-  needsAcpChatMode,
+  needsSupervisedChatMode,
   resolveProviderDriverKindForInstanceSelection,
   sortProviderInstanceEntries,
   type ProviderInstanceEntry,
@@ -345,7 +346,7 @@ const ComposerFooterModeControls = memo(function ComposerFooterModeControls(prop
         </>
       ) : null}
 
-      {!isClaude && !isAcpChatProviderKind(props.provider) ? (
+      {!isClaude && !isChatOnlyProviderKind(props.provider) ? (
         <Select
           value={props.runtimeMode}
           onValueChange={(value) => props.onRuntimeModeChange(value!)}
@@ -434,6 +435,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   canQueueDuringHandoff: boolean;
   pendingStatusLabel: string | null;
   preserveComposerFocusOnPointerDown?: boolean;
+  sendLabel?: string | undefined;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
   onImplementPlanInNewThread: () => void;
@@ -462,6 +464,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         hasSendableContent={props.hasSendableContent}
         canQueueDuringHandoff={props.canQueueDuringHandoff}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
+        sendLabel={props.sendLabel}
         onPreviousPendingQuestion={props.onPreviousPendingQuestion}
         onInterrupt={props.onInterrupt}
         onImplementPlanInNewThread={props.onImplementPlanInNewThread}
@@ -1064,7 +1067,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       explicitSelectedInstanceId,
     ) ?? ProviderDriverKind.make("codex");
   const selectedProvider: ProviderDriverKind = lockedProvider ?? unlockedSelectedProvider;
-  const isAcpChatProvider = isAcpChatProviderKind(selectedProvider);
+  const isChatOnlyProvider = isChatOnlyProviderKind(selectedProvider);
+  const isGrokApi = selectedProvider === GROK_API_DRIVER_KIND;
+  const sendLabel = isGrokApi ? "Send to paid xAI API" : undefined;
   const lockedContinuationGroupKey = useMemo((): string | null => {
     if (!lockedProvider || !activeThread) return null;
     const lockedInstanceId =
@@ -1216,9 +1221,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerProviderControls = useMemo(
     () => ({
       showInteractionModeToggle:
-        !isAcpChatProvider && getProviderInteractionModeToggle(providerStatuses, selectedProvider),
+        !isChatOnlyProvider && getProviderInteractionModeToggle(providerStatuses, selectedProvider),
     }),
-    [providerStatuses, isAcpChatProvider, selectedProvider],
+    [providerStatuses, isChatOnlyProvider, selectedProvider],
   );
   const handleClaudePermissionModeChange = useCallback(
     (mode: ClaudePermissionMode) => {
@@ -3193,7 +3198,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         onAcceptFile={acceptComposerCameraFile}
         onRequestSystemCamera={openComposerSystemCameraPicker}
       />
-      {needsAcpChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+      {isGrokApi ? (
+        <p className="px-2 pb-1.5 text-xs text-muted-foreground">
+          Sends text to the external xAI API. xAI can charge for each request.
+        </p>
+      ) : null}
+      {needsSupervisedChatMode(selectedProvider, runtimeMode, interactionMode) ? (
         <div className="flex flex-wrap items-center gap-2 px-2 pb-1.5 text-xs text-muted-foreground">
           <span>This provider requires Supervised chat.</span>
           <Button
@@ -3608,6 +3618,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={composerSendState.hasSendableContent}
                     canQueueDuringHandoff={!isVideoReferenceBusy}
+                    sendLabel={sendLabel}
                     preserveComposerFocusOnPointerDown
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryAction}
@@ -3711,13 +3722,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   threadTarget={composerDraftTarget}
                   paidUsagePolicy={selectedProviderStatus?.paidUsagePolicy}
                 />
-                {isAcpChatProvider &&
-                !needsAcpChatMode(selectedProvider, runtimeMode, interactionMode) ? (
+                {isChatOnlyProvider &&
+                !needsSupervisedChatMode(selectedProvider, runtimeMode, interactionMode) ? (
                   <span
                     className="inline-flex shrink-0 items-center gap-1 px-2 text-xs text-muted-foreground"
                     title={
-                      selectedProvider === "grok"
-                        ? "Grok Build uses read-only access."
+                      isGrokApi
+                        ? "Grok API accepts text only."
                         : "The provider CLI controls tool permissions."
                     }
                   >
@@ -3726,7 +3737,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   </span>
                 ) : null}
                 {isComposerFooterCompact ? (
-                  !isAcpChatProvider || showPlanSidebarToggle ? (
+                  !isChatOnlyProvider || showPlanSidebarToggle ? (
                     <CompactComposerControlsMenu
                       activePlan={showPlanSidebarToggle}
                       provider={selectedProvider}
@@ -3798,6 +3809,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   hasSendableContent={composerSendState.hasSendableContent}
                   canQueueDuringHandoff={!isVideoReferenceBusy}
                   pendingStatusLabel={composerPendingStatusLabel}
+                  sendLabel={sendLabel}
                   preserveComposerFocusOnPointerDown
                   onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                   onInterrupt={handleInterruptPrimaryAction}

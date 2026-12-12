@@ -11,7 +11,13 @@
  * store.
  */
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import { ServerSettings, type ServerSettingsPatch } from "@cafecode/contracts";
+import {
+  GROK_API_DRIVER_KIND,
+  GROK_API_KEY_NAME,
+  ProviderInstanceId,
+  ServerSettings,
+  type ServerSettingsPatch,
+} from "@cafecode/contracts";
 import {
   type ClientSettingsPatch,
   type ClientSettings,
@@ -222,7 +228,25 @@ async function applyUnifiedSettingsPatch(patch: Partial<UnifiedSettings>): Promi
       trackServerSettingsWrite(async () => {
         if (currentServerConfig) {
           const previousSettings = currentServerConfig.settings;
-          const optimisticSettings = applyServerSettingsPatch(previousSettings, serverPatch);
+          const providerInstances =
+            serverPatch.providerInstances === undefined
+              ? undefined
+              : { ...serverPatch.providerInstances };
+          for (const [id, instance] of Object.entries(providerInstances ?? {})) {
+            if (!providerInstances || instance.driver !== GROK_API_DRIVER_KIND) continue;
+            const key = instance.environment?.find(
+              (variable) => variable.name === GROK_API_KEY_NAME,
+            );
+            if (!key?.value) continue;
+            providerInstances[ProviderInstanceId.make(id)] = {
+              ...instance,
+              environment: [{ ...key, value: "", sensitive: true, valueRedacted: true }],
+            };
+          }
+          const optimisticSettings = applyServerSettingsPatch(previousSettings, {
+            ...serverPatch,
+            ...(providerInstances ? { providerInstances } : {}),
+          });
           markPatchRevision(serverPatch, serverFieldRevisions, revision);
           applySettingsUpdated(optimisticSettings);
           await ensureLocalApi()

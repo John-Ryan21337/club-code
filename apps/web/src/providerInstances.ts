@@ -14,7 +14,7 @@
  */
 import {
   defaultInstanceIdForDriver,
-  isAcpChatProviderKind,
+  isChatOnlyProviderKind,
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
   type ProviderInstanceConfig,
@@ -28,13 +28,13 @@ import {
 
 import { formatProviderDriverKindLabel } from "./providerModels";
 
-export function needsAcpChatMode(
+export function needsSupervisedChatMode(
   provider: ProviderDriverKind,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
 ): boolean {
   return (
-    isAcpChatProviderKind(provider) &&
+    isChatOnlyProviderKind(provider) &&
     (runtimeMode !== "approval-required" || interactionMode !== "default")
   );
 }

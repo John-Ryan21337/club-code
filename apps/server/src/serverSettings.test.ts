@@ -3,6 +3,8 @@ import {
   CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
   DEFAULT_LM_STUDIO_BASE_URL,
   DEFAULT_SERVER_SETTINGS,
+  GROK_API_DRIVER_KIND,
+  GROK_API_KEY_NAME,
   ProviderDriverKind,
   ProviderInstanceId,
   ServerSettings,
@@ -545,6 +547,73 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         "sk-or-secret",
       );
     }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
+  it.effect(
+    "validates Grok API secrets before writing and reads fresh consent for the exact instance",
+    () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsService;
+        const config = yield* ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("grokApi_fixture");
+        const otherId = ProviderInstanceId.make("grokApi_other");
+        const key = { name: GROK_API_KEY_NAME, value: "xai-fixture-key", sensitive: true };
+        const instance = {
+          driver: GROK_API_DRIVER_KIND,
+          enabled: true,
+          config: { model: "grok-fixture" },
+          environment: [key],
+        };
+
+        const withoutConsent = yield* settings.updateSettings({
+          providerInstances: { [instanceId]: instance },
+        });
+        assert.isUndefined(yield* settings.readGrokApiCredentials(instanceId));
+        const masked = redactServerSettingsForClient(withoutConsent).providerInstances[instanceId]!;
+        assert.deepEqual(masked.environment, [{ ...key, value: "", valueRedacted: true }]);
+        yield* settings.updateSettings({
+          providerInstances: {
+            [instanceId]: { ...masked, config: { model: "grok-fixture", allowPaidUsage: true } },
+          },
+          textGenerationModelSelection: { instanceId, model: "grok-fixture" },
+        });
+        assert.deepEqual(yield* settings.readGrokApiCredentials(instanceId), {
+          model: "grok-fixture",
+          key: key.value,
+        });
+        assert.isUndefined(yield* settings.readGrokApiCredentials(otherId));
+        assert.notEqual(
+          (yield* settings.getSettings).textGenerationModelSelection.instanceId,
+          instanceId,
+        );
+
+        const persisted = yield* fs.readFileString(config.settingsPath);
+        assert.notInclude(persisted, key.value);
+        for (const invalid of [
+          { ...instance, environment: [{ ...key, sensitive: false }] },
+          { ...instance, environment: [key, { ...key, name: "xai_api_key" }] },
+          { ...instance, environment: [{ ...key, value: "x".repeat(513) }] },
+          { ...instance, config: { model: "grok-fixture", apiKey: key.value } },
+        ]) {
+          const error = yield* settings
+            .updateSettings({ providerInstances: { [instanceId]: invalid } })
+            .pipe(Effect.flip);
+          assert.notInclude(error.detail, key.value);
+          assert.equal(yield* fs.readFileString(config.settingsPath), persisted);
+        }
+
+        // A second process may write the durable file before this reader sees a watcher event.
+        const revoked = persisted.replace('"allowPaidUsage": true', '"allowPaidUsage": false');
+        assert.notEqual(revoked, persisted);
+        yield* fs.writeFileString(config.settingsPath, revoked);
+        assert.isUndefined(yield* settings.readGrokApiCredentials(instanceId));
+        yield* fs.writeFileString(
+          config.settingsPath,
+          persisted.replace('"value": ""', `"value": "${key.value}"`),
+        );
+        assert.isUndefined(yield* settings.readGrokApiCredentials(instanceId));
+      }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
   it.effect("redacts OpenCode server passwords from client settings", () =>

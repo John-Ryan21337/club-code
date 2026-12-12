@@ -3198,7 +3198,7 @@ describe("settings panels", () => {
       </AppAtomRegistryProvider>,
     );
 
-    for (const name of ["Gemini (Antigravity CLI)", "Grok Build", "Axiom"]) {
+    for (const name of ["Gemini (Antigravity CLI)", "Grok API (paid)", "Axiom"]) {
       await expect
         .element(page.getByRole("heading", { name, exact: true }))
         .not.toBeInTheDocument();
@@ -3223,6 +3223,68 @@ describe("settings panels", () => {
         },
       });
     });
+  });
+
+  it("adds Grok API disabled and keeps its paid consent and key controls separate", async () => {
+    const updateSettings = vi.fn<LocalApi["server"]["updateSettings"]>().mockResolvedValue({
+      ...DEFAULT_SERVER_SETTINGS,
+    });
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        setClientSettings: vi.fn().mockResolvedValue(undefined),
+      },
+      server: { updateSettings },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    mounted = await render(
+      <AppAtomRegistryProvider>
+        <ProviderSettingsPanel />
+      </AppAtomRegistryProvider>,
+    );
+
+    await page.getByRole("button", { name: "Add provider instance" }).click();
+    await page.getByRole("radio", { name: "Grok API (paid)" }).click();
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByPlaceholder("e.g. Work").fill("Paid test");
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByLabelText("xAI model ID").fill("grok-fixture");
+    await page.getByRole("button", { name: "Add instance" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenLastCalledWith({
+        providerInstances: {
+          grokApi_paid_test: {
+            driver: ProviderDriverKind.make("grokApi"),
+            enabled: false,
+            displayName: "Paid test",
+            config: { model: "grok-fixture" },
+          },
+        },
+      });
+    });
+    await page.getByRole("button", { name: "Open Paid test settings" }).click();
+    await expect
+      .element(page.getByRole("switch", { name: "Allow paid xAI API requests" }))
+      .not.toBeChecked();
+    await page.getByLabelText("xAI API key", { exact: true }).fill("xai-fixture-key");
+    await page.getByRole("button", { name: "Save key" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenLastCalledWith({
+        providerInstances: {
+          grokApi_paid_test: {
+            driver: ProviderDriverKind.make("grokApi"),
+            enabled: false,
+            displayName: "Paid test",
+            config: { model: "grok-fixture" },
+            environment: [{ name: "XAI_API_KEY", value: "xai-fixture-key", sensitive: true }],
+          },
+        },
+      });
+    });
+    await expect.element(page.getByLabelText("xAI API key", { exact: true })).toHaveValue("");
   });
 
   it("keeps LM Studio setup open and reports a rejected settings write", async () => {

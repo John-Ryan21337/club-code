@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  CLUB_ACP_DEFAULT_MODEL,
   type ClubAcpDriver,
   resolveClubAcpExecutable,
   resolveClubAcpLaunch,
@@ -18,10 +17,6 @@ const launchSettings = {
 // The peer responses are synthetic subsets of the provider wire formats in Cafe
 // 78144896. They never use a real account, launch a provider, or make inference calls.
 const geminiInitialize = { protocolVersion: 1, agentInfo: { name: "antigravity-acp" } };
-const grokInitialize = {
-  protocolVersion: 1,
-  authMethods: [{ id: "cached_token" }, { id: "xai.api_key" }],
-};
 const axiomInitialize = {
   protocolVersion: 1,
   agentCapabilities: {
@@ -61,16 +56,6 @@ const axiomSetup = {
   ],
 };
 
-const grokSetup = {
-  models: {
-    currentModelId: "grok-first",
-    availableModels: [
-      { modelId: "grok-first", name: "Grok First", _meta: { unused: "private" } },
-      { modelId: "grok-second", name: "Grok Second" },
-    ],
-  },
-};
-
 describe("Club ACP executable admission", () => {
   it("resolves a regular executable without running a version probe", async () => {
     await expect(resolveClubAcpExecutable(process.execPath)).resolves.toBe(
@@ -93,11 +78,11 @@ describe("Club ACP executable admission", () => {
     "refuses Windows shims, network paths, and streams",
     async () => {
       for (const path of [
-        "C:\\grok.cmd",
-        "\\\\host\\share\\grok.exe",
-        "\\\\?\\C:\\grok.exe",
-        "C:\\grok.exe:other.exe",
-        "C:grok.exe",
+        "C:\\provider.cmd",
+        "\\\\host\\share\\provider.exe",
+        "\\\\?\\C:\\provider.exe",
+        "C:\\provider.exe:other.exe",
+        "C:provider.exe",
       ]) {
         await expect(resolveClubAcpExecutable(path)).rejects.toThrow(
           "Set an absolute path to the installed CLI executable.",
@@ -106,7 +91,7 @@ describe("Club ACP executable admission", () => {
     },
   );
 
-  it.each(["gemini", "grok", "axiom"] satisfies ClubAcpDriver[])(
+  it.each(["gemini", "axiom"] satisfies ClubAcpDriver[])(
     "requires Supervised chat for %s",
     async (driver) => {
       for (const modes of [
@@ -146,7 +131,7 @@ describe("Gemini ACP profile", () => {
         PATH: "fixture-path",
         AGY_CLI_DISABLE_AUTO_UPDATE: "false",
         ANTHROPIC_API_KEY: "other-provider-key",
-        GROK_HOME: "other-provider-home",
+        CLI_AUTH_HOME: "other-provider-home",
         NODE_OPTIONS: "--require untrusted-script",
       },
     });
@@ -239,68 +224,6 @@ describe("Gemini ACP profile", () => {
   });
 });
 
-describe("Grok Build ACP profile", () => {
-  it("pins its read-only sandbox and authenticates only with its advertised cached login", async () => {
-    const launch = await resolveClubAcpLaunch("grok", {
-      ...launchSettings,
-      sandboxMode: "read-only",
-      environment: { GROK_HOME: "fixture-home", XAI_API_KEY: "ignored-key" },
-    });
-    expect(launch.args).toEqual([
-      "--no-auto-update",
-      "--sandbox",
-      "read-only",
-      "--permission-mode",
-      "default",
-      "agent",
-      "--no-leader",
-      "stdio",
-    ]);
-    expect(launch.environment).toEqual({ GROK_HOME: "fixture-home" });
-    const request = vi.fn(async () => ({}));
-    await expect(launch.prepareSession?.(grokInitialize, request)).resolves.toBeUndefined();
-    expect(request).toHaveBeenCalledExactlyOnceWith("authenticate", { methodId: "cached_token" });
-    request.mockClear();
-    await expect(
-      launch.prepareSession?.({ authMethods: [{ id: "cached_token", type: "terminal" }] }, request),
-    ).rejects.toThrow("Sign in to Grok Build");
-    expect(request).not.toHaveBeenCalled();
-    expect(launch.startupStderrIssue?.("warning: sandbox could not be applied: private path")).toBe(
-      "Grok Build could not start its read-only sandbox. Check the CLI sandbox requirements.",
-    );
-    expect(launch.startupStderrIssue?.("unrelated diagnostic")).toBeUndefined();
-  });
-
-  it("uses the legacy model setter only for advertised model IDs", async () => {
-    const launch = await resolveClubAcpLaunch("grok", launchSettings);
-    const request = vi.fn(async () => ({}));
-    await expect(
-      launch.applySelection("grok", grokSetup, { model: CLUB_ACP_DEFAULT_MODEL }, request),
-    ).resolves.toBe("grok-first");
-    await expect(
-      launch.applySelection("grok", grokSetup, { model: "grok-second" }, request),
-    ).resolves.toBe("grok-second");
-    expect(request).toHaveBeenCalledExactlyOnceWith("session/set_model", {
-      sessionId: "grok",
-      modelId: "grok-second",
-    });
-    await expect(
-      launch.applySelection(
-        "grok",
-        { models: { availableModels: [{ modelId: "one" }, { modelId: "one" }] } },
-        { model: "one" },
-        request,
-      ),
-    ).rejects.toThrow("did not offer the selected model");
-    expect(request).toHaveBeenCalledTimes(1);
-    await expect(
-      launch.applySelection("grok", grokSetup, { model: "grok-second" }, async () => ({
-        models: { currentModelId: "grok-first" },
-      })),
-    ).rejects.toThrow("did not confirm the selected model");
-  });
-});
-
 describe("Axiom ACP profile", () => {
   it("admits the CLI frontend only after negotiated protocol and a valid native account", async () => {
     const launch = await resolveClubAcpLaunch("axiom", launchSettings);
@@ -330,12 +253,18 @@ describe("Axiom ACP profile", () => {
     const launch = await resolveClubAcpLaunch("axiom", launchSettings);
     const request = vi.fn(async () => ({}));
     await expect(
-      launch.applySelection("axiom", axiomSetup, { model: "axiom-model" }, request),
+      launch.applySelection("axiom", axiomSetup, { model: "axiom-model" }, request, async () => ({
+        sessionUpdate: "current_mode_update",
+        currentModeId: "confirm",
+      })),
     ).resolves.toBe("axiom-model");
     expect(request).toHaveBeenCalledExactlyOnceWith("session/set_mode", {
       sessionId: "axiom",
       modeId: "confirm",
     });
+    await expect(launch.applySelection("axiom", axiomSetup, undefined, request)).rejects.toThrow(
+      "did not confirm its approval mode",
+    );
     expect(() =>
       launch.validateSessionUpdate?.({
         sessionUpdate: "current_mode_update",

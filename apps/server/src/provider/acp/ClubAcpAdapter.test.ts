@@ -9,9 +9,10 @@ import {
 } from "@cafecode/contracts";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { makeClubAcpAdapter } from "./ClubAcpAdapter.ts";
+import { ClubAcpConnection, ClubAcpConnectionError } from "./ClubAcpConnection.ts";
 import {
   CLUB_ACP_DEFAULT_MODEL,
   resolveClubAcpLaunch,
@@ -76,56 +77,56 @@ function awaitEvent(
 }
 
 describe("Club ACP adapter", () => {
-  it.each(["gemini", "grok", "axiom"] as const)(
-    "runs %s through its real ACP launch profile",
-    (driver) =>
-      Effect.runPromise(
-        Effect.scoped(
-          Effect.gen(function* () {
-            const { adapter, events, input } = yield* fixture(driver);
-            const started = yield* adapter.startSession(input);
-            expect(started).toMatchObject({
-              status: "ready",
-              provider: driver,
-              providerInstanceId: input.providerInstanceId,
-              threadId,
-              model: CLUB_ACP_DEFAULT_MODEL,
-            });
-            const first = yield* adapter.sendTurn({ threadId, input: "first" });
-            yield* awaitEvent(
-              events,
-              (event) => event.type === "turn.completed" && event.turnId === first.turnId,
-            );
-            expect(
-              events
-                .filter((event) => event.type === "content.delta")
-                .map((event) => [event.turnId, event.payload.delta]),
-            ).toEqual([[first.turnId, "reply: first 🌿"]]);
-            expect(
-              events.every(
-                (event) =>
-                  event.threadId === threadId &&
-                  event.providerInstanceId === input.providerInstanceId,
-              ),
-            ).toBe(true);
-            const second = yield* adapter.sendTurn({
-              threadId,
-              input: "second",
-              ...(input.modelSelection && { modelSelection: input.modelSelection }),
-            });
-            yield* awaitEvent(
-              events,
-              (event) => event.type === "turn.completed" && event.turnId === second.turnId,
-            );
-            expect(events.findLast((event) => event.type === "content.delta")?.payload.delta).toBe(
-              "reply: second 🌿",
-            );
-            expect(JSON.stringify(events)).not.toContain(secret);
-            yield* adapter.stopSession(threadId);
-            expect(yield* adapter.hasSession(threadId)).toBe(false);
-          }),
-        ),
+  it.each(["gemini", "axiom"] as const)("runs %s through its real ACP launch profile", (driver) =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { adapter, events, input } = yield* fixture(driver);
+          const started = yield* adapter.startSession(input);
+          expect(started).toMatchObject({
+            status: "ready",
+            provider: driver,
+            providerInstanceId: input.providerInstanceId,
+            threadId,
+            model: CLUB_ACP_DEFAULT_MODEL,
+          });
+          if (driver === "axiom") expect(started.resumeCursor).toBeDefined();
+          else expect(started.resumeCursor).toBeUndefined();
+          const first = yield* adapter.sendTurn({ threadId, input: "first" });
+          yield* awaitEvent(
+            events,
+            (event) => event.type === "turn.completed" && event.turnId === first.turnId,
+          );
+          expect(
+            events
+              .filter((event) => event.type === "content.delta")
+              .map((event) => [event.turnId, event.payload.delta]),
+          ).toEqual([[first.turnId, "reply: first 🌿"]]);
+          expect(
+            events.every(
+              (event) =>
+                event.threadId === threadId &&
+                event.providerInstanceId === input.providerInstanceId,
+            ),
+          ).toBe(true);
+          const second = yield* adapter.sendTurn({
+            threadId,
+            input: "second",
+            ...(input.modelSelection && { modelSelection: input.modelSelection }),
+          });
+          yield* awaitEvent(
+            events,
+            (event) => event.type === "turn.completed" && event.turnId === second.turnId,
+          );
+          expect(events.findLast((event) => event.type === "content.delta")?.payload.delta).toBe(
+            "reply: second 🌿",
+          );
+          expect(JSON.stringify(events)).not.toContain(secret);
+          yield* adapter.stopSession(threadId);
+          expect(yield* adapter.hasSession(threadId)).toBe(false);
+        }),
       ),
+    ),
   );
 
   it("rejects disabled, mismatched, and non-approval starts before spawning", () =>
@@ -157,7 +158,9 @@ describe("Club ACP adapter", () => {
     ["gemini", "version", "version 1"],
     ["gemini", "auth-required", "Sign in"],
     ["gemini", "unsafe-setup", "approval mode"],
-    ["grok", "sandbox", "read-only sandbox"],
+    ["axiom", "mode-no-update", "approval mode"],
+    ["axiom", "mode-wrong-session", "approval mode"],
+    ["axiom", "mode-wrong-value", "approval mode"],
   ] as const)("fails closed when %s reports %s during startup", (driver, scenario, message) =>
     Effect.runPromise(
       Effect.scoped(
@@ -173,11 +176,37 @@ describe("Club ACP adapter", () => {
     ),
   );
 
+  it.each(["mode-before-ack", "mode-after-ack"])(
+    "admits the exact Axiom confirmation update in %s order",
+    (scenario) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { adapter, input } = yield* fixture("axiom", scenario);
+            expect(yield* adapter.startSession(input)).toMatchObject({ status: "ready" });
+          }),
+        ),
+      ),
+  );
+
+  it("rejects a persisted Gemini cursor before launch", () =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { adapter, input, launches } = yield* fixture("gemini");
+          const stale = { ...input, resumeCursor: { version: 1, provider: "gemini" } };
+          const error = yield* adapter.startSession(stale).pipe(Effect.flip);
+          expect(error.message).toContain("cannot resume");
+          expect(launches()).toBe(0);
+        }),
+      ),
+    ));
+
   it("denies native permission and unsupported terminal requests without returning raw provider data", () =>
     Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const { adapter, input, events } = yield* fixture("grok");
+          const { adapter, input, events } = yield* fixture("axiom");
           yield* adapter.startSession(input);
           const turn = yield* adapter.sendTurn({ threadId, input: "permission" });
           yield* awaitEvent(
@@ -226,6 +255,66 @@ describe("Club ACP adapter", () => {
         }),
       ),
     ));
+
+  it("can retry a cancellation whose notification could not be delivered", async () => {
+    const notify = vi.spyOn(ClubAcpConnection.prototype, "notify").mockImplementationOnce(() => {
+      throw new ClubAcpConnectionError("Injected notification failure.");
+    });
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { adapter, input, events } = yield* fixture("axiom");
+            yield* adapter.startSession(input);
+            const turn = yield* adapter.sendTurn({ threadId, input: "hold" });
+            yield* adapter.interruptTurn(threadId, turn.turnId).pipe(Effect.flip);
+            yield* adapter.interruptTurn(threadId, turn.turnId);
+            yield* awaitEvent(events, (event) => event.type === "turn.completed");
+            expect(notify).toHaveBeenCalledTimes(2);
+            expect(yield* adapter.hasSession(threadId)).toBe(true);
+          }),
+        ),
+      );
+    } finally {
+      notify.mockRestore();
+    }
+  });
+
+  it("keeps a thread reserved until the previous process exit is confirmed", async () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const closeProcess = ClubAcpConnection.prototype.close;
+    const close = vi
+      .spyOn(ClubAcpConnection.prototype, "close")
+      .mockImplementationOnce(async function (this: ClubAcpConnection) {
+        await closeProcess.call(this);
+        return false;
+      });
+    const exit = vi.spyOn(ClubAcpConnection.prototype, "whenExited").mockReturnValueOnce(promise);
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { adapter, input, launches } = yield* fixture("axiom");
+            yield* adapter.startSession(input);
+            yield* adapter.stopSession(threadId);
+            const error = yield* adapter.startSession(input).pipe(Effect.flip);
+            expect(error.message).toContain("has not exited");
+            expect(launches()).toBe(1);
+            yield* Effect.promise(async () => {
+              resolve();
+              await promise;
+            });
+            expect(yield* adapter.startSession(input)).toMatchObject({ status: "ready" });
+            expect(launches()).toBe(2);
+          }),
+        ),
+      );
+    } finally {
+      resolve();
+      exit.mockRestore();
+      close.mockRestore();
+    }
+  });
 
   it.each(["malformed", "oversized", "invalid-outcome", "downgrade", "die", "ignore-cancel"])(
     "releases a failed %s process and reconnects without replaying its prompt",

@@ -7,8 +7,6 @@ import type { ClubAcpLaunch } from "./ClubAcpProfiles.ts";
 
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_WRITE_BUFFER_BYTES = 2 * MAX_FRAME_BYTES;
-const MAX_STARTUP_STDERR_BYTES = 16 * 1024;
-const STDERR_BOUNDARY_BYTES = 256;
 const TERMINATION_GRACE_MS = 2_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -54,9 +52,6 @@ export class ClubAcpConnection {
   private readonly frame = Buffer.allocUnsafe(MAX_FRAME_BYTES);
   private frameLength = 0;
   private nextId = 1;
-  private startupStderr = Buffer.alloc(0);
-  private startupFinished = false;
-  private readonly inspectStderr: ClubAcpLaunch["startupStderrIssue"];
   private failure: ClubAcpConnectionError | undefined;
   private termination: Promise<boolean> | undefined;
 
@@ -69,7 +64,6 @@ export class ClubAcpConnection {
       throw new ClubAcpConnectionError("Choose an absolute path to a native provider executable.");
     }
     this.handlers = handlers;
-    this.inspectStderr = launch.startupStderrIssue;
     this.child = spawn(launch.executable, [...launch.args], {
       cwd,
       env: launch.environment,
@@ -94,13 +88,7 @@ export class ClubAcpConnection {
     this.child.stderr.on("error", () =>
       this.fail("The provider's diagnostic pipe could not be read."),
     );
-    this.child.stderr.on("data", (chunk: Buffer) => this.receiveStderr(chunk));
-  }
-
-  finishStartup(): void {
-    if (this.failure) throw this.failure;
-    this.startupFinished = true;
-    this.startupStderr = this.startupStderr.subarray(-STDERR_BOUNDARY_BYTES);
+    this.child.stderr.resume();
   }
 
   request(
@@ -181,34 +169,6 @@ export class ClubAcpConnection {
         this.fail("The provider sent an invalid ACP message.");
       }
       start = end + 1;
-    }
-  }
-
-  private receiveStderr(chunk: Buffer): void {
-    if (this.failure || !this.inspectStderr) return;
-    if (!this.startupFinished) {
-      if (this.startupStderr.length + chunk.length > MAX_STARTUP_STDERR_BYTES) {
-        this.fail("The provider's startup diagnostics exceeded the ACP limit.");
-        return;
-      }
-      this.startupStderr = Buffer.concat([this.startupStderr, chunk]);
-      const issue = this.inspectStderr(this.startupStderr.toString("utf8"));
-      if (issue) this.fail(issue);
-      return;
-    }
-    // A provider may discover a sandbox failure after the handshake. Keep
-    // only a bounded overlap to recognize its fixed warning across pipe reads.
-    for (let offset = 0; offset < chunk.length; offset += MAX_STARTUP_STDERR_BYTES) {
-      const window = Buffer.concat([
-        this.startupStderr,
-        chunk.subarray(offset, offset + MAX_STARTUP_STDERR_BYTES),
-      ]);
-      const issue = this.inspectStderr(window.toString("utf8"));
-      if (issue) {
-        this.fail(issue);
-        return;
-      }
-      this.startupStderr = window.subarray(-STDERR_BOUNDARY_BYTES);
     }
   }
 

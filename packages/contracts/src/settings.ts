@@ -1851,6 +1851,26 @@ export const AcpProviderSettings = makeProviderSettingsSchema({
 });
 export type AcpProviderSettings = typeof AcpProviderSettings.Type;
 
+export const GrokApiSettings = makeProviderSettingsSchema({
+  model: TrimmedString.check(Schema.isPattern(/^(?:grok-[a-zA-Z0-9._-]{1,120})?$/u)).pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+    Schema.annotateKey({
+      title: "xAI model ID",
+      description: "Enter an exact model ID available to your xAI API account.",
+    }),
+  ),
+  allowPaidUsage: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+    Schema.annotateKey({
+      title: "Allow paid xAI API requests",
+      description:
+        "Send chat text to the external xAI API. xAI can charge your API account for each request.",
+      providerSettingsForm: { control: "switch" },
+    }),
+  ),
+});
+export type GrokApiSettings = typeof GrokApiSettings.Type;
+
 export const ObservabilitySettings = Schema.Struct({
   otlpTracesUrl: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   otlpMetricsUrl: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),

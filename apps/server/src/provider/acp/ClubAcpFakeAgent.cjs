@@ -12,18 +12,6 @@ const permissionReply = "permission-reply";
 const terminalReply = "terminal-reply";
 
 if (provider === "gemini") assert.deepEqual(args, ["acp"]);
-if (provider === "grok") {
-  assert.deepEqual(args, [
-    "--no-auto-update",
-    "--sandbox",
-    "read-only",
-    "--permission-mode",
-    "default",
-    "agent",
-    "--no-leader",
-    "stdio",
-  ]);
-}
 if (provider === "axiom") {
   assert.deepEqual(args, [
     "acp",
@@ -93,10 +81,6 @@ input.on("line", (line) => {
         response(id, { protocolVersion: 2 });
         break;
       }
-      if (scenario === "sandbox") {
-        process.stderr.write(`warning: sandbox could not be `);
-        process.stderr.write(`applied: ${secret}\n`);
-      }
       response(id, {
         protocolVersion: 1,
         agentInfo: { name: "antigravity-acp" },
@@ -110,15 +94,8 @@ input.on("line", (line) => {
               }
             : {}),
         },
-        authMethods:
-          provider === "grok" ? [{ id: "cached_token", type: "agent" }, { id: "interactive" }] : [],
+        authMethods: [],
       });
-      break;
-    case "authenticate":
-      assert.equal(provider, "grok");
-      assert.deepEqual(params, { methodId: "cached_token" });
-      authenticated = true;
-      response(id, {});
       break;
     case "_axiom/account/status":
       assert.equal(provider, "axiom");
@@ -164,16 +141,28 @@ input.on("line", (line) => {
       assert.equal(provider, "axiom");
       assert.deepEqual(params, { sessionId, modeId: "confirm" });
       mode = "confirm";
-      response(id, {});
+      {
+        const modeUpdate = {
+          method: "session/update",
+          params: {
+            sessionId: scenario === "mode-wrong-session" ? "some-other-session" : sessionId,
+            update: {
+              sessionUpdate: "current_mode_update",
+              currentModeId: scenario === "mode-wrong-value" ? "full_access" : mode,
+            },
+          },
+        };
+        if (scenario === "mode-before-ack") send(modeUpdate);
+        response(id, {});
+        if (scenario === "mode-after-ack") setTimeout(() => send(modeUpdate), 200);
+        else if (scenario !== "mode-before-ack" && scenario !== "mode-no-update") send(modeUpdate);
+      }
       break;
     case "session/prompt": {
       assert.equal(params.sessionId, sessionId);
       assert.equal(params.prompt.length, 1);
       assert.equal(params.prompt[0].type, "text");
-      assert.equal(
-        mode,
-        provider === "gemini" ? "default" : provider === "axiom" ? "confirm" : "observe",
-      );
+      assert.equal(mode, provider === "gemini" ? "default" : "confirm");
       prompt = params.prompt[0].text;
       promptId = id;
       if (prompt === "hold" || prompt === "ignore-cancel") break;

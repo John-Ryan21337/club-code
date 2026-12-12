@@ -4,14 +4,12 @@ import {
   AcpProviderSettings,
   ProviderDriverKind,
   type ServerProvider,
-  TextGenerationError,
 } from "@cafecode/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import type { TextGenerationShape } from "../../textGeneration/TextGeneration.ts";
 import { makeClubAcpAdapter } from "../acp/ClubAcpAdapter.ts";
 import {
   CLUB_ACP_DEFAULT_MODEL,
@@ -24,26 +22,9 @@ import { ProviderDriverError } from "../Errors.ts";
 import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "../providerMaintenance.ts";
 import { buildServerProvider, providerModelsFromSettings } from "../providerSnapshot.ts";
+import { chatOnlyTextGeneration } from "./chatOnlyTextGeneration.ts";
 
 const decodeSettings = Schema.decodeSync(AcpProviderSettings);
-
-function unsupportedTextGeneration(operation: keyof TextGenerationShape) {
-  return () =>
-    Effect.fail(
-      new TextGenerationError({
-        operation,
-        detail: "Select a provider that supports automatic text generation.",
-      }),
-    );
-}
-
-const textGeneration: TextGenerationShape = {
-  generateCommitMessage: unsupportedTextGeneration("generateCommitMessage"),
-  generatePrContent: unsupportedTextGeneration("generatePrContent"),
-  generateBranchName: unsupportedTextGeneration("generateBranchName"),
-  generateThreadTitle: unsupportedTextGeneration("generateThreadTitle"),
-  generateAtmosphereCommands: unsupportedTextGeneration("generateAtmosphereCommands"),
-};
 
 export function makeAcpChatDriver(kind: AcpChatProviderKind): ProviderDriver<AcpProviderSettings> {
   const driverKind = ProviderDriverKind.make(kind);
@@ -154,7 +135,7 @@ export function makeAcpChatDriver(kind: AcpChatProviderKind): ProviderDriver<Acp
           enabled,
           snapshot,
           adapter,
-          textGeneration,
+          textGeneration: chatOnlyTextGeneration,
         };
       }),
   };

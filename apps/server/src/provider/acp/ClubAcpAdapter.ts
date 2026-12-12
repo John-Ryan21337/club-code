@@ -40,6 +40,7 @@ const MAX_TURN_UPDATES = 8_192;
 const MAX_DELTA_CHARS = 8_192;
 const STARTUP_TIMEOUT_MS = 35_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const MODE_CONFIRMATION_TIMEOUT_MS = 1_000;
 const PROMPT_TIMEOUT_MS = 20 * 60_000;
 const CANCEL_TIMEOUT_MS = 3_000;
 const STOP_REASONS = new Set([
@@ -57,7 +58,6 @@ const NATIVE_HOME_ENVIRONMENT = [
   "XDG_CONFIG_HOME",
   "XDG_DATA_HOME",
   "XDG_STATE_HOME",
-  "GROK_HOME",
 ];
 
 interface AdapterConfig {
@@ -91,6 +91,7 @@ interface SessionSlot {
   turn?: ActiveTurn;
   closing?: Promise<void>;
   observeSetupUpdates?: boolean;
+  onSetupModeUpdate?: (update: unknown) => void;
   startupFailure?: string;
 }
 
@@ -243,6 +244,7 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
             update.sessionUpdate === "config_option_update")
         ) {
           slot.setupUpdates.set(update.sessionUpdate, update);
+          if (update.sessionUpdate === "current_mode_update") slot.onSetupModeUpdate?.(update);
         }
         return;
       }
@@ -308,7 +310,14 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
 
     const start = async (input: ProviderSessionStartInput, cwd: string, signal: AbortSignal) => {
       const previous = slots.get(input.threadId);
-      if (previous?.closing) await previous.closing;
+      if (previous?.closing) {
+        await previous.closing;
+        if (slots.get(input.threadId) === previous) {
+          throw new ClubAcpConnectionError(
+            "The previous ACP process for this thread has not exited yet.",
+          );
+        }
+      }
       signal.throwIfAborted();
       if (disposed || slots.has(input.threadId) || slots.size >= MAX_SESSIONS) {
         throw new ClubAcpConnectionError(
@@ -351,15 +360,31 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
           },
         });
         slot.connection = connection;
-        const request = (method: string, params: object) =>
-          connection.request(method, params, REQUEST_TIMEOUT_MS, (_result, error) => {
-            if (error) return;
-            // A configuration acknowledgment supersedes same-category updates that
-            // arrived before it. Updates after it still have to pass the guard.
-            if (method === "session/set_mode") slot.setupUpdates.delete("current_mode_update");
-            if (method === "session/set_config_option")
+        const request = (method: string, params: object) => {
+          // Mode changes must be observed after the request is sent. A provider
+          // can send its exact-session update before or after the empty ACK.
+          if (method === "session/set_mode") slot.setupUpdates.delete("current_mode_update");
+          return connection.request(method, params, REQUEST_TIMEOUT_MS, (_result, error) => {
+            if (!error && method === "session/set_config_option")
               slot.setupUpdates.delete("config_option_update");
           });
+        };
+        const waitForModeUpdate = () => {
+          const observed = slot.setupUpdates.get("current_mode_update");
+          if (observed !== undefined || startup.aborted) return Promise.resolve(observed);
+          return new Promise<unknown>((resolve) => {
+            const finish = (update?: unknown) => {
+              clearTimeout(timer);
+              startup.removeEventListener("abort", aborted);
+              delete slot.onSetupModeUpdate;
+              resolve(update);
+            };
+            const aborted = () => finish();
+            const timer = setTimeout(finish, MODE_CONFIRMATION_TIMEOUT_MS);
+            startup.addEventListener("abort", aborted, { once: true });
+            slot.onSetupModeUpdate = finish;
+          });
+        };
         const initialized = acpObject(
           await request("initialize", {
             protocolVersion: 1,
@@ -379,6 +404,8 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
         const canLoad = capabilities?.loadSession === true;
         const resumeCapability = acpObject(capabilities?.sessionCapabilities)?.resume;
         const canResume = acpObject(resumeCapability) !== undefined;
+        const canContinue =
+          config.provider === "axiom" && !!identity?.accountScope && (canLoad || canResume);
         const cursor = acpObject(input.resumeCursor);
         const params = { cwd: nativeCwd, mcpServers: [] };
         if (input.resumeCursor !== undefined) {
@@ -389,7 +416,7 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
             cursor.instanceId !== config.instanceId ||
             cursor.scope !== scope ||
             !nativeId(cursor.sessionId) ||
-            (!canLoad && !canResume)
+            !canContinue
           ) {
             throw new ClubAcpConnectionError(
               "This ACP conversation cannot resume with the current provider, account, or workspace.",
@@ -429,17 +456,15 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
           setup,
           input.modelSelection,
           request,
+          waitForModeUpdate,
         );
         if (selectedModel !== undefined && nativeId(selectedModel))
           slot.nativeModel = selectedModel;
-        // Stdio pipes deliver independently. Give guarded startup stderr a short
-        // bounded opportunity to arrive before admitting work on this session.
-        if (launch.startupStderrIssue || launch.validateSessionUpdate) {
-          await delay(100, undefined, { signal: startup });
-        }
+        // Gemini's configuration ACK already verifies the mode. Observe queued
+        // configuration updates before reporting the session ready.
+        if (config.provider === "gemini") await delay(100, undefined, { signal: startup });
         for (const update of slot.setupUpdates.values()) launch.validateSessionUpdate?.(update);
         slot.setupUpdates.clear();
-        connection.finishStartup();
         startup.throwIfAborted();
         const timestamp = nowIso();
         const model = input.modelSelection?.model ?? slot.nativeModel;
@@ -453,7 +478,7 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
           createdAt: timestamp,
           updatedAt: timestamp,
           ...(model ? { model } : {}),
-          ...(canLoad || canResume
+          ...(canContinue
             ? {
                 resumeCursor: {
                   version: 1,
@@ -507,6 +532,11 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
             "startSession",
             "ACP needs one absolute workspace and the approval-required mode.",
           ),
+        );
+      }
+      if (input.resumeCursor !== undefined && config.provider !== "axiom") {
+        return Effect.fail(
+          validation("startSession", "This ACP provider cannot resume a previous process session."),
         );
       }
       return Effect.tryPromise({
@@ -618,15 +648,15 @@ export const makeClubAcpAdapter = (config: AdapterConfig) =>
         if (!turn || (turnId !== undefined && turn.id !== turnId) || turn.cancelTimer !== undefined)
           return;
         const connection = slot.connection;
-        turn.cancelTimer = setTimeout(
-          () => connection.fail("The provider did not confirm ACP cancellation."),
-          CANCEL_TIMEOUT_MS,
-        );
         try {
           connection.notify("session/cancel", { sessionId: slot.nativeId });
         } catch (error) {
           return yield* requestError("session/cancel", error);
         }
+        turn.cancelTimer = setTimeout(
+          () => connection.fail("The provider did not confirm ACP cancellation."),
+          CANCEL_TIMEOUT_MS,
+        );
       });
 
     const unsupported = (operation: string) =>

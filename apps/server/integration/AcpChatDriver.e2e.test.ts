@@ -34,7 +34,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-it.each(["gemini", "grok", "axiom"] as const)(
+it.each(["gemini", "axiom"] as const)(
   "runs a Supervised chat turn through the configured %s driver",
   async (kind) => {
     const executable = await realpath(process.execPath);

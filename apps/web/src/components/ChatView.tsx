@@ -2,6 +2,7 @@ import {
   type ApprovalRequestId,
   DEFAULT_MODEL,
   defaultInstanceIdForDriver,
+  GROK_API_DRIVER_KIND,
   type EnvironmentId,
   type DesktopRendererDebugSnapshot,
   type CommandId,
@@ -25,7 +26,7 @@ import {
   type UploadChatAttachment as OrchestrationUploadChatAttachment,
 } from "@cafecode/contracts";
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@cafecode/client-runtime";
-import { needsAcpChatMode } from "../providerInstances";
+import { needsSupervisedChatMode } from "../providerInstances";
 import {
   applyClaudePromptEffortPrefix,
   createModelSelection,
@@ -6096,8 +6097,15 @@ export default function ChatView(props: ChatViewProps) {
       prompt: promptForSend,
       imageCount: composerImages.length,
     });
-    if (hasSendableContent && needsAcpChatMode(ctxSelectedProvider, runtimeMode, interactionMode)) {
+    if (
+      hasSendableContent &&
+      needsSupervisedChatMode(ctxSelectedProvider, runtimeMode, interactionMode)
+    ) {
       setThreadError(activeThread.id, "Use Supervised chat to send a message to this provider.");
+      return;
+    }
+    if (ctxSelectedProvider === GROK_API_DRIVER_KIND && composerImages.length > 0) {
+      setThreadError(activeThread.id, "Remove attachments before sending to the paid xAI API.");
       return;
     }
     if (

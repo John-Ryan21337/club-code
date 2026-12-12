@@ -2,7 +2,7 @@ import {
   DEFAULT_GIT_TEXT_GENERATION_MODEL,
   DEFAULT_GIT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
-  isAcpChatProviderKind,
+  isChatOnlyProviderKind,
   type ModelSelection,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -293,7 +293,7 @@ export function resolveAppModelSelectionState(
   providers: ReadonlyArray<ServerProvider>,
 ): ModelSelection {
   const textGenerationProviders = providers.filter(
-    (provider) => !isAcpChatProviderKind(provider.driver),
+    (provider) => !isChatOnlyProviderKind(provider.driver),
   );
   const selection = settings.textGenerationModelSelection ?? {
     instanceId: DEFAULT_TEXT_GENERATION_INSTANCE_ID,

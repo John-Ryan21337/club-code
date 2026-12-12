@@ -14,7 +14,7 @@ import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } f
 import {
   defaultInstanceIdForDriver,
   type DesktopSourceUpdateState,
-  isAcpChatProviderKind,
+  isChatOnlyProviderKind,
   isRetiredProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
@@ -253,7 +253,7 @@ function withoutProviderInstanceFavorites(
 }
 
 const PROVIDER_SETTINGS = DRIVER_OPTIONS.filter(
-  (definition) => !isAcpChatProviderKind(definition.value),
+  (definition) => !isChatOnlyProviderKind(definition.value),
 ).map((definition) => ({ provider: definition.value }));
 
 function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }) {
@@ -713,7 +713,7 @@ export function TextGenerationModelSettingsRow() {
   const textGenModelOptions = textGenerationModelSelection.options;
   const gitModelInstanceEntries = sortProviderInstanceEntries(
     deriveProviderInstanceEntries(serverProviders).filter(
-      (entry) => !isAcpChatProviderKind(entry.driverKind),
+      (entry) => !isChatOnlyProviderKind(entry.driverKind),
     ),
   );
   const textGenInstanceEntry = gitModelInstanceEntries.find(
@@ -2338,7 +2338,7 @@ export function ProviderSettingsPanel() {
                   </Button>
                 }
               />
-              <TooltipPopup side="top">Add Codex, Claude, OpenCode, or LM Studio</TooltipPopup>
+              <TooltipPopup side="top">Add a provider instance</TooltipPopup>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger

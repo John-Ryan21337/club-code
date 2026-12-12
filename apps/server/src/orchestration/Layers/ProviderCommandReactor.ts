@@ -2,6 +2,7 @@ import {
   type ChatAttachment,
   CommandId,
   EventId,
+  GROK_API_DRIVER_KIND,
   ManualFollowUpId,
   MessageId,
   type ModelSelection,
@@ -1682,6 +1683,7 @@ const make = Effect.gen(function* () {
     readonly thread?: OrchestrationThread;
     readonly project?: OrchestrationProjectShell;
     readonly providerSessionResolution?: ProviderSessionResolution;
+    readonly autoNudge?: boolean;
   }) {
     const thread = input.thread ?? (yield* resolveThread(input.threadId));
     if (!thread) {
@@ -1769,6 +1771,13 @@ const make = Effect.gen(function* () {
             ? { interactionMode: input.interactionMode }
             : {}),
         });
+    if (input.autoNudge && ensuredSession.provider === GROK_API_DRIVER_KIND) {
+      return yield* new ProviderAdapterRequestError({
+        provider: GROK_API_DRIVER_KIND,
+        method: "thread.turn.start",
+        detail: "Send a message manually to use the paid xAI API.",
+      });
+    }
     if (input.modelSelection !== undefined) {
       threadModelSelections.set(input.threadId, input.modelSelection);
     }
@@ -1782,21 +1791,23 @@ const make = Effect.gen(function* () {
     const systemPrompt =
       isFirstUserMessageTurn &&
       ensuredSession.provider !== "codex" &&
-      ensuredSession.provider !== "claudeAgent"
+      ensuredSession.provider !== "claudeAgent" &&
+      ensuredSession.provider !== GROK_API_DRIVER_KIND
         ? yield* readSystemPromptFileForInjection(serverConfig.systemPromptPath)
         : undefined;
-    const contextualInput = shouldBootstrapProviderContext
-      ? yield* resolveThread(input.threadId).pipe(
-          Effect.map((latestThread) =>
-            composeProviderContinuationBootstrapInput({
-              systemPrompt,
-              messages: (latestThread ?? thread).messages,
-              currentMessageId: input.messageId,
-              currentUserInput: normalizedInput,
-            }),
-          ),
-        )
-      : normalizedInput;
+    const contextualInput =
+      shouldBootstrapProviderContext && ensuredSession.provider !== GROK_API_DRIVER_KIND
+        ? yield* resolveThread(input.threadId).pipe(
+            Effect.map((latestThread) =>
+              composeProviderContinuationBootstrapInput({
+                systemPrompt,
+                messages: (latestThread ?? thread).messages,
+                currentMessageId: input.messageId,
+                currentUserInput: normalizedInput,
+              }),
+            ),
+          )
+        : normalizedInput;
     const providerInput =
       systemPrompt !== undefined
         ? composeSystemPromptProviderInput({ systemPrompt, userMessage: contextualInput })
@@ -2284,6 +2295,22 @@ const make = Effect.gen(function* () {
     // selection as a provider switch and stopped the running turn.
     const desiredModelSelection =
       event.payload.modelSelection ?? threadModelSelections.get(thread.id) ?? thread.modelSelection;
+    if (
+      event.payload.dispatchSource === "auto-nudge" &&
+      runtimeActiveSession?.provider === GROK_API_DRIVER_KIND &&
+      runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId
+    ) {
+      yield* handleTurnStartFailure(
+        Cause.fail(
+          new ProviderAdapterRequestError({
+            provider: GROK_API_DRIVER_KIND,
+            method: "thread.turn.start",
+            detail: "Send a message manually to use the paid xAI API.",
+          }),
+        ),
+      );
+      return;
+    }
     // A live runtime turn only justifies steering when it belongs to the exact
     // provider instance this turn asked for. When the user switched providers
     // (or instances) while the previous turn was still running, steering would
@@ -2627,6 +2654,7 @@ const make = Effect.gen(function* () {
       thread,
       ...(project !== undefined ? { project } : {}),
       providerSessionResolution,
+      autoNudge: event.payload.dispatchSource === "auto-nudge",
     }).pipe(
       Effect.map(Option.some),
       Effect.catchCause((cause) => handleTurnStartFailure(cause).pipe(Effect.as(Option.none()))),

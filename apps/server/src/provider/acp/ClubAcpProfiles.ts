@@ -6,7 +6,7 @@ import { isAbsolute } from "node:path";
 
 import type { ModelSelection, ProviderSessionStartInput } from "@cafecode/contracts";
 
-export type ClubAcpDriver = "gemini" | "grok" | "axiom";
+export type ClubAcpDriver = "gemini" | "axiom";
 export const CLUB_ACP_DEFAULT_MODEL = "native-default";
 
 export type ClubAcpRequest = (method: string, params: object) => Promise<unknown>;
@@ -20,7 +20,6 @@ export interface ClubAcpLaunch {
     initialized: unknown,
     request: ClubAcpRequest,
   ) => Promise<{ readonly accountScope?: string } | void>;
-  readonly startupStderrIssue?: (boundedStderr: string) => string | undefined;
   readonly validatePrompt: (text: string) => void;
   readonly validateSessionUpdate?: (update: unknown) => void;
   readonly applySelection: (
@@ -28,6 +27,7 @@ export interface ClubAcpLaunch {
     setup: unknown,
     selection: Pick<ModelSelection, "model" | "options"> | undefined,
     request: ClubAcpRequest,
+    waitForModeUpdate?: () => Promise<unknown>,
   ) => Promise<string | undefined>;
 }
 
@@ -66,7 +66,7 @@ export async function resolveClubAcpExecutable(binaryPath: string): Promise<stri
 
 // Native CLI credentials stay in the user's profile. Inheriting unrelated application
 // settings can pass backend secrets, other provider API keys, or runtime injection variables.
-const HOST_ENVIRONMENT = [
+const HOST_ENVIRONMENT = new Set([
   "PATH",
   "HOME",
   "USERPROFILE",
@@ -94,15 +94,13 @@ const HOST_ENVIRONMENT = [
   "DBUS_SESSION_BUS_ADDRESS",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
-];
+]);
 
 function cliEnvironment(driver: ClubAcpDriver, source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const allowed = new Set(HOST_ENVIRONMENT);
-  if (driver === "grok") allowed.add("GROK_HOME");
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     const name = process.platform === "win32" ? key.toUpperCase() : key;
-    if (value !== undefined && allowed.has(name)) environment[name] = value;
+    if (value !== undefined && HOST_ENVIRONMENT.has(name)) environment[name] = value;
   }
   if (driver === "gemini") environment.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
   return environment;
@@ -146,18 +144,18 @@ interface Selector {
 const MAX_CHOICES = 256;
 const NO_CHOICES: ReadonlySet<string> = new Set();
 
-function decodeChoices(raw: unknown, idProperty: "value" | "modelId"): ReadonlySet<string> {
+function decodeChoices(raw: unknown): ReadonlySet<string> {
   const choices = new Set<string>();
   let count = 0;
   for (const entry of boundedRecords(raw, MAX_CHOICES)) {
-    const group = idProperty === "value" && typeof entry.group === "string";
+    const group = typeof entry.group === "string";
     if (group && (!Array.isArray(entry.options) || entry.options.length > MAX_CHOICES)) {
       return NO_CHOICES;
     }
     const items = group ? boundedRecords(entry.options, MAX_CHOICES) : [entry];
     for (const item of items) {
       if (++count > MAX_CHOICES) return NO_CHOICES;
-      const id = identifier(item[idProperty]);
+      const id = identifier(item.value);
       if (id === undefined) continue;
       if (choices.has(id)) return NO_CHOICES;
       choices.add(id);
@@ -191,7 +189,7 @@ function configSelector(
   ) {
     return undefined;
   }
-  const choices = decodeChoices(candidate.options, "value");
+  const choices = decodeChoices(candidate.options);
   return {
     id,
     current: currentChoice(choices, candidate.currentValue),
@@ -199,23 +197,8 @@ function configSelector(
   };
 }
 
-function modelState(driver: ClubAcpDriver, setup: unknown) {
-  if (driver !== "grok") {
-    const model = configSelector(setup, "model", "model");
-    return { selector: model?.id, current: model?.current, choices: model?.choices ?? NO_CHOICES };
-  }
-  const models = record(record(setup)?.models);
-  const choices = decodeChoices(models?.availableModels, "modelId");
-  return {
-    selector: undefined,
-    current: currentChoice(choices, models?.currentModelId),
-    choices,
-  };
-}
-
 const effortIds = {
   gemini: { option: "reasoningEffort", native: "thinking_level" },
-  grok: { option: "reasoningEffort", native: "reasoning_effort" },
   axiom: { option: "thinkingLevel", native: "thinking" },
 } as const;
 
@@ -232,6 +215,7 @@ async function applySelection(
   setup: unknown,
   selection: Pick<ModelSelection, "model" | "options"> | undefined,
   request: ClubAcpRequest,
+  waitForModeUpdate: (() => Promise<unknown>) | undefined,
 ): Promise<string | undefined> {
   const options = selection?.options ?? [];
   const effortRequest = options[0];
@@ -264,31 +248,26 @@ async function applySelection(
     if (modes?.currentModeId !== "confirm") {
       const acknowledged = await request("session/set_mode", { sessionId, modeId: "confirm" });
       if (!record(acknowledged)) throw new ClubAcpProfileError(PERMISSION_CONFIRMATION_ISSUE);
+      const observed = record(await waitForModeUpdate?.());
+      if (
+        observed?.sessionUpdate !== "current_mode_update" ||
+        observed.currentModeId !== "confirm"
+      ) {
+        throw new ClubAcpProfileError(PERMISSION_CONFIRMATION_ISSUE);
+      }
     }
   }
 
-  const initial = modelState(driver, config);
+  const initial = configSelector(config, "model", "model");
   const desired = selection?.model === CLUB_ACP_DEFAULT_MODEL ? undefined : selection?.model;
-  if (desired !== undefined && !initial.choices.has(desired)) {
+  if (desired !== undefined && !initial?.choices.has(desired)) {
     throw new ClubAcpProfileError("The CLI did not offer the selected model.");
   }
-  const model = desired ?? initial.current;
-  if (model !== undefined && model !== initial.current) {
-    if (driver === "grok") {
-      // Grok's legacy setter acknowledges with an empty object.
-      const acknowledged = await request("session/set_model", { sessionId, modelId: model });
-      const response = record(acknowledged);
-      const reportedModel = record(response?.models)?.currentModelId;
-      if (!response || (reportedModel !== undefined && reportedModel !== model)) {
-        throw new ClubAcpProfileError("Grok Build did not confirm the selected model.");
-      }
-      // The previous model's effort selector does not apply to the new model.
-      config = acknowledged;
-    } else if (initial.selector !== undefined) {
-      config = await setConfig(initial.selector, model);
-      if (modelState(driver, config).current !== model) {
-        throw new ClubAcpProfileError("The CLI did not confirm the selected model.");
-      }
+  const model = desired ?? initial?.current;
+  if (initial && model !== undefined && model !== initial.current) {
+    config = await setConfig(initial.id, model);
+    if (configSelector(config, "model", "model")?.current !== model) {
+      throw new ClubAcpProfileError("The CLI did not confirm the selected model.");
     }
   }
 
@@ -306,7 +285,7 @@ async function applySelection(
       if (
         confirmed?.id !== effort.id ||
         confirmed.current !== value ||
-        (driver !== "grok" && modelState(driver, config).current !== model)
+        configSelector(config, "model", "model")?.current !== model
       ) {
         throw new ClubAcpProfileError("The CLI did not confirm the selected thinking level.");
       }
@@ -333,18 +312,6 @@ async function prepareGemini(initialized: unknown): Promise<void> {
   ) {
     throw new ClubAcpProfileError("Select the standalone Antigravity CLI executable for Gemini.");
   }
-}
-
-async function prepareGrok(initialized: unknown, request: ClubAcpRequest): Promise<void> {
-  const methods = boundedRecords(record(initialized)?.authMethods, 32);
-  const cached = methods.filter((method) => method.id === "cached_token");
-  const method = cached[0];
-  if (cached.length !== 1 || !method || (method.type != null && method.type !== "agent")) {
-    throw new ClubAcpProfileError(
-      "Sign in to Grok Build in a terminal and use a CLI that supports cached sign-in.",
-    );
-  }
-  await request("authenticate", { methodId: "cached_token" });
 }
 
 async function prepareAxiom(
@@ -396,8 +363,7 @@ export async function resolveClubAcpLaunch(
   }
   if (
     (settings.approvalPolicy !== undefined && settings.approvalPolicy !== "on-request") ||
-    (settings.sandboxMode !== undefined &&
-      (driver !== "grok" || settings.sandboxMode !== "read-only")) ||
+    settings.sandboxMode !== undefined ||
     (settings.additionalDirectories?.length ?? 0) > 0
   ) {
     throw new ClubAcpProfileError(
@@ -409,8 +375,8 @@ export async function resolveClubAcpLaunch(
     executable,
     environment: cliEnvironment(driver, settings.environment ?? process.env),
     validatePrompt,
-    applySelection: (sessionId, setup, selection, request) =>
-      applySelection(driver, sessionId, setup, selection, request),
+    applySelection: (sessionId, setup, selection, request, waitForModeUpdate) =>
+      applySelection(driver, sessionId, setup, selection, request, waitForModeUpdate),
   } satisfies Omit<ClubAcpLaunch, "args">;
   switch (driver) {
     case "gemini":
@@ -422,25 +388,6 @@ export async function resolveClubAcpLaunch(
           if (record(update)?.sessionUpdate === "config_option_update")
             requireGeminiApproval(update);
         },
-      };
-    case "grok":
-      return {
-        ...common,
-        args: [
-          "--no-auto-update",
-          "--sandbox",
-          "read-only",
-          "--permission-mode",
-          "default",
-          "agent",
-          "--no-leader",
-          "stdio",
-        ],
-        prepareSession: prepareGrok,
-        startupStderrIssue: (stderr) =>
-          stderr.toLowerCase().includes("warning: sandbox could not be applied:")
-            ? "Grok Build could not start its read-only sandbox. Check the CLI sandbox requirements."
-            : undefined,
       };
     case "axiom":
       return {

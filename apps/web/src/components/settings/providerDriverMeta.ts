@@ -1,9 +1,12 @@
-import { SquareTerminalIcon } from "lucide-react";
+import { GlobeIcon, SquareTerminalIcon } from "lucide-react";
 import {
   ACP_CHAT_PROVIDER_LABELS,
   AcpProviderSettings,
   ClaudeSettings,
   CodexSettings,
+  GROK_API_DRIVER_KIND,
+  GROK_API_LABEL,
+  GrokApiSettings,
   OpenCodeSettings,
   ProviderDriverKind,
 } from "@cafecode/contracts";
@@ -60,6 +63,12 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = 
     icon: SquareTerminalIcon,
     settingsSchema: AcpProviderSettings,
   })),
+  {
+    value: GROK_API_DRIVER_KIND,
+    label: GROK_API_LABEL,
+    icon: GlobeIcon,
+    settingsSchema: GrokApiSettings,
+  },
 ];
 
 export const PROVIDER_CLIENT_DEFINITION_BY_VALUE: Partial<
