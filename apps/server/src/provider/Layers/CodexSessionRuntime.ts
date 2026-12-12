@@ -3058,9 +3058,7 @@ export const makeCodexSessionRuntime = (
       // This runtime continuously drains raw notifications into its scoped
       // event pipeline. A sliding queue can drop words during a provider burst.
       losslessNotifications: true,
-      ...(options.boundedHandoff
-        ? { notificationQueueCapacity: 2, notificationPressureTimeoutMs: 15_000 }
-        : {}),
+      ...(options.boundedHandoff ? { notificationQueueCapacity: 2 } : {}),
       logger: (event) =>
         Effect.logWarning("codex.app-server.protocol.diagnostic", {
           threadId: options.threadId,
@@ -3075,8 +3073,8 @@ export const makeCodexSessionRuntime = (
       Effect.provide(clientContext),
     );
     const serverNotifications = options.boundedHandoff
-      ? yield* Queue.bounded<CodexServerNotification>(2)
-      : yield* Queue.unbounded<CodexServerNotification>();
+      ? yield* Queue.bounded<CodexServerNotification, Cause.Done>(2)
+      : yield* Queue.unbounded<CodexServerNotification, Cause.Done>();
     const realtimeNotifications = options.boundedHandoff
       ? yield* Queue.bounded<CodexProtocol.CodexAppServerIncomingNotification>(16)
       : yield* Queue.unbounded<CodexProtocol.CodexAppServerIncomingNotification>();
@@ -4994,6 +4992,7 @@ export const makeCodexSessionRuntime = (
       Effect.fail(CodexErrors.CodexAppServerRequestError.methodNotFound(method)),
     );
 
+    const chatNotificationsDrained = yield* Deferred.make<void>();
     yield* client.raw.notifications.pipe(
       // Voice signaling, lease keys, transcripts, audio, and provider errors
       // stay transient. Errors and arbitrary realtime items can contain SDP.
@@ -5019,6 +5018,7 @@ export const makeCodexSessionRuntime = (
           cause: Cause.pretty(cause),
         }),
       ),
+      Effect.tap(() => (options.boundedHandoff ? Queue.end(serverNotifications) : Effect.void)),
       Effect.forkIn(runtimeScope),
     );
 
@@ -5115,12 +5115,16 @@ export const makeCodexSessionRuntime = (
           );
         }),
       ),
+      Effect.tap(() => Deferred.succeed(chatNotificationsDrained, undefined)),
       Effect.forkIn(runtimeScope),
     );
 
     yield* child.exitCode.pipe(
       Effect.flatMap((exitCode) =>
-        Ref.get(closedRef).pipe(
+        // Native exit can arrive before buffered stdout. Retiring the session
+        // first would interrupt the reader and discard its protected tail.
+        (options.boundedHandoff ? Deferred.await(chatNotificationsDrained) : Effect.void).pipe(
+          Effect.andThen(Ref.get(closedRef)),
           Effect.flatMap((closed) => {
             if (closed) {
               return Effect.void;

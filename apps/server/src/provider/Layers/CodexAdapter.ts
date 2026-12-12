@@ -2932,7 +2932,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));
     if (!boundedHandoff) {
       yield* Effect.forkChild(
-        Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore))),
+        Effect.yieldNow.pipe(
+          Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore)),
+        ),
       );
     }
   });
@@ -3055,7 +3057,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? { resumeCursor: input.resumeCursor }
             : {}),
           runtimeMode: input.runtimeMode,
-          boundedHandoff,
+          ...(boundedHandoff ? { boundedHandoff: true } : {}),
           ...(input.codexSubagentThreadLimit !== undefined
             ? { codexSubagentThreadLimit: input.codexSubagentThreadLimit }
             : {}),
@@ -3115,6 +3117,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               ),
             );
 
+            // Keep the rotating native evidence before sampling the canonical journal.
+            yield* writeNativeEvent(event).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
+                  ...bridgeEventLogContext(event, {
+                    stage: "native-log",
+                    cause: Cause.pretty(cause),
+                  }),
+                }),
+              ),
+            );
+
             const mapped = runtimeEvents[0];
             if (
               sampleCommandOutput &&
@@ -3127,25 +3141,24 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               if (!sampleCommandOutput({ ...mapped, providerInstanceId: boundInstanceId }, now)) {
                 sampledOutputCount += 1;
                 if (now >= nextSamplingWarningAt) {
-                  yield* Effect.logWarning("provider daemon sampled sustained command output", {
-                    sampledOutputCount,
-                  });
+                  const evidence = {
+                    method: event.method,
+                    threadId: event.threadId,
+                    turnId: mapped.turnId,
+                    itemId: mapped.itemId,
+                    providerInstanceId: boundInstanceId,
+                    sampledOutputCountAcrossInstance: sampledOutputCount,
+                  };
+                  yield* Effect.logWarning(
+                    "provider daemon sampled sustained command output",
+                    evidence,
+                  );
                   nextSamplingWarningAt = now + 30_000;
                   sampledOutputCount = 0;
                 }
                 return;
               }
             }
-            yield* writeNativeEvent(event).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("codex.runtime.bridge.native-log-write-failed", {
-                  ...bridgeEventLogContext(event, {
-                    stage: "native-log",
-                    cause: Cause.pretty(cause),
-                  }),
-                }),
-              ),
-            );
 
             if (runtimeEvents.length === 0) {
               const context = bridgeEventLogContext(event, {

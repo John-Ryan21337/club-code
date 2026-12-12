@@ -623,68 +623,84 @@ function claudeProjectDirectoryForTest(homePath: string, cwd: string): string {
 const THREAD_ID = ThreadId.make("thread-claude-1");
 const RESUME_THREAD_ID = ThreadId.make("thread-claude-resume");
 
-it.effect("backpressures protected Claude output through the stalled daemon journal handoff", () => {
-  const harness = makeHarness({ boundedHandoff: true });
-  return Effect.gen(function* () {
-    const adapter = yield* ClaudeAdapter;
-    const claude = ProviderDriverKind.make("claudeAgent");
-    const releaseJournal = yield* Deferred.make<void>();
-    const journalStalled = yield* Deferred.make<void>();
-    const allTextSaved = yield* Deferred.make<void>();
-    const received: string[] = [];
-    const deltas = Array.from({ length: 64 }, (_, index) => `text-${index}`);
-    const serviceLayer = makeProviderServiceLive({ boundedJournalHandoff: true }).pipe(
-      Layer.provide(Layer.succeed(ProviderAdapterRegistry, makeAdapterRegistryMock({ [claude]: adapter }))),
-      Layer.provide(ProviderSessionDirectoryLive.pipe(Layer.provide(
-        ProviderSessionRuntimeRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
-      ))),
-      Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
-    );
+it.effect(
+  "backpressures protected Claude output through the stalled daemon journal handoff",
+  () => {
+    const harness = makeHarness({ boundedHandoff: true });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const releaseJournal = yield* Deferred.make<void>();
+      const journalStalled = yield* Deferred.make<void>();
+      const allTextSaved = yield* Deferred.make<void>();
+      const received: string[] = [];
+      const deltas = Array.from({ length: 64 }, (_, index) => `text-${index}`);
+      const serviceLayer = makeProviderServiceLive({ boundedJournalHandoff: true }).pipe(
+        Layer.provide(
+          Layer.succeed(ProviderAdapterRegistry, makeAdapterRegistryMock({ [claude]: adapter })),
+        ),
+        Layer.provide(
+          ProviderSessionDirectoryLive.pipe(
+            Layer.provide(
+              ProviderSessionRuntimeRepositoryLive.pipe(Layer.provide(SqlitePersistenceMemory)),
+            ),
+          ),
+        ),
+        Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+      );
 
-    yield* Effect.gen(function* () {
-      const provider = yield* ProviderService;
-      assert.ok(provider.subscribeCanonicalEvents);
-      const canonicalEvents = yield* provider.subscribeCanonicalEvents();
-      yield* Stream.runForEach(canonicalEvents, (event) => Effect.gen(function* () {
-        yield* Deferred.succeed(journalStalled, undefined);
-        yield* Deferred.await(releaseJournal);
-        if (event.type === "content.delta" && event.payload.streamKind === "assistant_text") {
-          received.push(event.payload.delta);
-          if (received.length === deltas.length) yield* Deferred.succeed(allTextSaved, undefined);
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        assert.ok(provider.subscribeCanonicalEvents);
+        const canonicalEvents = yield* provider.subscribeCanonicalEvents();
+        yield* Stream.runForEach(canonicalEvents, (event) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(journalStalled, undefined);
+            yield* Deferred.await(releaseJournal);
+            if (event.type === "content.delta" && event.payload.streamKind === "assistant_text") {
+              received.push(event.payload.delta);
+              if (received.length === deltas.length)
+                yield* Deferred.succeed(allTextSaved, undefined);
+            }
+          }),
+        ).pipe(Effect.forkChild);
+
+        yield* provider.startSession(THREAD_ID, {
+          threadId: THREAD_ID,
+          provider: claude,
+          providerInstanceId: defaultInstanceIdForDriver(claude),
+          runtimeMode: "full-access",
+        });
+        yield* provider.sendTurn({
+          threadId: THREAD_ID,
+          input: "Test journal backpressure",
+          attachments: [],
+        });
+        yield* Deferred.await(journalStalled);
+        for (const [index, text] of deltas.entries()) {
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-pressure",
+            uuid: `stream-pressure-${index}`,
+            parent_tool_use_id: null,
+            event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+          } as unknown as SDKMessage);
         }
-      })).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const blockedCount = harness.query.receivedMessages;
+        assert.ok(blockedCount > 0 && blockedCount <= PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY + 6);
+        yield* TestClock.adjust("1 second");
+        assert.equal(harness.query.receivedMessages, blockedCount);
+        assert.deepEqual(received, []);
 
-      yield* provider.startSession(THREAD_ID, {
-        threadId: THREAD_ID,
-        provider: claude,
-        providerInstanceId: defaultInstanceIdForDriver(claude),
-        runtimeMode: "full-access",
-      });
-      yield* provider.sendTurn({ threadId: THREAD_ID, input: "Test journal backpressure", attachments: [] });
-      yield* Deferred.await(journalStalled);
-      for (const [index, text] of deltas.entries()) {
-        harness.query.emit({
-          type: "stream_event",
-          session_id: "sdk-session-pressure",
-          uuid: `stream-pressure-${index}`,
-          parent_tool_use_id: null,
-          event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-        } as unknown as SDKMessage);
-      }
-      yield* TestClock.adjust("1 second");
-      const blockedCount = harness.query.receivedMessages;
-      assert.ok(blockedCount > 0 && blockedCount <= PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY + 6);
-      yield* TestClock.adjust("1 second");
-      assert.equal(harness.query.receivedMessages, blockedCount);
-      assert.deepEqual(received, []);
-
-      yield* Deferred.succeed(releaseJournal, undefined);
-      yield* Deferred.await(allTextSaved);
-      assert.deepEqual(received, deltas);
-      assert.equal(harness.query.receivedMessages, deltas.length);
-    }).pipe(Effect.provide(serviceLayer));
-  }).pipe(Effect.provide(harness.layer));
-});
+        yield* Deferred.succeed(releaseJournal, undefined);
+        yield* Deferred.await(allTextSaved);
+        assert.deepEqual(received, deltas);
+        assert.equal(harness.query.receivedMessages, deltas.length);
+      }).pipe(Effect.provide(serviceLayer));
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
 
 describe("Claude project directory encoding", () => {
   it("matches upstream punctuation replacement and bounded long-path hashing", () => {

@@ -572,7 +572,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         eventType: canonicalEvent.type,
       });
       const normalized =
-        isProviderAssistantCompletion(canonicalEvent) || isProviderAssistantTextDelta(canonicalEvent)
+        isProviderAssistantCompletion(canonicalEvent) ||
+        isProviderAssistantTextDelta(canonicalEvent)
           ? compactProviderRuntimeEvent(canonicalEvent).event
           : canonicalEvent;
       if (
@@ -583,7 +584,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
         });
       }
-      if (isProviderAssistantTextDelta(normalized) && normalized.payload.deltaTextStatus === "oversized") {
+      if (
+        isProviderAssistantTextDelta(normalized) &&
+        normalized.payload.deltaTextStatus === "oversized"
+      ) {
         yield* Effect.logWarning("provider assistant text delta exceeds canonical handoff limit", {
           limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
         });

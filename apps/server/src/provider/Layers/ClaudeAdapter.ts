@@ -400,6 +400,7 @@ interface ClaudeSessionContext {
   readonly startupInput: ProviderSessionStartInput;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly query: ClaudeQueryRuntime;
+  readonly nativeOutputHandoff: ReturnType<typeof makeClaudeStdoutBackpressure> | undefined;
   readonly disposeNativeOutput: () => void;
   readonly runFork: RuntimeFork;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
@@ -2358,7 +2359,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const sessions = new Map<ThreadId, ClaudeSessionContext>();
   const adapterScope = yield* Scope.Scope;
   const boundedHandoff = yield* ProviderJournalBackpressure;
-  const stdoutHandoff = boundedHandoff ? makeClaudeStdoutBackpressure() : undefined;
   const pendingTurnStarts = new Map<
     ThreadId,
     { submitted: Deferred.Deferred<void>; stopped: boolean; closingQuery?: Deferred.Deferred<void> }
@@ -2374,6 +2374,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const offerRuntimeEvent = (event: ProviderRuntimeEvent): Effect.Effect<void> =>
     Effect.suspend(() => {
       const offer = Queue.offer(runtimeEventQueue, event).pipe(Effect.asVoid);
+      const stdoutHandoff = sessions.get(event.threadId)?.nativeOutputHandoff;
       if (
         !stdoutHandoff ||
         Queue.sizeUnsafe(runtimeEventQueue) < PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY
@@ -2381,21 +2382,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return offer;
       }
       return Effect.acquireUseRelease(
-        Clock.currentTimeMillis.pipe(Effect.tap((now) => Effect.sync(() => stdoutHandoff.hold(now)))),
+        Effect.sync(stdoutHandoff.hold),
         () => offer,
         () => Effect.sync(stdoutHandoff.release),
       );
     });
-
-  const waitForStalledStdout = Effect.gen(function* () {
-    const started = yield* Clock.currentTimeMillis;
-    for (;;) {
-      const now = yield* Clock.currentTimeMillis;
-      const blockedSince = stdoutHandoff?.blockedSince;
-      if (blockedSince !== undefined && now - Math.max(started, blockedSince) >= 15_000) return;
-      yield* Effect.sleep(250);
-    }
-  });
 
   const notifyAuthStatusChanged = (failed: boolean): Effect.Effect<void> =>
     options?.onAuthStatusChanged
@@ -5076,7 +5067,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       toProcessError(cause, "Claude runtime stream failed.", context.session.threadId),
     ).pipe(
       Stream.takeWhile(() => !context.stopped),
-      Stream.runForEach((message) => handleSdkMessage(context, message)),
+      Stream.runForEach((message) => {
+        const handoff = context.nativeOutputHandoff;
+        const handle = handleSdkMessage(context, message);
+        return handoff
+          ? Effect.acquireUseRelease(
+              Effect.sync(handoff.hold),
+              () => handle,
+              () => Effect.sync(handoff.release),
+            )
+          : handle;
+      }),
     );
 
   const handleStreamExit = Effect.fn("handleStreamExit")(function* (
@@ -5868,12 +5869,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 cause: Cause.pretty(cause),
               }),
             ),
-            Effect.ensuring(Effect.sync(() => {
-              emittingStderr = false;
-            })),
+            Effect.ensuring(
+              Effect.sync(() => {
+                emittingStderr = false;
+              }),
+            ),
           ),
         );
       };
+      const stdoutHandoff = boundedHandoff ? makeClaudeStdoutBackpressure() : undefined;
       let disposeNativeOutput = () => {};
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess => {
         const child = spawnProviderProcessAtLowerPriority({
@@ -5897,13 +5901,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         if (!stdoutHandoff) return child;
         const stdout = stdoutHandoff.gate(child.stdout);
-        disposeNativeOutput = () => { stdout.destroy(); };
+        disposeNativeOutput = () => {
+          stdout.destroy();
+        };
         return {
           stdin: child.stdin,
           stdout,
-          get killed() { return child.killed; },
-          get exitCode() { return child.exitCode; },
-          get signalCode() { return child.signalCode; },
+          get killed() {
+            return child.killed;
+          },
+          get exitCode() {
+            return child.exitCode;
+          },
+          get signalCode() {
+            return child.signalCode;
+          },
           kill: child.kill.bind(child),
           on: child.on.bind(child),
           once: child.once.bind(child),
@@ -6087,6 +6099,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         startupInput: input,
         promptQueue,
         query: queryRuntime,
+        nativeOutputHandoff: stdoutHandoff,
         disposeNativeOutput: () => disposeNativeOutput(),
         runFork,
         streamFiber: undefined,
@@ -6132,7 +6145,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* Ref.set(contextRef, context);
       if (admission?.stopped || (replaceIdleContext !== undefined && sessions.has(threadId))) {
         yield* Queue.shutdown(promptQueue);
-        yield* Effect.sync(() => queryRuntime.close());
+        yield* Effect.sync(() => {
+          queryRuntime.close();
+          disposeNativeOutput();
+        });
         return yield* new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId });
       }
       sessions.set(threadId, context);
@@ -6503,18 +6519,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         },
       );
 
-      const interrupt = Effect.tryPromise({
+      // SDK control replies share stdout with streamed output. Wait for the
+      // original receipt when the journal applies pressure so a delayed
+      // response cannot retire a healthy session or invalidate queued input.
+      const receipt = yield* Effect.tryPromise({
         try: () => context.query.interrupt(),
         catch: (cause) => toRequestError(threadId, "turn/interrupt", cause),
       });
-      const stalled = Symbol();
-      const receipt = yield* (stdoutHandoff
-        ? Effect.raceFirst(interrupt, Effect.as(waitForStalledStdout, stalled))
-        : interrupt);
-      if (receipt === stalled) {
-        yield* stopSessionInternal(context, { emitExitEvent: true });
-        return;
-      }
 
       // Claude Code 2.1.239+ can also report queued UUIDs atomically cancelled
       // by an interrupt. The public SDK Query API still uses the wrapper-style
@@ -6566,14 +6577,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const cancelAsyncMessage = context.query.cancelAsyncMessage;
       if (cancelAsyncMessage) {
         for (const messageUuid of cancellationCandidates) {
-          const cancel = Effect.tryPromise({
+          const cancellation = yield* Effect.tryPromise({
             try: () => cancelAsyncMessage.call(context.query, messageUuid),
             catch: (cause) => toRequestError(threadId, "turn/cancelAsyncMessage", cause),
-          });
-          const cancellation = yield* (stdoutHandoff
-            ? Effect.raceFirst(cancel, Effect.as(waitForStalledStdout, false))
-            : cancel
-          ).pipe(Effect.exit);
+          }).pipe(Effect.exit);
           if (Exit.isSuccess(cancellation) && cancellation.value === true) {
             confirmedCancellationCount += 1;
             context.promptLifecycleByUuid.delete(messageUuid);
@@ -6812,9 +6819,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           emitExitEvent: false,
           teardown: true,
         }).pipe(
-          Effect.catch((cause) => boundedHandoff
-            ? Effect.logWarning("Failed to close Claude runtime query during adapter shutdown.")
-            : emitRuntimeError(context, "Failed to close Claude runtime query.", cause)),
+          Effect.catch((cause) =>
+            boundedHandoff
+              ? Effect.logWarning("Failed to close Claude runtime query during adapter shutdown.")
+              : emitRuntimeError(context, "Failed to close Claude runtime query.", cause),
+          ),
         ),
       { discard: true },
     ).pipe(Effect.tap(() => Queue.shutdown(runtimeEventQueue))),

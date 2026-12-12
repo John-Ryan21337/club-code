@@ -919,14 +919,23 @@ it.effect("bounds the daemon journal handoff independently of ancillary subscrib
       );
       for (const event of events) codex.emit(event);
       yield* advanceTestClock(20);
-      assert.equal(logged.length, 5);
+      const expectedIds = events.map((event) => event.eventId);
+      assert.ok(logged.length > 0 && logged.length < events.length);
+      assert.deepEqual(
+        logged.map((event) => event.eventId),
+        expectedIds.slice(0, logged.length),
+      );
 
       assert.ok(provider.subscribeCanonicalEvents);
       const canonicalEvents = yield* provider.subscribeCanonicalEvents();
       const delivered = yield* canonicalEvents.pipe(Stream.take(events.length), Stream.runCollect);
       assert.deepEqual(
         delivered.map((event) => event.eventId),
-        events.map((event) => event.eventId),
+        expectedIds,
+      );
+      assert.deepEqual(
+        logged.map((event) => event.eventId),
+        expectedIds,
       );
     }).pipe(Effect.provide(providerLayer));
   }).pipe(Effect.provide(NodeServices.layer)),

@@ -1,5 +1,4 @@
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -73,8 +72,6 @@ export interface CodexAppServerPatchedProtocolOptions {
   readonly losslessNotifications?: boolean;
   /** Stop pulling stdout when all lossless notification credits are held. */
   readonly notificationQueueCapacity?: number;
-  /** Fail an unconfirmed request after this much continuous notification backpressure. */
-  readonly notificationPressureTimeoutMs?: number;
   /**
    * Maximum UTF-8 byte length of one newline-delimited app-server message.
    * Values that are not safe integers >= 1 fall back to
@@ -428,12 +425,15 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     // finite storage. Responses share stdout and can wait behind those records.
     // Other callers retain the existing lossless or diagnostic queue behavior.
     const incomingNotifications = yield* options.notificationQueueCapacity !== undefined
-      ? Queue.bounded<CodexAppServerIncomingNotification>(options.notificationQueueCapacity)
+      ? Queue.bounded<CodexAppServerIncomingNotification, Cause.Done>(
+          options.notificationQueueCapacity,
+        )
       : options.losslessNotifications
-        ? Queue.unbounded<CodexAppServerIncomingNotification>()
-        : Queue.sliding<CodexAppServerIncomingNotification>(RAW_INCOMING_NOTIFICATION_QUEUE_CAPACITY);
+        ? Queue.unbounded<CodexAppServerIncomingNotification, Cause.Done>()
+        : Queue.sliding<CodexAppServerIncomingNotification, Cause.Done>(
+            RAW_INCOMING_NOTIFICATION_QUEUE_CAPACITY,
+          );
     yield* Effect.addFinalizer(() => Queue.shutdown(incomingNotifications));
-    let notificationPressureSince: number | undefined;
     const incomingRequests = yield* Queue.sliding<CodexAppServerIncomingRequest>(
       RAW_INCOMING_REQUEST_QUEUE_CAPACITY,
     );
@@ -649,36 +649,15 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           )
         : Effect.void;
 
-    const offerNotification = (notification: CodexAppServerIncomingNotification) =>
-      Effect.suspend(() => {
-        const offer = Queue.offer(incomingNotifications, notification);
-        if (
-          options.notificationQueueCapacity === undefined ||
-          Queue.sizeUnsafe(incomingNotifications) < options.notificationQueueCapacity
-        ) {
-          return offer;
-        }
-        return Effect.gen(function* () {
-          notificationPressureSince = yield* Clock.currentTimeMillis;
-          return yield* offer;
-        }).pipe(
-          Effect.ensuring(Effect.sync(() => {
-            notificationPressureSince = undefined;
-          })),
-        );
-      });
-
     const handleNotification = (notification: CodexAppServerIncomingNotification) =>
-      offerNotification(notification).pipe(
+      Queue.offer(incomingNotifications, notification).pipe(
         Effect.andThen(
-          // Notifications can trigger renderer projection, disk writes, and
-          // schema fallback handling. The JSON-RPC stdin reader must keep
-          // draining responses even if one notification handler is slow or
-          // waiting on the UI; otherwise a later response to `turn/start` or
-          // `thread/read` can be trapped behind unrelated notification work.
-          options.onNotification
-            ? runNotificationHandler(notification).pipe(Effect.forkIn(protocolScope), Effect.asVoid)
-            : Effect.void,
+          options.notificationQueueCapacity !== undefined
+            ? runNotificationHandler(notification)
+            : runNotificationHandler(notification).pipe(
+                Effect.forkIn(protocolScope),
+                Effect.asVoid,
+              ),
         ),
         Effect.asVoid,
       );
@@ -740,6 +719,10 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
     // fiber, so a plain mutable buffer is safe and avoids re-copying the
     // accumulated text for every chunk of a very large single-line response.
     const incomingLineBuffer = makeIncomingLineBuffer(options.maxIncomingLineBytes);
+    const endNotifications =
+      options.notificationQueueCapacity === undefined
+        ? Effect.void
+        : Queue.end(incomingNotifications);
     yield* options.stdio.stdin.pipe(
       Stream.decodeText(),
       Stream.runForEach((chunk): Effect.Effect<void, CodexError.CodexAppServerError> => {
@@ -756,8 +739,14 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       }),
       Effect.matchEffect({
         onFailure: (error) =>
-          handleTermination(() =>
-            Effect.succeed(normalizeIncomingError(error, "Codex App Server input stream failed")),
+          endNotifications.pipe(
+            Effect.andThen(
+              handleTermination(() =>
+                Effect.succeed(
+                  normalizeIncomingError(error, "Codex App Server input stream failed"),
+                ),
+              ),
+            ),
           ),
         onSuccess: () =>
           Effect.suspend((): Effect.Effect<void, CodexError.CodexAppServerError> => {
@@ -768,17 +757,24 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
             return flushed.line.trim().length === 0 ? Effect.void : handleLine(flushed.line);
           }).pipe(
             Effect.matchEffect({
-              onFailure: (error) => handleTermination(() => Effect.succeed(error)),
+              onFailure: (error) =>
+                endNotifications.pipe(
+                  Effect.andThen(handleTermination(() => Effect.succeed(error))),
+                ),
               onSuccess: () =>
-                handleTermination(
-                  () =>
-                    options.terminationError ??
-                    Effect.succeed(
-                      new CodexError.CodexAppServerTransportError({
-                        detail: "Codex App Server input stream ended",
-                        cause: new Error("Codex App Server input stream ended"),
-                      }),
+                endNotifications.pipe(
+                  Effect.andThen(
+                    handleTermination(
+                      () =>
+                        options.terminationError ??
+                        Effect.succeed(
+                          new CodexError.CodexAppServerTransportError({
+                            detail: "Codex App Server input stream ended",
+                            cause: new Error("Codex App Server input stream ended"),
+                          }),
+                        ),
                     ),
+                  ),
                 ),
             }),
           ),
@@ -796,37 +792,14 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         );
         const deferred = yield* Deferred.make<unknown, CodexError.CodexAppServerError>();
         yield* Ref.update(pending, (current) => new Map(current).set(String(requestId), deferred));
-        yield* offerOutgoing({
+        return yield* offerOutgoing({
           id: requestId,
           method,
           ...(payload !== undefined ? { params: payload } : {}),
         }).pipe(
-          Effect.catch((error) =>
-            removePending(String(requestId)).pipe(Effect.andThen(Effect.fail(error))),
-          ),
+          Effect.andThen(Deferred.await(deferred)),
+          Effect.ensuring(removePending(String(requestId))),
         );
-        const wait = Deferred.await(deferred);
-        const pressureTimeout = options.notificationPressureTimeoutMs;
-        const waitForPressureTimeout = (timeout: number) => Effect.gen(function* () {
-          const waitStarted = yield* Clock.currentTimeMillis;
-          for (;;) {
-            const now = yield* Clock.currentTimeMillis;
-            if (
-              notificationPressureSince !== undefined &&
-              now - Math.max(waitStarted, notificationPressureSince) >= timeout
-            ) {
-              return yield* new CodexError.CodexAppServerTransportError({
-                detail: "Codex App Server response is unconfirmed while provider events wait to be saved.",
-                cause: "notification-backpressure",
-              });
-            }
-            yield* Effect.sleep(Math.min(250, timeout));
-          }
-        });
-        return yield* (pressureTimeout === undefined
-          ? wait
-          : Effect.raceFirst(wait, waitForPressureTimeout(pressureTimeout))
-        ).pipe(Effect.ensuring(removePending(String(requestId))));
       });
 
     const notify = (method: string, payload?: unknown) =>

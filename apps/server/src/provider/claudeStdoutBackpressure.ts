@@ -1,23 +1,17 @@
 import { Transform, type Readable } from "node:stream";
 
-/** Claude's SDK drains its transport independently of the app's query iterator. */
+/** The pinned Claude SDK pumps stdout ahead of its public Query iterator. */
 export function makeClaudeStdoutBackpressure() {
   const waiting = new Set<() => void>();
-  let blockedOffers = 0;
-  let blockedSince: number | undefined;
+  let holds = 0;
 
   return {
-    get blockedSince() {
-      return blockedSince;
-    },
-    hold(now: number) {
-      if (blockedOffers === 0) blockedSince = now;
-      blockedOffers += 1;
+    hold() {
+      holds += 1;
     },
     release() {
-      blockedOffers -= 1;
-      if (blockedOffers !== 0) return;
-      blockedSince = undefined;
+      holds -= 1;
+      if (holds !== 0) return;
       for (const resume of waiting) {
         waiting.delete(resume);
         resume();
@@ -25,22 +19,29 @@ export function makeClaudeStdoutBackpressure() {
     },
     gate(stdout: Readable) {
       let resume: (() => void) | undefined;
+      let scheduled: NodeJS.Immediate | undefined;
       const output = new Transform({
-        // A blocked transform retains one native chunk, and pipe backpressures
-        // the source when the writable high-water mark is reached.
+        // Retain one native chunk while the adapter processes a message.
+        // Yield between chunks so an eager SDK reader cannot drain stdout
+        // ahead of the adapter that applies journal pressure.
         writableHighWaterMark: 1,
         transform(chunk, _encoding, callback) {
-          if (blockedOffers === 0) {
-            callback(null, chunk);
-            return;
-          }
-          resume = () => {
-            resume = undefined;
-            callback(null, chunk);
+          const forward = () => {
+            scheduled = undefined;
+            if (holds === 0) {
+              callback(null, chunk);
+              return;
+            }
+            resume = () => {
+              resume = undefined;
+              scheduled = setImmediate(forward);
+            };
+            waiting.add(resume);
           };
-          waiting.add(resume);
+          scheduled = setImmediate(forward);
         },
         destroy(error, callback) {
+          if (scheduled) clearImmediate(scheduled);
           if (resume) waiting.delete(resume);
           stdout.unpipe(output);
           stdout.off("error", onError);
