@@ -14,6 +14,7 @@ import {
   ASSISTANT_COMPLETION_MAX_BYTES,
   compactProviderRuntimeEvent,
   isProviderAssistantCompletion,
+  isProviderAssistantTextDelta,
   providerRuntimeEventMaxBytes,
 } from "@cafecode/shared/providerRuntimeEventCompaction";
 import {
@@ -32,6 +33,12 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import {
+  attachOversizedJournalProof,
+  hashOversizedJournalRow,
+  markOversizedJournalCompaction,
+  projectOversizedJournalRow,
+} from "./EventJournalLargeRow.ts";
 import {
   makeEventJournalRetention,
   type ProviderDaemonJournalRetentionSnapshot,
@@ -54,7 +61,7 @@ class ProviderDaemonEventDecodeError extends Data.TaggedError("ProviderDaemonEve
 
 export class ProviderDaemonJournalInvalidEvent extends Data.TaggedError(
   "ProviderDaemonJournalInvalidEvent",
-)<{}> {}
+) {}
 
 export interface ProviderDaemonEventJournalSnapshot {
   readonly eventCursor: number;
@@ -176,8 +183,11 @@ const PERSISTENT_JOURNAL_PRESSURE_PAUSE_MS = 250;
 interface PersistedEventRow {
   readonly cursor: number;
   readonly emittedAt: string;
-  readonly eventJson: string;
+  readonly encodedBytes: number;
+  readonly eventJson: string | null;
 }
+
+type QuarantineCategory = "schema-decode-failed" | "payload-unrepairable";
 
 const PROVIDER_DAEMON_QUARANTINE_THREAD_ID = ThreadId.make("provider-daemon-quarantine");
 
@@ -206,11 +216,11 @@ function normalizeSqlNullableNumber(value: unknown): number | null {
   return normalizeSqlNumber(value, 0);
 }
 
-function rowToRecord(row: PersistedEventRow): ProviderDaemonEventRecord {
+function rowToRecord(row: PersistedEventRow, eventJson: string): ProviderDaemonEventRecord {
   return {
     cursor: normalizeSqlNumber(row.cursor, 0),
     emittedAt: row.emittedAt,
-    event: decodeProviderRuntimeEventJson(row.eventJson),
+    event: decodeProviderRuntimeEventJson(eventJson),
   };
 }
 
@@ -293,6 +303,7 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
       byteLimit: byteCapacity,
     });
     const backfillLock = yield* Semaphore.make(1);
+    const largeRowLock = yield* Semaphore.make(1);
     const ensureRetention = backfillLock.withPermit(
       Effect.gen(function* () {
         if (backfilled) return;
@@ -301,13 +312,11 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
       }),
     );
 
-    const quarantinePersistedRow = Effect.fn(
-      "ProviderDaemonPersistentEventJournal.quarantinePersistedRow",
-    )(function* (row: PersistedEventRow, category: "schema-decode-failed" | "payload-unrepairable") {
+    function quarantineTombstone(
+      row: PersistedEventRow,
+      sha256: string,
+    ): ProviderDaemonEventRecord {
       const cursor = normalizeSqlNumber(row.cursor, 0);
-      const sha256 = hashTextSha256(row.eventJson);
-      const encodedBytes = utf8ByteLength(row.eventJson);
-      const quarantinedAt = DateTime.formatIso(yield* DateTime.now);
       const tombstone: ProviderRuntimeEventValue = {
         eventId: EventId.make(`provider-daemon-quarantine-${cursor}-${sha256.slice(0, 16)}`),
         provider: ProviderDriverKind.make("provider-daemon"),
@@ -319,21 +328,36 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
           detail: {
             category: "provider-daemon-quarantine-gap",
             cursor,
-            encodedBytes,
+            encodedBytes: row.encodedBytes,
             sha256,
           },
         },
       };
-      const tombstoneJson = encodeProviderRuntimeEventJson(tombstone);
+      return { cursor, emittedAt: row.emittedAt, event: tombstone };
+    }
+
+    const replaceHistoricalRow = (row: PersistedEventRow, eventJson: string) => sql`
+      UPDATE provider_daemon_events SET event_json = ${eventJson}
+      WHERE owner_key = ${ownerKey} AND cursor = ${row.cursor}
+        AND octet_length(event_json) = ${row.encodedBytes} AND event_json <> ${eventJson}
+      RETURNING cursor
+    `;
+
+    const quarantinePersistedRow = Effect.fn(
+      "ProviderDaemonPersistentEventJournal.quarantinePersistedRow",
+    )(function* (row: PersistedEventRow, category: QuarantineCategory, sha256: string) {
+      const tombstone = quarantineTombstone(row, sha256);
+      const quarantinedAt = DateTime.formatIso(yield* DateTime.now);
       yield* sql.withTransaction(Effect.gen(function* () {
-        const recovered = yield* sql`
-          UPDATE provider_daemon_events
-          SET event_json = ${tombstoneJson}
-          WHERE owner_key = ${ownerKey} AND cursor = ${cursor}
-            AND octet_length(event_json) = ${encodedBytes} AND event_json <> ${tombstoneJson}
-          RETURNING cursor
-        `;
-        if (recovered.length === 0) return;
+        // Keep an oversized original in place when its exact canonical state
+        // cannot be recovered. Only its content-free tombstone enters replay.
+        if (row.eventJson !== null) {
+          const recovered = yield* replaceHistoricalRow(
+            row,
+            encodeProviderRuntimeEventJson(tombstone.event),
+          );
+          if (recovered.length === 0) return;
+        }
         yield* sql`
         INSERT INTO provider_daemon_event_quarantine (
           owner_key,
@@ -346,9 +370,9 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         )
         VALUES (
           ${ownerKey},
-          ${cursor},
+            ${tombstone.cursor},
           ${row.emittedAt},
-          ${encodedBytes},
+            ${row.encodedBytes},
           ${sha256},
           ${category},
           ${quarantinedAt}
@@ -362,35 +386,31 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         yield* retention.recordHistoricalRepair;
         recordProviderQuarantinedRow();
       })).pipe(Effect.orDie);
-      return {
-        cursor,
-        emittedAt: row.emittedAt,
-        event: tombstone,
-      } satisfies ProviderDaemonEventRecord;
+      return tombstone;
     });
 
-    const repairPersistedRow = Effect.fn(
-      "ProviderDaemonPersistentEventJournal.repairPersistedRow",
-    )(function* (row: PersistedEventRow) {
+    const repairDecodedRow = Effect.fn(
+      "ProviderDaemonPersistentEventJournal.repairDecodedRow",
+    )(function* (row: PersistedEventRow, sourceJson: string) {
       const record = yield* Effect.option(
         Effect.try({
-          try: () => rowToRecord(row),
+          try: () => rowToRecord(row, sourceJson),
           catch: (cause) => new ProviderDaemonEventDecodeError({ cause }),
         }),
       );
       if (Option.isNone(record)) {
-        return yield* quarantinePersistedRow(row, "schema-decode-failed");
+        return yield* quarantinePersistedRow(row, "schema-decode-failed", hashTextSha256(sourceJson));
       }
       const original = record.value;
-      const originalBytes = utf8ByteLength(row.eventJson);
       const historicalAssistant =
-        isProviderAssistantCompletion(original.event) &&
+        (isProviderAssistantCompletion(original.event) &&
         (original.event.raw !== undefined ||
           original.event.payload.data !== undefined ||
           original.event.compaction !== undefined ||
           (original.event.payload.detail !== undefined &&
-            original.event.payload.assistantCompletion === undefined));
-      if (!historicalAssistant && originalBytes <= providerRuntimeEventMaxBytes(original.event)) {
+            original.event.payload.assistantCompletion === undefined))) ||
+        (isProviderAssistantTextDelta(original.event) && original.event.compaction !== undefined);
+      if (!historicalAssistant && row.encodedBytes <= providerRuntimeEventMaxBytes(original.event)) {
         return original;
       }
       let event: ProviderRuntimeEventValue;
@@ -399,20 +419,84 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         event = compactEventForJournal(original.event, { historicalRepair: true });
         eventJson = encodeProviderRuntimeEventJson(event);
       } catch {
-        return yield* quarantinePersistedRow(row, "payload-unrepairable");
+        return yield* quarantinePersistedRow(row, "payload-unrepairable", hashTextSha256(sourceJson));
       }
-      if (eventJson === row.eventJson) return original;
+      if (eventJson === sourceJson) return original;
       yield* sql.withTransaction(Effect.gen(function* () {
-        const repaired = yield* sql`
-          UPDATE provider_daemon_events SET event_json = ${eventJson}
-          WHERE owner_key = ${ownerKey} AND cursor = ${original.cursor}
-            AND octet_length(event_json) = ${originalBytes} AND event_json <> ${eventJson}
-          RETURNING cursor
-        `;
+        const repaired = yield* replaceHistoricalRow(row, eventJson);
         if (repaired.length > 0) yield* retention.recordHistoricalRepair;
       })).pipe(Effect.orDie);
       return { ...original, event } satisfies ProviderDaemonEventRecord;
     });
+
+    const boundedRowJson = sql.literal(`
+      CASE WHEN octet_length(events.event_json) <= ${ASSISTANT_COMPLETION_MAX_BYTES}
+        THEN events.event_json
+      END
+    `);
+    const readBoundedRow = (cursor: number) => sql<PersistedEventRow>`
+      SELECT events.cursor, events.emitted_at AS "emittedAt",
+        octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
+      FROM provider_daemon_events AS events WHERE events.owner_key = ${ownerKey} AND events.cursor = ${cursor}
+    `.pipe(Effect.map((rows) => rows[0]));
+
+    const repairLargeRow = (cursor: number) => largeRowLock.withPermit(
+      Effect.gen(function* () {
+        const row = yield* readBoundedRow(cursor);
+        if (row === undefined) return undefined;
+        if (row.eventJson !== null) return yield* repairDecodedRow(row, row.eventJson);
+
+        const [quarantine] = yield* sql<{ readonly sha256: string }>`
+          SELECT sha256 FROM provider_daemon_event_quarantine
+          WHERE owner_key = ${ownerKey} AND cursor = ${cursor} AND encoded_bytes = ${row.encodedBytes}
+        `;
+        if (quarantine !== undefined) return quarantineTombstone(row, quarantine.sha256);
+
+        const projection = yield* projectOversizedJournalRow(sql, ownerKey, cursor);
+        const sha256 = yield* hashOversizedJournalRow(sql, ownerKey, cursor, row.encodedBytes);
+        if (sha256 === undefined) {
+          const replacement = yield* readBoundedRow(cursor);
+          return replacement?.eventJson == null
+            ? undefined
+            : yield* repairDecodedRow(replacement, replacement.eventJson);
+        }
+
+        let record: ProviderDaemonEventRecord;
+        let eventJson: string;
+        try {
+          if (projection?.eventJson == null) {
+            return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+          }
+          const projected = rowToRecord(row, projection.eventJson);
+          const eventWithProof = attachOversizedJournalProof(projected.event, projection);
+          const compacted = compactProviderRuntimeEvent(eventWithProof).event;
+          const event = markOversizedJournalCompaction(compacted, row.encodedBytes, sha256);
+          eventJson = encodeProviderRuntimeEventJson(event);
+          if (utf8ByteLength(eventJson) > providerRuntimeEventMaxBytes(event)) {
+            return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+          }
+          record = { ...projected, event };
+        } catch {
+          return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+        }
+        yield* sql.withTransaction(Effect.gen(function* () {
+          const repaired = yield* replaceHistoricalRow(row, eventJson);
+          if (repaired.length > 0) {
+            yield* retention.recordHistoricalRepair;
+            recordProviderCompaction({
+              originalBytes: row.encodedBytes,
+              canonicalBytes: utf8ByteLength(eventJson),
+              compacted: true,
+              historicalRepair: true,
+            });
+          }
+        }));
+        return record;
+      }),
+    ).pipe(Effect.orDie);
+
+    const repairPersistedRow = (row: PersistedEventRow) =>
+      row.eventJson === null ? repairLargeRow(row.cursor) : repairDecodedRow(row, row.eventJson);
 
     const maintainHistoricalRows = Effect.gen(function* () {
       yield* ensureRetention;
@@ -422,12 +506,18 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
       // without reading the payloads of intervening canonical rows.
       for (;;) {
         const rows = yield* sql<PersistedEventRow>`
-          SELECT events.cursor, events.emitted_at AS "emittedAt", events.event_json AS "eventJson"
+          SELECT events.cursor, events.emitted_at AS "emittedAt",
+            octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
           FROM provider_daemon_journal_records AS metadata
           JOIN provider_daemon_events AS events ON events.cursor = metadata.cursor
           WHERE metadata.owner_key = ${ownerKey}
             AND metadata.cursor > ${cursor} AND metadata.cursor <= ${boundary}
             AND metadata.encoded_bytes > ${sql.literal(String(PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes))}
+            AND NOT EXISTS (
+              SELECT 1 FROM provider_daemon_event_quarantine AS quarantine
+              WHERE quarantine.owner_key = ${ownerKey} AND quarantine.cursor = events.cursor
+                AND quarantine.encoded_bytes = metadata.encoded_bytes
+            )
           ORDER BY metadata.cursor ASC LIMIT 1
         `;
         const row = rows[0];
@@ -495,17 +585,22 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         }
         if (pageEnd === undefined) return [];
         const rows = yield* sql<PersistedEventRow>`
-          SELECT cursor, emitted_at AS "emittedAt", event_json AS "eventJson"
-          FROM provider_daemon_events
-          WHERE owner_key = ${ownerKey} AND cursor > ${normalizedCursor} AND cursor <= ${pageEnd}
-          ORDER BY cursor ASC
+          SELECT events.cursor, events.emitted_at AS "emittedAt",
+            octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
+          FROM provider_daemon_events AS events
+          WHERE events.owner_key = ${ownerKey} AND events.cursor > ${normalizedCursor}
+            AND events.cursor <= ${pageEnd}
+          ORDER BY events.cursor ASC
         `.pipe(Effect.orDie);
         // The probe can race a safe prune. Resume at the probe boundary if
         // all its rows disappeared, rather than declaring history exhausted.
-        if (rows.length === 0) {
+        const repaired = (yield* Effect.forEach(rows, repairPersistedRow)).filter(
+          (record) => record !== undefined,
+        );
+        if (repaired.length === 0) {
           return yield* replayPageThrough(pageEnd, throughCursor, normalizedLimit);
         }
-        return yield* Effect.forEach(rows, repairPersistedRow);
+        return repaired;
       });
 
     const replayPageAfter = (
@@ -596,7 +691,8 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
 
         const publishUnderPressure = sql.withTransaction(Effect.gen(function* () {
           const [existing] = yield* sql<PersistedEventRow>`
-            SELECT events.cursor, events.emitted_at AS "emittedAt", events.event_json AS "eventJson"
+            SELECT events.cursor, events.emitted_at AS "emittedAt",
+              octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
             FROM provider_daemon_journal_records AS metadata
             JOIN provider_daemon_events AS events ON events.cursor = metadata.cursor
             WHERE metadata.owner_key = ${ownerKey} AND metadata.event_id = ${eventId}
@@ -604,7 +700,7 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
           `;
           if (existing !== undefined) {
             const record = yield* repairPersistedRow(existing);
-            if (runtimeEventId(record.event) === eventId) {
+            if (record !== undefined && runtimeEventId(record.event) === eventId) {
               return { type: "existing", record } as const;
             }
           }

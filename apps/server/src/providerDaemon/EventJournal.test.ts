@@ -3,6 +3,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderRuntimeEvent as ProviderRuntimeEventSchema,
+  RuntimeItemId,
+  RuntimeRequestId,
   ThreadId,
   TurnId,
   type ProviderRuntimeEvent,
@@ -100,6 +102,20 @@ function makeDelta(id: string, streamKind: "command_output" | "assistant_text", 
     ...makeRuntimeEvent(id),
     type: "content.delta",
     payload: { streamKind, delta },
+  } satisfies ProviderRuntimeEvent;
+}
+
+function makeCommandDelta(id: string) {
+  const itemId = RuntimeItemId.make("command-item");
+  return {
+    ...makeDelta(id, "command_output", "fragment"),
+    turnId: TurnId.make("turn-1"),
+    itemId,
+    raw: {
+      source: "codex.app-server.notification",
+      method: "item/commandExecution/outputDelta",
+      payload: { threadId: "native-thread", turnId: "native-turn", itemId },
+    },
   } satisfies ProviderRuntimeEvent;
 }
 
@@ -419,23 +435,37 @@ describe("ProviderDaemonEventJournal", () => {
     );
   });
 
-  it("makes only command-output fragments disposable under pressure", async () => {
+  it("makes only scoped native command-output fragments disposable under pressure", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
-        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 3 });
+        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 7 });
         const begin = yield* journal.publish(makeRuntimeEvent("session-started"));
         const delta = yield* journal.publish(makeDelta("assistant-delta", "assistant_text", "text "));
-        const output = yield* journal.publish(makeDelta("command-output", "command_output", "x".repeat(8_192)));
+        const correlated = yield* journal.publish({
+          ...makeCommandDelta("correlated-output"),
+          requestId: RuntimeRequestId.make("request-1"),
+        });
+        const claude = yield* journal.publish({
+          ...makeCommandDelta("claude-output"),
+          provider: ProviderDriverKind.make("claude"),
+          raw: { source: "claude.sdk.message", method: "claude/user", payload: {} },
+        });
+        const unknown = yield* journal.publish({
+          ...makeCommandDelta("unknown-output"),
+          raw: { source: "codex.app-server.notification", method: "unknown", payload: {} },
+        });
+        const unscoped = yield* journal.publish(makeDelta("unscoped-output", "command_output", "fragment"));
+        const output = yield* journal.publish(makeCommandDelta("command-output"));
         const completion = yield* journal.publish(makeAssistantCompletion("assistant-completion", "text 🙂"));
         const replay = yield* journal.replayPageAfter(0);
 
-        expect(replay).toEqual([begin, delta, completion]);
+        expect(replay).toEqual([begin, delta, correlated, claude, unknown, unscoped, completion]);
         expect(yield* journal.latestCursor).toBe(completion.cursor);
         expect(yield* journal.retentionSnapshot!).toMatchObject({
           disposablePrunedCount: 1,
           disposablePrunedThrough: output.cursor,
           acknowledgedPrunedCount: 0,
-          protectedEventCount: 3,
+          protectedEventCount: 7,
         });
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
     );
@@ -670,6 +700,126 @@ describe("ProviderDaemonEventJournal", () => {
         expect(encodedRuntimeEventBytes(compacted)).toBeLessThanOrEqual(
           PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes,
         );
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("preserves exact inherited assistant text and proof from oversized duplicate envelopes", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const itemId = RuntimeItemId.make("legacy-agent-item");
+        const detail = `  ${"🙂".repeat(93_000)}\n`;
+        const native = {
+          threadId: "native-thread",
+          turnId: "native-turn",
+          item: { id: itemId, type: "agentMessage", phase: "final_answer", text: detail },
+        };
+        const base = makeAssistantCompletion("legacy-large-answer", detail);
+        const eventJson = encodeProviderRuntimeEventJsonForTest({
+          ...base,
+          itemId,
+          turnId: TurnId.make(native.turnId),
+          payload: { ...base.payload, data: native },
+          raw: { source: "codex.app-server.notification", method: "item/completed", payload: native },
+        });
+        expect(utf8ByteLength(eventJson)).toBeGreaterThan(1_048_576);
+        yield* sql`
+          INSERT INTO provider_daemon_events(owner_key, emitted_at, event_json)
+          VALUES (${"provider-daemon"}, ${base.createdAt}, ${eventJson})
+        `;
+        const journal = yield* makePersistentProviderDaemonEventJournal({ startupPruneDelayMs: 0 });
+        const [record] = yield* journal.replayPageAfter(0);
+        yield* journal.startupMaintenance;
+        expect(record?.event).toMatchObject({
+          eventId: base.eventId,
+          payload: {
+            detail,
+            assistantCompletion: {
+              textStatus: "exact",
+              nativeCodex: {
+                threadId: native.threadId,
+                turnId: native.turnId,
+                itemId,
+                phase: "final_answer",
+              },
+            },
+          },
+        });
+        expect(record?.event.raw).toBeUndefined();
+        expect((yield* journal.replayPageAfter(0))[0]).toEqual(record);
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("replays a stable tombstone while preserving an unrepairable oversized original", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const original = `{"unclosed":"${"🙂".repeat(300_000)}`;
+        yield* sql`
+          INSERT INTO provider_daemon_events(owner_key, emitted_at, event_json)
+          VALUES (${"provider-daemon"}, ${"1970-01-01T00:00:00.000Z"}, ${original})
+        `;
+        const journal = yield* makePersistentProviderDaemonEventJournal({ startupPruneDelayMs: 0 });
+        const first = yield* journal.replayPageAfter(0);
+        yield* journal.startupMaintenance;
+        expect(first[0]?.event.type).toBe("runtime.warning");
+        expect(yield* journal.replayPageAfter(0)).toEqual(first);
+        const [retained] = yield* sql<{ readonly preserved: number }>`
+          SELECT event_json = ${original} AS preserved FROM provider_daemon_events WHERE cursor = 1
+        `;
+        expect(retained?.preserved).toBe(1);
+        expect(yield* journal.retentionSnapshot!).toMatchObject({ historicallyCompactedCount: 1 });
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
+  it("marks inherited assistant delta previews and oversized text without replaying them as exact", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const legacy = {
+          ...makeDelta("legacy-preview", "assistant_text", "preview"),
+          compaction: {
+            version: 1,
+            originalEncodedBytes: 500_000,
+            compactedEncodedBytes: 100,
+            sha256: "0".repeat(64),
+            truncatedStrings: 1,
+            omittedArrayItems: 0,
+            omittedObjectKeys: 0,
+            depthOmissions: 0,
+          },
+        } satisfies ProviderRuntimeEvent;
+        const oversized = {
+          ...makeDelta("legacy-oversized", "assistant_text", "🙂".repeat(300_000)),
+          raw: {
+            source: "codex.app-server.notification",
+            method: "item/agentMessage/delta",
+            payload: { threadId: "native-thread" },
+          },
+        } satisfies ProviderRuntimeEvent;
+        for (const event of [legacy, oversized]) {
+          yield* sql`
+            INSERT INTO provider_daemon_events(owner_key, emitted_at, event_json)
+            VALUES (${"provider-daemon"}, ${event.createdAt}, ${encodeProviderRuntimeEventJsonForTest(event)})
+          `;
+        }
+        const journal = yield* makePersistentProviderDaemonEventJournal({ startupPruneDelayMs: 60_000 });
+        const [first] = yield* journal.replayPageAfter(0);
+        const [second] = yield* journal.replayPageAfter(first!.cursor);
+        expect(first?.event).toMatchObject({
+          eventId: legacy.eventId,
+          payload: { delta: "", deltaTextStatus: "legacy-compacted" },
+        });
+        expect(second?.event).toMatchObject({
+          eventId: oversized.eventId,
+          raw: { payload: { threadId: "native-thread" } },
+          payload: { delta: "", deltaTextStatus: "oversized" },
+        });
+        expect(first?.event.compaction).toBeUndefined();
+        expect(second?.event.compaction).toBeUndefined();
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
     );
   });

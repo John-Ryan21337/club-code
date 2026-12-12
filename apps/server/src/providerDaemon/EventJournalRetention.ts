@@ -125,6 +125,28 @@ export const makeEventJournalRetention = Effect.fn("makeEventJournalRetention")(
           json_extract(event_json, '$.type') = 'content.delta'
           AND json_extract(event_json, '$.payload.streamKind') = 'command_output'
           AND json_type(event_json, '$.payload.delta') = 'text'
+          AND json_extract(event_json, '$.provider') = 'codex'
+          AND json_type(event_json, '$.threadId') = 'text'
+          AND length(json_extract(event_json, '$.threadId')) > 0
+          AND json_type(event_json, '$.turnId') = 'text'
+          AND length(json_extract(event_json, '$.turnId')) > 0
+          AND json_type(event_json, '$.itemId') = 'text'
+          AND length(json_extract(event_json, '$.itemId')) > 0
+          AND json_type(event_json, '$.providerInstanceId') = 'text'
+          AND length(json_extract(event_json, '$.providerInstanceId')) > 0
+          AND json_type(event_json, '$.requestId') IS NULL
+          AND json_type(event_json, '$.providerRefs.providerRequestId') IS NULL
+          AND json_extract(event_json, '$.raw.source') = 'codex.app-server.notification'
+          AND json_extract(event_json, '$.raw.method') = 'item/commandExecution/outputDelta'
+          AND json_type(event_json, '$.raw.payload.threadId') = 'text'
+          AND length(json_extract(event_json, '$.raw.payload.threadId')) > 0
+          AND json_type(event_json, '$.raw.payload.turnId') = 'text'
+          AND length(json_extract(event_json, '$.raw.payload.turnId')) > 0
+          AND (event_json -> '$.raw.payload.itemId') = (event_json -> '$.itemId')
+          AND (
+            json_type(event_json, '$.providerRefs.childProviderThreadId') IS NULL
+            OR (event_json -> '$.providerRefs.childProviderThreadId') = (event_json -> '$.raw.payload.threadId')
+          )
         THEN 1 ELSE 0 END
         ELSE 0
       END AS disposable
