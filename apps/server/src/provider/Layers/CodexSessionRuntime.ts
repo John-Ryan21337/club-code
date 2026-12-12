@@ -5178,15 +5178,15 @@ export const makeCodexSessionRuntime = (
       });
 
       const providerThreadId = opened.thread.id;
-      const freshUsage =
-        !readResumeCursorThreadId(options.resumeCursor) && !opened.thread.forkedFromId;
-      usageProviderThreadId = providerThreadId;
-      primaryUsageAccounting.bind(providerThreadId, opened.model, freshUsage);
-      responseGenerationTracker.reset(freshUsage);
       const activeSnapshotTurn = selectCodexActiveSnapshotTurn(opened.thread);
       const activeSnapshotTurnId = activeSnapshotTurn
         ? TurnId.make(activeSnapshotTurn.id)
         : undefined;
+      const freshUsage =
+        !readResumeCursorThreadId(options.resumeCursor) && !opened.thread.forkedFromId;
+      usageProviderThreadId = providerThreadId;
+      primaryUsageAccounting.bind(providerThreadId, opened.model, freshUsage, activeSnapshotTurnId);
+      responseGenerationTracker.reset(freshUsage, activeSnapshotTurnId);
       const openedThreadStatusType = readCodexSnapshotThreadStatusType(opened.thread.status);
       const session = {
         ...(yield* Ref.get(sessionRef)),

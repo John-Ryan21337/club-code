@@ -192,12 +192,14 @@ export function makeCodexPrimaryUsageAccounting() {
   const recentTurns = new Set<string>();
 
   return {
-    bind(rootId: string, model: string, fresh: boolean): void {
+    bind(rootId: string, model: string, fresh: boolean, activeTurnId?: string): void {
       if (root !== undefined) return;
       root = identity(rootId);
       configuredModel = modelName(model);
       counter = makeCounter(configuredModel);
       if (fresh) counter.baseline = ZERO_COUNTS;
+      currentTurnId = identity(activeTurnId);
+      if (currentTurnId) recentTurns.add(currentTurnId);
     },
     resetAfterRewind(rootId: string, model: unknown): void {
       if (root === undefined || rootId !== root) return;

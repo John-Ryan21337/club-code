@@ -81,8 +81,8 @@ export class CodexResponseGenerationTracker {
   /** An approval/user-input resolution can delay later tool starts arbitrarily. */
   #toolEdgesSealed = false;
 
-  reset(fresh = false): void {
-    this.#turnId = undefined;
+  reset(fresh = false, activeTurnId?: string): void {
+    this.#turnId = activeTurnId;
     this.#counters = undefined;
     this.#knownZero = fresh;
     this.#resetResponse();

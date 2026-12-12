@@ -15,15 +15,15 @@ const tokenUsage = (outputTokens: number, totalOutputTokens = outputTokens) => (
   params: { tokenUsage: { last: output(outputTokens), total: output(totalOutputTokens) } },
 });
 
-function fixture(fresh = true) {
+function fixture(fresh = true, activeSnapshotTurnId?: string) {
   const tracker = new CodexResponseGenerationTracker();
-  tracker.reset(fresh);
+  tracker.reset(fresh, activeSnapshotTurnId);
   const observe = (
     notification: { method: string; params?: unknown },
     atMs: number,
     turnId = "turn",
   ) => tracker.observe({ ...notification, turnId }, atMs);
-  observe({ method: "turn/started" }, 0);
+  if (!activeSnapshotTurnId) observe({ method: "turn/started" }, 0);
   return { observe };
 }
 
@@ -124,7 +124,7 @@ describe("CodexResponseGenerationTracker", () => {
   });
 
   it("anchors resume history and omits samples when native last and total disagree", () => {
-    const tracker = fixture(false);
+    const tracker = fixture(false, "turn");
     tracker.observe(itemStarted("agentMessage"), 1_000);
     tracker.observe(itemCompleted("agentMessage"), 2_000);
     expect(tracker.observe(tokenUsage(40, 200), 2_100)).toBeUndefined();
