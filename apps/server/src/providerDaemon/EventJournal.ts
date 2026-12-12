@@ -258,6 +258,12 @@ function compactEventForJournal(
   event: ProviderRuntimeEventValue,
   options?: { readonly historicalRepair?: boolean },
 ): ProviderRuntimeEventValue {
+  // Accounting only needs the validated numeric snapshot. A provider's
+  // original response can contain conversation text or private tool output.
+  if (event.type === "thread.usage-accounting.updated" && event.raw !== undefined) {
+    const { raw: _raw, ...snapshot } = event;
+    event = snapshot;
+  }
   // Keep the historical Codex diff metadata shape for compatibility with
   // existing diagnostics, then apply the canonical type-independent boundary
   // so command output and future provider payloads receive the same protection.

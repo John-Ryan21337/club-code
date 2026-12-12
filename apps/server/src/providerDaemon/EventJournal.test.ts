@@ -194,6 +194,56 @@ describe("ProviderDaemonEventJournal", () => {
     );
   });
 
+  it("keeps accounting revisions and response samples separate across daemon replay", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 10 });
+        const turnId = TurnId.make("turn-rate");
+        const payload = {
+          scopeId: "ea12d1c7-428d-4e69-9fc6-338aede79a0a",
+          role: "child",
+          revision: 3,
+          completeness: "complete",
+          models: [
+            {
+              model: "sample-1",
+              inputTokens: 1200,
+              cachedInputTokens: 1000,
+              cacheWriteInputTokens: 50,
+              outputTokens: 40,
+              reasoningOutputTokens: 20,
+            },
+          ],
+        } as const;
+        const accounting = {
+          ...makeRuntimeEvent("child-accounting"),
+          type: "thread.usage-accounting.updated",
+          turnId,
+          payload,
+          raw: {
+            source: "codex.app-server.notification",
+            payload: { text: "must not enter accounting" },
+          },
+        } as const;
+        const responseGeneration = { outputTokens: 10, durationMs: 500 };
+        const sample = {
+          ...makeRuntimeEvent("response"),
+          type: "thread.token-usage.updated",
+          turnId,
+          payload: { usage: { usedTokens: 42, responseGeneration } },
+        } as const;
+        yield* journal.publish(accounting);
+        yield* journal.publish(sample);
+        const reopened = yield* makePersistentProviderDaemonEventJournal({ capacity: 10 });
+        const replay = yield* reopened.replayAfter(0);
+        expect(replay).toHaveLength(2);
+        expect(replay[0]?.event).toMatchObject({ type: accounting.type, payload, turnId });
+        expect(replay[0]?.event.raw).toBeUndefined();
+        expect(replay[1]?.event).toEqual(sample);
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
   it("persists events for replay from a fresh journal instance", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
