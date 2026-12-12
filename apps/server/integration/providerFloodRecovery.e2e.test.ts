@@ -394,6 +394,12 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
         },
       },
     });
+    const childAnswer = {
+      thread: child,
+      prefix: "Child reply ",
+      middle: "belongs to its own stream ",
+      suffix: "only.\n",
+    };
     const answers = [
       { thread: completed, prefix: "Complete ", middle: "with every word ", suffix: "once.\n" },
       {
@@ -402,12 +408,7 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
         middle: "all observed words ",
         suffix: "stay.\n",
       },
-      {
-        thread: child,
-        prefix: "Child reply ",
-        middle: "belongs to its own stream ",
-        suffix: "only.\n",
-      },
+      childAnswer,
     ];
     for (const fixture of answers)
       await publish(assistantDelta(fixture.thread, "prefix", fixture.prefix));
@@ -584,8 +585,8 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
             .filter((message) => message.role === "assistant")
             .map((message) => message.id),
         )
-        .sort(),
-    ).toEqual(answers.map(({ thread }) => `assistant:${thread.assistantItem}`).sort());
+        .toSorted(),
+    ).toEqual(answers.map(({ thread }) => `assistant:${thread.assistantItem}`).toSorted());
     for (const { thread, prefix, middle, suffix } of answers) {
       const projected = recovered.threads.find((entry) => entry.id === thread.threadId);
       const messages = projected?.messages.filter(
@@ -645,7 +646,10 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
     expect(agent).toMatchObject({
       kind: "detail",
       entries: [
-        { kind: "reply", text: answers[2]!.prefix + answers[2]!.middle + answers[2]!.suffix },
+        {
+          kind: "reply",
+          text: (childAnswer.prefix + childAnswer.middle + childAnswer.suffix).trim(),
+        },
       ],
     });
 
@@ -659,14 +663,17 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
       );
       expect(completions).toMatchObject([{ payload: { text: prefix + middle + suffix } }]);
     }
-    expect(
-      events.filter(
-        (event) =>
-          event.type === "thread.turn-start-requested" ||
-          event.type === "thread.turn-steer-requested" ||
-          event.type === "thread.manual-follow-up-activated",
-      ),
-    ).toEqual([]);
+    const outboundActions = new Set([
+      "thread.turn-start-requested",
+      "thread.turn-steer-requested",
+      "thread.turn-interrupt-requested",
+      "thread.approval-response-requested",
+      "thread.user-input-response-requested",
+      "thread.checkpoint-revert-requested",
+      "thread.session-stop-requested",
+      "thread.manual-follow-up-activated",
+    ]);
+    expect(events.filter(({ type }) => outboundActions.has(type))).toEqual([]);
     expect(rpcMethods.filter((method) => method !== "listSessions")).toEqual([]);
     expect(transportFailures).toEqual([]);
     expect(peakReadMs).toBeLessThan(2_000);
