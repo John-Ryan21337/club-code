@@ -539,6 +539,7 @@ export interface FollowUpQueueViewItem {
   expanded: boolean;
   canExpand: boolean;
   blockedReason: string | null;
+  providerHandoff?: boolean;
   automaticSteerRetry?: {
     readonly nonSteerableTurnKind: "review" | "compact";
   } | null;
@@ -619,8 +620,10 @@ export function FollowUpQueueShelf(props: {
     return null;
   }
   const automaticSteerCount = props.items.filter((item) => item.automaticSteerRetry != null).length;
+  const handoffCount = props.items.filter((item) => item.providerHandoff === true).length;
   const shelfLabel = [
-    queuedMessageCountLabel(props.items.length - automaticSteerCount),
+    queuedMessageCountLabel(props.items.length - automaticSteerCount - handoffCount),
+    handoffCount === 0 ? null : "Provider delivery unconfirmed",
     queuedAutomaticSteerCountLabel(props.items),
     steeringCountLabel(steeringItems.length),
   ]
@@ -634,7 +637,7 @@ export function FollowUpQueueShelf(props: {
     >
       <div className="relative z-10 flex min-w-0 items-center justify-between gap-3">
         <div className="min-w-0 text-muted-foreground text-xs font-medium">{shelfLabel}</div>
-        {props.items.length > 0 ? (
+        {props.items.length > handoffCount ? (
           <Button
             type="button"
             variant="ghost"
@@ -679,6 +682,9 @@ export function FollowUpQueueShelf(props: {
         {props.items.map((item, index) => {
           const retryStatus = automaticSteerRetryStatus(item);
           const isQueueHead = index === 0;
+          const removeLabel = item.providerHandoff
+            ? "Dismiss follow-up handoff"
+            : "Remove queued message";
           const itemActionEnabled =
             props.actionEnabled && item.blockedReason === null && isQueueHead;
           const itemActionTitle =
@@ -718,7 +724,11 @@ export function FollowUpQueueShelf(props: {
                 >
                   {item.preview}
                 </button>
-                {retryStatus ? (
+                {item.providerHandoff ? (
+                  <span className="h-7 shrink-0 rounded-md border border-border/60 px-2 py-1 text-muted-foreground/85 text-xs">
+                    Handoff
+                  </span>
+                ) : retryStatus ? (
                   <span
                     className="h-7 shrink-0 whitespace-nowrap rounded-md border border-border/60 px-2 py-1 text-muted-foreground/85 text-xs"
                     aria-label={retryStatus.ariaLabel}
@@ -754,7 +764,8 @@ export function FollowUpQueueShelf(props: {
                   variant="ghost"
                   size="icon-sm"
                   className="size-7 shrink-0 text-muted-foreground/75 hover:text-destructive"
-                  aria-label="Remove queued message"
+                  aria-label={removeLabel}
+                  title={item.providerHandoff ? removeLabel : undefined}
                   onClick={() => props.onRemove(item.id)}
                 >
                   <Trash2Icon className="size-4" />

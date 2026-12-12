@@ -1202,10 +1202,19 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           `Manual follow-up '${command.followUpId}' does not exist on thread '${command.threadId}'.`,
         );
       }
-      if (item.status === "handoff") {
+      if (item.status === "handoff" && command.dismissActivationCommandId === undefined) {
         return yield* rejectManualFollowUpCommand(
           command,
           `Manual follow-up '${command.followUpId}' already has an unresolved provider handoff and cannot be cancelled.`,
+        );
+      }
+      if (
+        command.dismissActivationCommandId !== undefined &&
+        (item.status !== "handoff" || item.activationCommandId !== command.dismissActivationCommandId)
+      ) {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          `Manual follow-up '${command.followUpId}' no longer has the selected provider handoff.`,
         );
       }
       const cancelledEvent: Omit<OrchestrationEvent, "sequence"> = {

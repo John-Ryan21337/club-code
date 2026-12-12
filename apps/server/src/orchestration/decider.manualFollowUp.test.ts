@@ -480,6 +480,61 @@ it.effect(
     }),
 );
 
+it.effect("dismisses only the selected unresolved handoff and preserves its message", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(NOW) + 1_000);
+    let readModel = makeReadModel(makeThread());
+    readModel = yield* projectEvents(readModel, yield* reserveAndEnqueue(readModel, 1));
+    readModel = yield* projectEvents(readModel, yield* reserveAndEnqueue(readModel, 2));
+    const activationCommandId = CommandId.make("command-active-handoff-to-dismiss");
+    const followUpId = ManualFollowUpId.make("follow-up-1");
+    readModel = yield* projectEvents(
+      readModel,
+      asEvents(
+        yield* decideOrchestrationCommand({
+          readModel,
+          command: {
+            type: "thread.manual-follow-up.activate",
+            commandId: activationCommandId,
+            threadId: THREAD_ID,
+            followUpId,
+            activationMode: "operator",
+            createdAt: NOW,
+          },
+        }),
+      ),
+    );
+
+    const dismiss = {
+      type: "thread.manual-follow-up.cancel",
+      commandId: CommandId.make("command-dismiss-handoff"),
+      threadId: THREAD_ID,
+      followUpId,
+      dismissActivationCommandId: activationCommandId,
+      createdAt: NOW,
+    } as const;
+    const staleDismiss = yield* Effect.flip(
+      decideOrchestrationCommand({
+        readModel,
+        command: { ...dismiss, dismissActivationCommandId: CommandId.make("older-handoff") },
+      }),
+    );
+    assert.match(staleDismiss.detail, /no longer has the selected provider handoff/);
+
+    const messages = readModel.threads[0]?.messages;
+    assert.equal(messages?.length, 1);
+    const dismissed = asEvents(yield* decideOrchestrationCommand({ readModel, command: dismiss }));
+    assert.deepEqual(
+      dismissed.map((event) => event.type),
+      ["thread.manual-follow-up-cancelled", "thread.manual-follow-up-count-changed"],
+    );
+    readModel = yield* projectEvents(readModel, dismissed);
+    assert.equal(readModel.threads[0]?.manualFollowUps[0]?.status, "queued");
+    assert.equal(readModel.threads[0]?.manualFollowUps[0]?.id, ManualFollowUpId.make("follow-up-2"));
+    assert.deepEqual(readModel.threads[0]?.messages, messages);
+  }),
+);
+
 it.effect(
   "atomically activates with queued dispatch settings, blocks Auto Nudge, and safely retries a released handoff",
   () =>

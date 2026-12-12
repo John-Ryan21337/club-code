@@ -944,6 +944,7 @@ export const ThreadManualFollowUpCancelCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   followUpId: ManualFollowUpId,
+  dismissActivationCommandId: Schema.optional(CommandId),
   createdAt: IsoDateTime,
 });
 

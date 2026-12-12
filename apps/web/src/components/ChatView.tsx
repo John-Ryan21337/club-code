@@ -3836,7 +3836,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const followUpQueueViewItems = useMemo<readonly FollowUpQueueViewItem[]>(
     () => [
-      ...activeVisibleProjectedManualFollowUps.map((item) => {
+      ...activeProjectedManualFollowUps.map((item) => {
         const itemKey =
           activeThread === undefined
             ? ""
@@ -3850,9 +3850,11 @@ export default function ChatView(props: ChatViewProps) {
           ? "Cancelling this queued follow-up…"
           : item.status === "reserving"
             ? (localItem?.blockedReason ?? "Receiving this operator follow-up\u2026")
-            : manualFollowUpActivationInFlightKeysRef.current.has(itemKey)
-              ? "Handing this follow-up to the provider…"
-              : null;
+            : item.status === "handoff"
+              ? "Provider delivery is unconfirmed."
+              : manualFollowUpActivationInFlightKeysRef.current.has(itemKey)
+                ? "Handing this follow-up to the provider…"
+                : null;
         return {
           id: item.id,
           preview:
@@ -3865,6 +3867,7 @@ export default function ChatView(props: ChatViewProps) {
           expanded: expandedDurableManualFollowUpIds.has(item.id),
           canExpand: canExpandQueuedFollowUpText(promptText) || images.length > 0,
           blockedReason,
+          providerHandoff: item.status === "handoff",
           automaticSteerRetry: null,
         };
       }),
@@ -3889,7 +3892,7 @@ export default function ChatView(props: ChatViewProps) {
     [
       activeFollowUpQueue,
       activeLocalFollowUps,
-      activeVisibleProjectedManualFollowUps,
+      activeProjectedManualFollowUps,
       activeThread,
       expandedDurableManualFollowUpIds,
       manualFollowUpUiRevision,
@@ -5858,6 +5861,46 @@ export default function ChatView(props: ChatViewProps) {
     await dispatchManualFollowUpCancellation(targetThread.environmentId, targetThread.id, item.id);
   };
 
+  const dismissProjectedManualFollowUpHandoff = async (
+    targetThread: Thread,
+    item: ThreadManualFollowUp,
+  ) => {
+    const itemKey = manualFollowUpMapKey(targetThread.environmentId, targetThread.id, item.id);
+    const api = readEnvironmentApi(targetThread.environmentId);
+    const localApi = readLocalApi();
+    const activationCommandId = item.activationCommandId;
+    const inFlightKeys = manualFollowUpCancellationInFlightKeysRef.current;
+    if (!api || !localApi || activationCommandId === null || inFlightKeys.has(itemKey)) {
+      return;
+    }
+    inFlightKeys.add(itemKey);
+    try {
+      const confirmed = await localApi.dialogs.confirm(
+        "Dismiss this follow-up from the queue? Check whether the provider received it first. The original message stays in chat, and later queued messages can continue.",
+      );
+      if (!confirmed) {
+        return;
+      }
+      await api.orchestration.dispatchCommand({
+        type: "thread.manual-follow-up.cancel",
+        commandId: newCommandId(),
+        threadId: targetThread.id,
+        followUpId: item.id,
+        dismissActivationCommandId: activationCommandId,
+        createdAt: new Date().toISOString(),
+      });
+      removeFollowUpQueueItem(targetThread.environmentId, targetThread.id, item.id, true);
+      setThreadError(targetThread.id, null);
+    } catch (error) {
+      setThreadError(
+        targetThread.id,
+        describeSendFailureMessage(error, "Failed to dismiss the follow-up handoff."),
+      );
+    } finally {
+      inFlightKeys.delete(itemKey);
+    }
+  };
+
   const dispatchSteerSnapshot = async (
     snapshot: ComposerSendSnapshot,
     options?: { queuedItem?: FollowUpQueueItem },
@@ -7296,7 +7339,11 @@ export default function ChatView(props: ChatViewProps) {
     if (!activeThread) return;
     const projectedItem = activeProjectedManualFollowUps.find((item) => item.id === itemId);
     if (projectedItem) {
-      void cancelProjectedManualFollowUp(activeThread, projectedItem);
+      if (projectedItem.status === "handoff") {
+        void dismissProjectedManualFollowUpHandoff(activeThread, projectedItem);
+      } else {
+        void cancelProjectedManualFollowUp(activeThread, projectedItem);
+      }
       return;
     }
     const localItem = activeLocalFollowUps.find((item) => item.id === itemId);
