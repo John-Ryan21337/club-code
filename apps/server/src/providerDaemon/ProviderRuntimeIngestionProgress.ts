@@ -33,7 +33,9 @@ export function recordProviderRuntimeIngestionGapSuspected(): void {
   suspectedGapCount++;
 }
 
-export function recordProviderRuntimeIngestionRecovery(outcome: "succeeded" | "inconclusive"): void {
+export function recordProviderRuntimeIngestionRecovery(
+  outcome: "succeeded" | "inconclusive",
+): void {
   if (outcome === "succeeded") {
     successfulRecoveryCount++;
   } else {

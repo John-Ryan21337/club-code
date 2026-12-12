@@ -18,7 +18,9 @@ export function retryProjectionSql<A, E extends { readonly _tag: string }, R>(
       }
       recordProviderRuntimeIngestionRetry();
       if (attempts === 0 || attempts % 30 === 0) {
-        yield* Effect.logWarning("provider projection waiting for storage", { attempts: attempts + 1 });
+        yield* Effect.logWarning("provider projection waiting for storage", {
+          attempts: attempts + 1,
+        });
       }
       yield* Effect.sleep(Math.min(2_000, 25 * 2 ** Math.min(attempts++, 7)));
     }
@@ -53,7 +55,9 @@ export function makeBufferedReplayBarrier() {
   return {
     hold,
     release,
-    block(cursor: number) { unresolved = Math.min(unresolved, cursor); },
+    block(cursor: number) {
+      unresolved = Math.min(unresolved, cursor);
+    },
     firstPending: () => Math.min(oldest, unresolved),
   };
 }

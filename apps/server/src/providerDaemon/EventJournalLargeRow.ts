@@ -155,7 +155,12 @@ export function attachOversizedJournalProof(
   const native = {
     threadId: nativeThreadId,
     turnId: nativeTurnId,
-    item: { type: "agentMessage", id: nativeItemId, phase: nativePhase, text: event.payload.detail },
+    item: {
+      type: "agentMessage",
+      id: nativeItemId,
+      phase: nativePhase,
+      text: event.payload.detail,
+    },
   };
   return {
     ...event,

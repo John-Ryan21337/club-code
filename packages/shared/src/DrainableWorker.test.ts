@@ -57,10 +57,12 @@ describe("makeDrainableWorker", () => {
           yielded = true;
           return true;
         };
-        const waiting = yield* worker.enqueue("waiting").pipe(
-          Effect.provideService(Scheduler.Scheduler, scheduler),
-          Effect.forkChild({ startImmediately: true }),
-        );
+        const waiting = yield* worker
+          .enqueue("waiting")
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true }),
+          );
 
         yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(waiting).pipe(Effect.timeout("2 seconds"));
@@ -242,10 +244,7 @@ describe("makeDrainableWorker", () => {
           expect(Exit.hasInterrupts(yield* Fiber.await(waiting))).toBe(true);
           expect(Exit.hasInterrupts(yield* Fiber.await(draining))).toBe(true);
           expect(Exit.hasInterrupts(yield* Effect.exit(worker.enqueue("closed")))).toBe(true);
-        }).pipe(
-          Effect.timeout("5 seconds"),
-          Effect.ensuring(Deferred.succeed(release, undefined)),
-        );
+        }).pipe(Effect.timeout("5 seconds"), Effect.ensuring(Deferred.succeed(release, undefined)));
         yield* Fiber.join(closing);
         expect(processed).toEqual([]);
       }),

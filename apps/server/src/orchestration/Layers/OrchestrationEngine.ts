@@ -223,18 +223,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   });
                 }
               }
-              if (command.type === "thread.message.assistant.complete" &&
-                  command.expectedAssistantProjection !== undefined) {
+              if (
+                command.type === "thread.message.assistant.complete" &&
+                command.expectedAssistantProjection !== undefined
+              ) {
                 const expected = command.expectedAssistantProjection;
-                const rows = yield* sql<{threadId: string, turnId: string | null, role: string, text: string, streaming: number}>`
+                const rows = yield* sql<{
+                  threadId: string;
+                  turnId: string | null;
+                  role: string;
+                  text: string;
+                  streaming: number;
+                }>`
                   SELECT thread_id AS threadId, turn_id AS turnId, role, text, is_streaming AS streaming
                   FROM projection_thread_messages WHERE thread_id = ${command.threadId} AND message_id = ${command.messageId} LIMIT 1
                 `;
                 const row = rows[0];
-                if (!command.turnId || (expected === null ? row !== undefined :
-                  !row || row.role !== "assistant" || row.threadId !== command.threadId ||
-                  row.turnId !== command.turnId || row.text !== expected.text ||
-                  Boolean(row.streaming) !== expected.streaming)) {
+                if (
+                  !command.turnId ||
+                  (expected === null
+                    ? row !== undefined
+                    : !row ||
+                      row.role !== "assistant" ||
+                      row.threadId !== command.threadId ||
+                      row.turnId !== command.turnId ||
+                      row.text !== expected.text ||
+                      Boolean(row.streaming) !== expected.streaming)
+                ) {
                   return yield* new OrchestrationCommandInvariantError({
                     commandType: command.type,
                     detail: "The assistant message changed before reconciliation.",

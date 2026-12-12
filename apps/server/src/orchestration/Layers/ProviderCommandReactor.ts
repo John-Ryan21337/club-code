@@ -993,9 +993,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const reportUnresolvedRunningTurnsOnStartup = Effect.fn(
-    "reportUnresolvedRunningTurnsOnStartup",
-  )(
+  const reportUnresolvedRunningTurnsOnStartup = Effect.fn("reportUnresolvedRunningTurnsOnStartup")(
     function* () {
       // A ready Git checkpoint can come from a turn diff. Leave settlement to
       // canonical provider delivery or guarded reconciliation of exact evidence.

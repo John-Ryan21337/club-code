@@ -296,7 +296,9 @@ describe("assistant completion transport", () => {
       ...input,
       payload: { ...input.payload, questions },
     });
-    const decoded = Schema.decodeUnknownSync(ProviderRuntimeEvent)(JSON.parse(JSON.stringify(event)));
+    const decoded = Schema.decodeUnknownSync(ProviderRuntimeEvent)(
+      JSON.parse(JSON.stringify(event)),
+    );
     expect(decoded).toEqual(event);
     expect(event.payload).toEqual({
       itemType: "assistant_message",

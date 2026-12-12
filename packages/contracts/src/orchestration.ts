@@ -1285,10 +1285,14 @@ const ThreadMessageAssistantCompleteCommand = Schema.Struct({
   messageId: MessageId,
   finalText: Schema.optional(Schema.String),
   // Internal compare-and-set. Null requires that no row already owns the ID.
-  expectedAssistantProjection: Schema.optional(Schema.NullOr(Schema.Struct({
-    text: Schema.String,
-    streaming: Schema.Boolean,
-  }))),
+  expectedAssistantProjection: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        text: Schema.String,
+        streaming: Schema.Boolean,
+      }),
+    ),
+  ),
   expectedRepairSession: Schema.optional(OrchestrationSession),
   turnId: Schema.optional(TurnId),
   createdAt: IsoDateTime,

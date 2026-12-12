@@ -1125,9 +1125,9 @@ export async function handleProviderDaemonEventStream(
     }
     replayBoundaryCursor = replaySubscription.replayBoundaryCursor;
     const requestedCursor = Math.max(0, Math.trunc(afterCursor));
-    void runJournalEffect(reportReplayPosition(journal, requestedCursor, replayBoundaryCursor)).catch(
-      () => {},
-    );
+    void runJournalEffect(
+      reportReplayPosition(journal, requestedCursor, replayBoundaryCursor),
+    ).catch(() => {});
 
     // Listener callbacks can race boundary capture and temporarily enter the
     // queue before `replayBoundaryCursor` is assigned. Remove only records that
@@ -1361,7 +1361,8 @@ export const runProviderDaemonServer = (
             cause.reasons.length > 0 &&
             cause.reasons.every(
               (reason) =>
-                Cause.isDieReason(reason) && reason.defect instanceof ProviderDaemonJournalInvalidEvent,
+                Cause.isDieReason(reason) &&
+                reason.defect instanceof ProviderDaemonJournalInvalidEvent,
             )
           ) {
             if (now >= nextJournalWarningAt.malformed) {

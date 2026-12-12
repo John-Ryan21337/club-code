@@ -172,7 +172,9 @@ function journalRetryProbe() {
     wait: Effect.promise(() => waitForStreamProgress(() => signaled)),
     layer: Logger.layer([
       Logger.make(({ message }) => {
-        if (String(message).startsWith("provider daemon journal write delayed; retrying in order")) {
+        if (
+          String(message).startsWith("provider daemon journal write delayed; retrying in order")
+        ) {
           signaled = true;
         }
       }),
@@ -1359,7 +1361,10 @@ describe("ProviderDaemonServer", () => {
         );
         yield* Queue.offerAll(queue, source);
         yield* retry.wait;
-        assert.deepEqual(observed, source.slice(0, 31).map((event) => event.eventId));
+        assert.deepEqual(
+          observed,
+          source.slice(0, 31).map((event) => event.eventId),
+        );
         assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 32);
 
         yield* sql`DROP TRIGGER fail_supervisor_checkpoint`;
@@ -1373,7 +1378,10 @@ describe("ProviderDaemonServer", () => {
         assert.equal((yield* readCheckpoint)[0]?.cursor, 132);
         yield* TestClock.adjust("500 millis");
         assert.equal((yield* readCheckpoint)[0]?.cursor, 134);
-        assert.deepEqual(observed, source.map((event) => event.eventId));
+        assert.deepEqual(
+          observed,
+          source.map((event) => event.eventId),
+        );
         assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 34);
       }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
     }),

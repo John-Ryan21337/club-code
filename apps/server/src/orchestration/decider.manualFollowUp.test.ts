@@ -530,7 +530,10 @@ it.effect("dismisses only the selected unresolved handoff and preserves its mess
     );
     readModel = yield* projectEvents(readModel, dismissed);
     assert.equal(readModel.threads[0]?.manualFollowUps[0]?.status, "queued");
-    assert.equal(readModel.threads[0]?.manualFollowUps[0]?.id, ManualFollowUpId.make("follow-up-2"));
+    assert.equal(
+      readModel.threads[0]?.manualFollowUps[0]?.id,
+      ManualFollowUpId.make("follow-up-2"),
+    );
     assert.deepEqual(readModel.threads[0]?.messages, messages);
   }),
 );

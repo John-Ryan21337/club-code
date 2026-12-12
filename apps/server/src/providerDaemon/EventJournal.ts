@@ -348,17 +348,19 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
     )(function* (row: PersistedEventRow, category: QuarantineCategory, sha256: string) {
       const tombstone = quarantineTombstone(row, sha256);
       const quarantinedAt = DateTime.formatIso(yield* DateTime.now);
-      yield* sql.withTransaction(Effect.gen(function* () {
-        // Keep an oversized original in place when its exact canonical state
-        // cannot be recovered. Only its content-free tombstone enters replay.
-        if (row.eventJson !== null) {
-          const recovered = yield* replaceHistoricalRow(
-            row,
-            encodeProviderRuntimeEventJson(tombstone.event),
-          );
-          if (recovered.length === 0) return;
-        }
-        yield* sql`
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            // Keep an oversized original in place when its exact canonical state
+            // cannot be recovered. Only its content-free tombstone enters replay.
+            if (row.eventJson !== null) {
+              const recovered = yield* replaceHistoricalRow(
+                row,
+                encodeProviderRuntimeEventJson(tombstone.event),
+              );
+              if (recovered.length === 0) return;
+            }
+            yield* sql`
         INSERT INTO provider_daemon_event_quarantine (
           owner_key,
           cursor,
@@ -383,117 +385,140 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
           category = excluded.category,
           quarantined_at = excluded.quarantined_at
         `;
-        yield* retention.recordHistoricalRepair;
-        recordProviderQuarantinedRow();
-      })).pipe(Effect.orDie);
+            yield* retention.recordHistoricalRepair;
+            recordProviderQuarantinedRow();
+          }),
+        )
+        .pipe(Effect.orDie);
       return tombstone;
     });
 
-    const repairDecodedRow = Effect.fn(
-      "ProviderDaemonPersistentEventJournal.repairDecodedRow",
-    )(function* (row: PersistedEventRow, sourceJson: string) {
-      const record = yield* Effect.option(
-        Effect.try({
-          try: () => rowToRecord(row, sourceJson),
-          catch: (cause) => new ProviderDaemonEventDecodeError({ cause }),
-        }),
-      );
-      if (Option.isNone(record)) {
-        return yield* quarantinePersistedRow(row, "schema-decode-failed", hashTextSha256(sourceJson));
-      }
-      const original = record.value;
-      const historicalAssistant =
-        (isProviderAssistantCompletion(original.event) &&
-        (original.event.raw !== undefined ||
-          original.event.payload.data !== undefined ||
-          original.event.compaction !== undefined ||
-          (original.event.payload.detail !== undefined &&
-            original.event.payload.assistantCompletion === undefined))) ||
-        (isProviderAssistantTextDelta(original.event) && original.event.compaction !== undefined);
-      if (!historicalAssistant && row.encodedBytes <= providerRuntimeEventMaxBytes(original.event)) {
-        return original;
-      }
-      let event: ProviderRuntimeEventValue;
-      let eventJson: string;
-      try {
-        event = compactEventForJournal(original.event, { historicalRepair: true });
-        eventJson = encodeProviderRuntimeEventJson(event);
-      } catch {
-        return yield* quarantinePersistedRow(row, "payload-unrepairable", hashTextSha256(sourceJson));
-      }
-      if (eventJson === sourceJson) return original;
-      yield* sql.withTransaction(Effect.gen(function* () {
-        const repaired = yield* replaceHistoricalRow(row, eventJson);
-        if (repaired.length > 0) yield* retention.recordHistoricalRepair;
-      })).pipe(Effect.orDie);
-      return { ...original, event } satisfies ProviderDaemonEventRecord;
-    });
+    const repairDecodedRow = Effect.fn("ProviderDaemonPersistentEventJournal.repairDecodedRow")(
+      function* (row: PersistedEventRow, sourceJson: string) {
+        const record = yield* Effect.option(
+          Effect.try({
+            try: () => rowToRecord(row, sourceJson),
+            catch: (cause) => new ProviderDaemonEventDecodeError({ cause }),
+          }),
+        );
+        if (Option.isNone(record)) {
+          return yield* quarantinePersistedRow(
+            row,
+            "schema-decode-failed",
+            hashTextSha256(sourceJson),
+          );
+        }
+        const original = record.value;
+        const historicalAssistant =
+          (isProviderAssistantCompletion(original.event) &&
+            (original.event.raw !== undefined ||
+              original.event.payload.data !== undefined ||
+              original.event.compaction !== undefined ||
+              (original.event.payload.detail !== undefined &&
+                original.event.payload.assistantCompletion === undefined))) ||
+          (isProviderAssistantTextDelta(original.event) && original.event.compaction !== undefined);
+        if (
+          !historicalAssistant &&
+          row.encodedBytes <= providerRuntimeEventMaxBytes(original.event)
+        ) {
+          return original;
+        }
+        let event: ProviderRuntimeEventValue;
+        let eventJson: string;
+        try {
+          event = compactEventForJournal(original.event, { historicalRepair: true });
+          eventJson = encodeProviderRuntimeEventJson(event);
+        } catch {
+          return yield* quarantinePersistedRow(
+            row,
+            "payload-unrepairable",
+            hashTextSha256(sourceJson),
+          );
+        }
+        if (eventJson === sourceJson) return original;
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const repaired = yield* replaceHistoricalRow(row, eventJson);
+              if (repaired.length > 0) yield* retention.recordHistoricalRepair;
+            }),
+          )
+          .pipe(Effect.orDie);
+        return { ...original, event } satisfies ProviderDaemonEventRecord;
+      },
+    );
 
     const boundedRowJson = sql.literal(`
       CASE WHEN octet_length(events.event_json) <= ${ASSISTANT_COMPLETION_MAX_BYTES}
         THEN events.event_json
       END
     `);
-    const readBoundedRow = (cursor: number) => sql<PersistedEventRow>`
+    const readBoundedRow = (cursor: number) =>
+      sql<PersistedEventRow>`
       SELECT events.cursor, events.emitted_at AS "emittedAt",
         octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
       FROM provider_daemon_events AS events WHERE events.owner_key = ${ownerKey} AND events.cursor = ${cursor}
     `.pipe(Effect.map((rows) => rows[0]));
 
-    const repairLargeRow = (cursor: number) => largeRowLock.withPermit(
-      Effect.gen(function* () {
-        const row = yield* readBoundedRow(cursor);
-        if (row === undefined) return undefined;
-        if (row.eventJson !== null) return yield* repairDecodedRow(row, row.eventJson);
+    const repairLargeRow = (cursor: number) =>
+      largeRowLock
+        .withPermit(
+          Effect.gen(function* () {
+            const row = yield* readBoundedRow(cursor);
+            if (row === undefined) return undefined;
+            if (row.eventJson !== null) return yield* repairDecodedRow(row, row.eventJson);
 
-        const [quarantine] = yield* sql<{ readonly sha256: string }>`
+            const [quarantine] = yield* sql<{ readonly sha256: string }>`
           SELECT sha256 FROM provider_daemon_event_quarantine
           WHERE owner_key = ${ownerKey} AND cursor = ${cursor} AND encoded_bytes = ${row.encodedBytes}
         `;
-        if (quarantine !== undefined) return quarantineTombstone(row, quarantine.sha256);
+            if (quarantine !== undefined) return quarantineTombstone(row, quarantine.sha256);
 
-        const projection = yield* projectOversizedJournalRow(sql, ownerKey, cursor);
-        const sha256 = yield* hashOversizedJournalRow(sql, ownerKey, cursor, row.encodedBytes);
-        if (sha256 === undefined) {
-          const replacement = yield* readBoundedRow(cursor);
-          return replacement?.eventJson == null
-            ? undefined
-            : yield* repairDecodedRow(replacement, replacement.eventJson);
-        }
+            const projection = yield* projectOversizedJournalRow(sql, ownerKey, cursor);
+            const sha256 = yield* hashOversizedJournalRow(sql, ownerKey, cursor, row.encodedBytes);
+            if (sha256 === undefined) {
+              const replacement = yield* readBoundedRow(cursor);
+              return replacement?.eventJson == null
+                ? undefined
+                : yield* repairDecodedRow(replacement, replacement.eventJson);
+            }
 
-        let record: ProviderDaemonEventRecord;
-        let eventJson: string;
-        try {
-          if (projection?.eventJson == null) {
-            return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
-          }
-          const projected = rowToRecord(row, projection.eventJson);
-          const eventWithProof = attachOversizedJournalProof(projected.event, projection);
-          const compacted = compactProviderRuntimeEvent(eventWithProof).event;
-          const event = markOversizedJournalCompaction(compacted, row.encodedBytes, sha256);
-          eventJson = encodeProviderRuntimeEventJson(event);
-          if (utf8ByteLength(eventJson) > providerRuntimeEventMaxBytes(event)) {
-            return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
-          }
-          record = { ...projected, event };
-        } catch {
-          return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
-        }
-        yield* sql.withTransaction(Effect.gen(function* () {
-          const repaired = yield* replaceHistoricalRow(row, eventJson);
-          if (repaired.length > 0) {
-            yield* retention.recordHistoricalRepair;
-            recordProviderCompaction({
-              originalBytes: row.encodedBytes,
-              canonicalBytes: utf8ByteLength(eventJson),
-              compacted: true,
-              historicalRepair: true,
-            });
-          }
-        }));
-        return record;
-      }),
-    ).pipe(Effect.orDie);
+            let record: ProviderDaemonEventRecord;
+            let eventJson: string;
+            try {
+              if (projection?.eventJson == null) {
+                return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+              }
+              const projected = rowToRecord(row, projection.eventJson);
+              const eventWithProof = attachOversizedJournalProof(projected.event, projection);
+              const compacted = compactProviderRuntimeEvent(eventWithProof).event;
+              const event = markOversizedJournalCompaction(compacted, row.encodedBytes, sha256);
+              eventJson = encodeProviderRuntimeEventJson(event);
+              if (utf8ByteLength(eventJson) > providerRuntimeEventMaxBytes(event)) {
+                return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+              }
+              record = { ...projected, event };
+            } catch {
+              return yield* quarantinePersistedRow(row, "payload-unrepairable", sha256);
+            }
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                const repaired = yield* replaceHistoricalRow(row, eventJson);
+                if (repaired.length > 0) {
+                  yield* retention.recordHistoricalRepair;
+                  recordProviderCompaction({
+                    originalBytes: row.encodedBytes,
+                    canonicalBytes: utf8ByteLength(eventJson),
+                    compacted: true,
+                    historicalRepair: true,
+                  });
+                }
+              }),
+            );
+            return record;
+          }),
+        )
+        .pipe(Effect.orDie);
 
     const repairPersistedRow = (row: PersistedEventRow) =>
       row.eventJson === null ? repairLargeRow(row.cursor) : repairDecodedRow(row, row.eventJson);
@@ -527,10 +552,12 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         yield* Effect.sleep("25 millis");
       }
       while (true) {
-        const pruned = yield* sql.withTransaction(Effect.gen(function* () {
-          if (retention.fits(yield* retention.state, 0)) return 0;
-          return yield* retention.prune(yield* retention.durableAcknowledgedThrough, false);
-        }));
+        const pruned = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (retention.fits(yield* retention.state, 0)) return 0;
+            return yield* retention.prune(yield* retention.durableAcknowledgedThrough, false);
+          }),
+        );
         if (pruned === 0) return;
         yield* Effect.yieldNow;
       }
@@ -579,7 +606,8 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
             pageEnd !== undefined &&
             (candidate.bytes > ASSISTANT_COMPLETION_MAX_BYTES ||
               pageBytes + candidate.bytes > PROVIDER_PIPELINE_POLICY.daemonReplayPageBytes)
-          ) break;
+          )
+            break;
           pageEnd = candidate.cursor;
           pageBytes += candidate.bytes;
         }
@@ -686,11 +714,16 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
           `;
           return row === undefined
             ? undefined
-            : { cursor: row.cursor, emittedAt, event: compactedEvent } satisfies ProviderDaemonEventRecord;
+            : ({
+                cursor: row.cursor,
+                emittedAt,
+                event: compactedEvent,
+              } satisfies ProviderDaemonEventRecord);
         });
 
-        const publishUnderPressure = sql.withTransaction(Effect.gen(function* () {
-          const [existing] = yield* sql<PersistedEventRow>`
+        const publishUnderPressure = sql.withTransaction(
+          Effect.gen(function* () {
+            const [existing] = yield* sql<PersistedEventRow>`
             SELECT events.cursor, events.emitted_at AS "emittedAt",
               octet_length(events.event_json) AS "encodedBytes", ${boundedRowJson} AS "eventJson"
             FROM provider_daemon_journal_records AS metadata
@@ -698,64 +731,69 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
             WHERE metadata.owner_key = ${ownerKey} AND metadata.event_id = ${eventId}
             ORDER BY metadata.cursor DESC LIMIT 1
           `;
-          if (existing !== undefined) {
-            const record = yield* repairPersistedRow(existing);
-            if (record !== undefined && runtimeEventId(record.event) === eventId) {
-              return { type: "existing", record } as const;
+            if (existing !== undefined) {
+              const record = yield* repairPersistedRow(existing);
+              if (record !== undefined && runtimeEventId(record.event) === eventId) {
+                return { type: "existing", record } as const;
+              }
             }
-          }
-          const [receipt] = yield* sql<{ readonly cursor: number; readonly emittedAt: string }>`
+            const [receipt] = yield* sql<{ readonly cursor: number; readonly emittedAt: string }>`
             SELECT cursor, emitted_at AS "emittedAt"
             FROM provider_daemon_journal_pruned_receipts
             WHERE owner_key = ${ownerKey} AND event_id = ${eventId}
           `;
-          if (receipt !== undefined) {
-            return {
-              type: "existing",
-              record: { ...receipt, event: compactedEvent },
-            } as const;
-          }
-
-          const usage = yield* retention.state;
-          if (!retention.fits(usage, bytes)) {
-            const acknowledgedThrough = yield* retention.durableAcknowledgedThrough;
-            const pruned = yield* retention.prune(acknowledgedThrough, false);
-            const remaining = pruned > 0 ? yield* retention.state : usage;
-            if (!retention.fits(remaining, bytes)) {
-              if (pruned > 0) return { type: "retry" } as const;
-              if (!(yield* retention.canReplaceNewest(remaining, acknowledgedThrough, bytes))) {
-                return { type: "pressure" } as const;
-              }
-              // This is the only path that removes the current high-water
-              // row, and it commits only with the replacement below.
-              yield* retention.prune(acknowledgedThrough, true);
+            if (receipt !== undefined) {
+              return {
+                type: "existing",
+                record: { ...receipt, event: compactedEvent },
+              } as const;
             }
-          }
 
-          const inserted = yield* insertIfFits;
-          if (inserted === undefined) {
-            return yield* Effect.die(new Error("provider daemon event insert did not return a row"));
-          }
-          return { type: "inserted", record: inserted } as const;
-        }));
+            const usage = yield* retention.state;
+            if (!retention.fits(usage, bytes)) {
+              const acknowledgedThrough = yield* retention.durableAcknowledgedThrough;
+              const pruned = yield* retention.prune(acknowledgedThrough, false);
+              const remaining = pruned > 0 ? yield* retention.state : usage;
+              if (!retention.fits(remaining, bytes)) {
+                if (pruned > 0) return { type: "retry" } as const;
+                if (!(yield* retention.canReplaceNewest(remaining, acknowledgedThrough, bytes))) {
+                  return { type: "pressure" } as const;
+                }
+                // This is the only path that removes the current high-water
+                // row, and it commits only with the replacement below.
+                yield* retention.prune(acknowledgedThrough, true);
+              }
+            }
+
+            const inserted = yield* insertIfFits;
+            if (inserted === undefined) {
+              return yield* Effect.die(
+                new Error("provider daemon event insert did not return a row"),
+              );
+            }
+            return { type: "inserted", record: inserted } as const;
+          }),
+        );
 
         const tryPublish = Effect.gen(function* () {
           const inserted = yield* insertIfFits;
           return inserted === undefined
             ? yield* publishUnderPressure
-            : { type: "inserted", record: inserted } as const;
+            : ({ type: "inserted", record: inserted } as const);
         }).pipe(
           Effect.tap((result) =>
-            result.type !== "inserted" ? Effect.void : Effect.sync(() => {
-              for (const listener of listeners) {
-                try {
-                  listener(result.record);
-                } catch {
-                  // A disconnected response cannot undo a committed insert
-                  // or prevent the other live listeners from seeing its cursor.
-                }
-              }
-            }),
+            result.type !== "inserted"
+              ? Effect.void
+              : Effect.sync(() => {
+                  for (const listener of listeners) {
+                    try {
+                      listener(result.record);
+                    } catch {
+                      // A disconnected response cannot undo a committed insert
+                      // or prevent the other live listeners from seeing its cursor.
+                    }
+                  }
+                }),
           ),
           Effect.uninterruptible,
           Effect.orDie,
@@ -788,9 +826,13 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
                 break;
             }
           }
-        }).pipe(Effect.ensuring(Effect.sync(() => {
-          if (waiting) pendingPublishCount -= 1;
-        })));
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (waiting) pendingPublishCount -= 1;
+            }),
+          ),
+        );
       });
 
     const subscribe = (listener: (record: ProviderDaemonEventRecord) => void): (() => void) => {

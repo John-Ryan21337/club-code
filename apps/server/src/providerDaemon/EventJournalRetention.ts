@@ -238,16 +238,17 @@ export const makeEventJournalRetention = Effect.fn("makeEventJournalRetention")(
   const backfill = Effect.gen(function* () {
     const boundary = yield* latestCursor;
     while (true) {
-      const done = yield* sql.withTransaction(Effect.gen(function* () {
-        const { backfillComplete, indexedThrough } = yield* state;
-        if (backfillComplete === 1) return true;
-        const candidates = yield* sql<{ readonly cursor: number }>`
+      const done = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const { backfillComplete, indexedThrough } = yield* state;
+          if (backfillComplete === 1) return true;
+          const candidates = yield* sql<{ readonly cursor: number }>`
           SELECT cursor FROM provider_daemon_events
           WHERE owner_key = ${ownerKey} AND cursor > ${indexedThrough} AND cursor <= ${boundary}
           ORDER BY cursor ASC LIMIT ${BACKFILL_BATCH_SIZE}
         `;
-        const through = candidates.at(-1)?.cursor ?? boundary;
-        yield* sql`
+          const through = candidates.at(-1)?.cursor ?? boundary;
+          yield* sql`
           INSERT INTO provider_daemon_journal_records
           SELECT source.* FROM provider_daemon_journal_record_source AS source
           WHERE source.owner_key = ${ownerKey}
@@ -257,29 +258,32 @@ export const makeEventJournalRetention = Effect.fn("makeEventJournalRetention")(
             )
           ON CONFLICT(cursor) DO NOTHING
         `;
-        yield* sql`
+          yield* sql`
           UPDATE provider_daemon_journal_retention
           SET indexed_through = ${through}, backfill_complete = ${through >= boundary ? 1 : 0}
           WHERE owner_key = ${ownerKey}
         `;
-        return through >= boundary;
-      }));
+          return through >= boundary;
+        }),
+      );
       if (done) return;
       yield* Effect.sleep("1 millis");
     }
   });
 
-  const projector = ownerKey === "provider-daemon"
-    ? PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR
-    : ownerKey === "provider-supervisor"
-      ? PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR
-      : null;
+  const projector =
+    ownerKey === "provider-daemon"
+      ? PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR
+      : ownerKey === "provider-supervisor"
+        ? PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR
+        : null;
   const hasProjectionState = yield* sql`
     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_state'
   `.pipe(Effect.map((rows) => rows.length !== 0));
-  const durableAcknowledgedThrough = projector === null || !hasProjectionState
-    ? Effect.succeed(0)
-    : sql<{ readonly cursor: number }>`
+  const durableAcknowledgedThrough =
+    projector === null || !hasProjectionState
+      ? Effect.succeed(0)
+      : sql<{ readonly cursor: number }>`
         SELECT last_applied_sequence AS cursor FROM projection_state
         WHERE projector = ${projector}
       `.pipe(Effect.map((rows) => Math.max(0, rows[0]?.cursor ?? 0)));
@@ -304,20 +308,29 @@ export const makeEventJournalRetention = Effect.fn("makeEventJournalRetention")(
       )
   `.pipe(Effect.asVoid);
 
-  const canReplaceNewest = (usage: OwnerState, acknowledgedThrough: number, incomingBytes: number) =>
+  const canReplaceNewest = (
+    usage: OwnerState,
+    acknowledgedThrough: number,
+    incomingBytes: number,
+  ) =>
     Effect.gen(function* () {
       const cursor = yield* latestCursor;
       const [newest] = yield* sql<{ readonly encodedBytes: number; readonly disposable: number }>`
         SELECT encoded_bytes AS "encodedBytes", disposable
         FROM provider_daemon_journal_records WHERE cursor = ${cursor}
       `;
-      return newest !== undefined &&
+      return (
+        newest !== undefined &&
         (cursor <= acknowledgedThrough || newest.disposable === 1) &&
-        fits({
-          ...usage,
-          retainedRows: usage.retainedRows - 1,
-          retainedBytes: usage.retainedBytes - newest.encodedBytes,
-        }, incomingBytes);
+        fits(
+          {
+            ...usage,
+            retainedRows: usage.retainedRows - 1,
+            retainedBytes: usage.retainedBytes - newest.encodedBytes,
+          },
+          incomingBytes,
+        )
+      );
     });
 
   /**
@@ -395,7 +408,10 @@ export const makeEventJournalRetention = Effect.fn("makeEventJournalRetention")(
               AND COALESCE(metadata.disposable, 0) = 0
           `;
       const oldest = coverage?.protectedOldestCursor ?? null;
-      const [oldestEvent] = oldest === null ? [] : yield* sql<{ readonly emittedAt: string }>`
+      const [oldestEvent] =
+        oldest === null
+          ? []
+          : yield* sql<{ readonly emittedAt: string }>`
         SELECT emitted_at AS "emittedAt" FROM provider_daemon_events WHERE cursor = ${oldest}
       `;
       return {

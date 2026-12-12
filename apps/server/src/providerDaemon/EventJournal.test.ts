@@ -127,7 +127,9 @@ function makeAssistantCompletion(id: string, detail: string) {
   } satisfies ProviderRuntimeEvent;
 }
 
-function waitForJournalPressure(journal: Effect.Success<ReturnType<typeof makePersistentProviderDaemonEventJournal>>) {
+function waitForJournalPressure(
+  journal: Effect.Success<ReturnType<typeof makePersistentProviderDaemonEventJournal>>,
+) {
   return Effect.gen(function* () {
     const snapshot = journal.retentionSnapshot;
     if (snapshot === undefined) return yield* Effect.die("retention diagnostics missing");
@@ -400,7 +402,9 @@ describe("ProviderDaemonEventJournal", () => {
           INSERT INTO projection_state(projector, last_applied_sequence, updated_at)
           VALUES (${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}, ${other.cursor}, ${other.emittedAt})
         `;
-        const waiting = yield* journal.publish(makeRuntimeEvent("daemon-next")).pipe(Effect.forkScoped);
+        const waiting = yield* journal
+          .publish(makeRuntimeEvent("daemon-next"))
+          .pipe(Effect.forkScoped);
         const pressure = yield* waitForJournalPressure(journal);
 
         expect(pressure).toMatchObject({
@@ -440,7 +444,9 @@ describe("ProviderDaemonEventJournal", () => {
       Effect.gen(function* () {
         const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 7 });
         const begin = yield* journal.publish(makeRuntimeEvent("session-started"));
-        const delta = yield* journal.publish(makeDelta("assistant-delta", "assistant_text", "text "));
+        const delta = yield* journal.publish(
+          makeDelta("assistant-delta", "assistant_text", "text "),
+        );
         const correlated = yield* journal.publish({
           ...makeCommandDelta("correlated-output"),
           requestId: RuntimeRequestId.make("request-1"),
@@ -454,9 +460,13 @@ describe("ProviderDaemonEventJournal", () => {
           ...makeCommandDelta("unknown-output"),
           raw: { source: "codex.app-server.notification", method: "unknown", payload: {} },
         });
-        const unscoped = yield* journal.publish(makeDelta("unscoped-output", "command_output", "fragment"));
+        const unscoped = yield* journal.publish(
+          makeDelta("unscoped-output", "command_output", "fragment"),
+        );
         const output = yield* journal.publish(makeCommandDelta("command-output"));
-        const completion = yield* journal.publish(makeAssistantCompletion("assistant-completion", "text 🙂"));
+        const completion = yield* journal.publish(
+          makeAssistantCompletion("assistant-completion", "text 🙂"),
+        );
         const replay = yield* journal.replayPageAfter(0);
 
         expect(replay).toEqual([begin, delta, correlated, claude, unknown, unscoped, completion]);
@@ -482,7 +492,9 @@ describe("ProviderDaemonEventJournal", () => {
         });
         const text = "🙂".repeat(150_000);
         const first = yield* journal.publish(makeAssistantCompletion("answer-1", text));
-        const next = yield* journal.publish(makeAssistantCompletion("answer-2", text)).pipe(Effect.forkScoped);
+        const next = yield* journal
+          .publish(makeAssistantCompletion("answer-2", text))
+          .pipe(Effect.forkScoped);
         const pressure = yield* waitForJournalPressure(journal);
         expect(pressure.retainedBytes).toBeGreaterThanOrEqual(600_000);
         expect(pressure.retainedBytes).toBeLessThan(pressure.byteLimit);
@@ -645,8 +657,9 @@ describe("ProviderDaemonEventJournal", () => {
           ownerKey: "provider-daemon",
           startupPruneDelayMs: 60_000,
         });
-        expect((yield* journal.replayPageThrough(0, 1, 1)).map(({ event }) => event.eventId))
-          .toEqual([before.eventId]);
+        expect(
+          (yield* journal.replayPageThrough(0, 1, 1)).map(({ event }) => event.eventId),
+        ).toEqual([before.eventId]);
         const [unvisited] = yield* sql<{ readonly bytes: number }>`
           SELECT octet_length(event_json) AS bytes FROM provider_daemon_events WHERE cursor = 2
         `;
@@ -721,7 +734,11 @@ describe("ProviderDaemonEventJournal", () => {
           itemId,
           turnId: TurnId.make(native.turnId),
           payload: { ...base.payload, data: native },
-          raw: { source: "codex.app-server.notification", method: "item/completed", payload: native },
+          raw: {
+            source: "codex.app-server.notification",
+            method: "item/completed",
+            payload: native,
+          },
         });
         expect(utf8ByteLength(eventJson)).toBeGreaterThan(1_048_576);
         yield* sql`
@@ -806,7 +823,9 @@ describe("ProviderDaemonEventJournal", () => {
             VALUES (${"provider-daemon"}, ${event.createdAt}, ${encodeProviderRuntimeEventJsonForTest(event)})
           `;
         }
-        const journal = yield* makePersistentProviderDaemonEventJournal({ startupPruneDelayMs: 60_000 });
+        const journal = yield* makePersistentProviderDaemonEventJournal({
+          startupPruneDelayMs: 60_000,
+        });
         const [first] = yield* journal.replayPageAfter(0);
         const [second] = yield* journal.replayPageAfter(first!.cursor);
         expect(first?.event).toMatchObject({

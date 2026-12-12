@@ -84,7 +84,10 @@ function projectedCompletedTurnKey(
   const summary = environment.sidebarThreadSummaryById[threadId];
   const latestTurn =
     environment.threadTurnStateById[threadId]?.latestTurn ?? summary?.latestTurn ?? null;
-  return shell && latestTurn?.state === "completed" && !latestTurn.recovered && latestTurn.completedAt
+  return shell &&
+    latestTurn?.state === "completed" &&
+    !latestTurn.recovered &&
+    latestTurn.completedAt
     ? terminalKey(shell, latestTurn.turnId)
     : null;
 }

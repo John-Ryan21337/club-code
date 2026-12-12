@@ -80,11 +80,13 @@ export const makeDrainableWorker = <A, E, R>(
   Effect.gen(function* () {
     const capacity = options?.capacity;
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1)) {
-      return yield* Effect.die(new RangeError("Drainable worker capacity must be a positive integer"));
+      return yield* Effect.die(
+        new RangeError("Drainable worker capacity must be a positive integer"),
+      );
     }
-    const queue = yield* (
-      capacity === undefined ? TxQueue.unbounded<A>() : TxQueue.bounded<A>(capacity)
-    );
+    const queue = yield* capacity === undefined
+      ? TxQueue.unbounded<A>()
+      : TxQueue.bounded<A>(capacity);
     // Null marks shutdown before all accepted work finished.
     const outstanding = yield* TxRef.make<number | null>(0);
     const name = options?.name ?? "unnamed";

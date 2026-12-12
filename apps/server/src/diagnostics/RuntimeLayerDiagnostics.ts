@@ -535,7 +535,8 @@ export function buildProviderRuntimeIngestionDiagnostics(input: {
     Number.isFinite(input.liveIngestionCursor) ? Math.trunc(input.liveIngestionCursor ?? 0) : 0,
   );
   const lag = Math.max(0, daemonEventCursor - ingestionCursor);
-  const newestEventAt = input.lastDaemonEventAt === null ? NaN : Date.parse(input.lastDaemonEventAt);
+  const newestEventAt =
+    input.lastDaemonEventAt === null ? NaN : Date.parse(input.lastDaemonEventAt);
   const progress = readProviderRuntimeIngestionProgress({
     cursor: ingestionCursor,
     lag: input.daemonHeadAvailable ? lag : null,

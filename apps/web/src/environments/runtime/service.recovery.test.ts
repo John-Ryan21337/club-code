@@ -26,11 +26,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { resetWsConnectionStateForTests } from "../../rpc/wsConnectionState";
 import { derivePendingApprovals, derivePendingUserInputs, derivePhase } from "../../session-logic";
-import {
-  selectSidebarThreadSummaryByRef,
-  selectThreadByRef,
-  useStore,
-} from "../../store";
+import { selectSidebarThreadSummaryByRef, selectThreadByRef, useStore } from "../../store";
 import {
   resetEnvironmentServiceForTests,
   retainThreadDetailSubscription,
@@ -179,7 +175,9 @@ function shell(
           ...thread,
           autoNudge: DEFAULT_THREAD_AUTO_NUDGE_SUMMARY,
           latestUserMessageAt: null,
-          hasPendingApprovals: activities.some((activity) => activity.kind === "approval.requested"),
+          hasPendingApprovals: activities.some(
+            (activity) => activity.kind === "approval.requested",
+          ),
           hasPendingUserInput: activities.some(
             (activity) => activity.kind === "user-input.requested",
           ),
@@ -232,7 +230,9 @@ async function chunkedSnapshot(snapshotSequence: number, thread: OrchestrationTh
       chunkIndex,
       chunkCount,
       encodedBytes: bytes.length,
-      data: bytes.subarray(start, start + THREAD_DETAIL_SNAPSHOT_CHUNK_RAW_BYTES).toString("base64"),
+      data: bytes
+        .subarray(start, start + THREAD_DETAIL_SNAPSHOT_CHUNK_RAW_BYTES)
+        .toString("base64"),
     };
   });
 }
@@ -278,10 +278,14 @@ it("restores an exact assistant answer and concurrent work after the renderer so
     Object.assign(new EventTarget(), { location: { origin: "http://recovery.test" } }),
   );
   vi.stubGlobal("WebSocket", TestSocket);
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ token: "synthetic-test-token" })));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ token: "synthetic-test-token" })),
+  );
 
   const truncatedText = "One observation.\n\nLast observation.";
-  const exactText = "One observation.\n\nMissing middle with \u{1F9EA} and  spacing.\n\nLast observation.";
+  const exactText =
+    "One observation.\n\nMissing middle with \u{1F9EA} and  spacing.\n\nLast observation.";
   const recovered = runningThread(recoveredId);
   const working = runningThread(workingId);
   const partial = {
@@ -329,12 +333,14 @@ it("restores an exact assistant answer and concurrent work after the renderer so
         createdAt: now,
         payload: {
           requestId: "input-live",
-          questions: [{
-            id: "choice",
-            header: "Choice",
-            question: "Which way?",
-            options: [{ label: "Proceed", description: "Keep working" }],
-          }],
+          questions: [
+            {
+              id: "choice",
+              header: "Choice",
+              question: "Which way?",
+              options: [{ label: "Proceed", description: "Keep working" }],
+            },
+          ],
         },
       },
     ],
@@ -363,7 +369,10 @@ it("restores an exact assistant answer and concurrent work after the renderer so
 
   // Model a renderer returning after the server has advanced beyond retention.
   const recoveredSequence = 100_005;
-  const oldChunks = await chunkedSnapshot(4, { ...staleDetail, title: "Obsolete pending snapshot" });
+  const oldChunks = await chunkedSnapshot(4, {
+    ...staleDetail,
+    title: "Obsolete pending snapshot",
+  });
   const newChunks = await chunkedSnapshot(recoveredSequence, recoveredDetail);
 
   startEnvironmentConnectionService(new QueryClient());
@@ -385,7 +394,9 @@ it("restores an exact assistant answer and concurrent work after the renderer so
     expect(thread.messages).toMatchObject([{ id: answerId, text: truncatedText, streaming: true }]);
     expect(derivePhase(thread.session)).toBe("running");
     const active = readThread(workingId);
-    expect(derivePendingApprovals(active.activities)).toMatchObject([{ requestId: "approval-live" }]);
+    expect(derivePendingApprovals(active.activities)).toMatchObject([
+      { requestId: "approval-live" },
+    ]);
     expect(derivePendingUserInputs(active.activities)).toMatchObject([{ requestId: "input-live" }]);
   });
 
