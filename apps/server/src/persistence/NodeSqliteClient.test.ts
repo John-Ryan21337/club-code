@@ -120,13 +120,13 @@ effectIt.effect("NodeSqliteClient reports writer lock contention through SqlErro
     const lockOwner = new DatabaseSync(filename);
     try {
       lockOwner.exec("CREATE TABLE locked(value TEXT NOT NULL); BEGIN IMMEDIATE;");
-      const exit = yield* Effect.scoped(
+      const error = yield* Effect.scoped(
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          yield* sql`INSERT INTO locked(value) VALUES (${"blocked"})`;
-        }).pipe(Effect.provide(SqliteClient.layer({ filename, busyTimeoutMs: 25 })), Effect.exit),
+          return yield* Effect.flip(sql`INSERT INTO locked(value) VALUES (${"blocked"})`);
+        }).pipe(Effect.provide(SqliteClient.layer({ filename, busyTimeoutMs: 25 }))),
       );
-      assert.equal(exit._tag, "Failure");
+      assert.equal(error.reason._tag, "LockTimeoutError");
     } finally {
       lockOwner.exec("ROLLBACK");
       lockOwner.close();
