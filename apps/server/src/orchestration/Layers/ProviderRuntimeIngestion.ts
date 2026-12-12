@@ -56,6 +56,7 @@ import {
   isProviderDaemonQuarantineGap,
   readProviderDaemonRuntimeEventCursor,
 } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
+import { TERMINAL_OWNER_CHANGED } from "../terminalSessionReconciliation.ts";
 import { makeProviderReplayRecovery } from "../providerReplayRecovery.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
@@ -2320,6 +2321,31 @@ const make = Effect.gen(function* () {
     current: Extract<OrchestrationCommand, { readonly type: "thread.session.set" }> | null;
   };
 
+  const dispatchSessionProjection = (
+    command: NonNullable<DeferredTerminalTurnSessionSet["current"]>,
+  ) =>
+    dispatchProjection(command).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (command.expectedTerminalOwner && command.session.status === "interrupted") {
+            interruptedGoalThreadIds.add(command.threadId);
+          }
+        }),
+      ),
+      Effect.catchIf(
+        (error) =>
+          command.expectedTerminalOwner !== undefined &&
+          ((error._tag === "OrchestrationCommandInvariantError" &&
+            error.detail === TERMINAL_OWNER_CHANGED) ||
+            (error._tag === "OrchestrationCommandPreviouslyRejectedError" &&
+              error.detail.endsWith(TERMINAL_OWNER_CHANGED))),
+        () =>
+          Effect.sync(() => {
+            replayGap = true;
+          }),
+      ),
+    );
+
   const processRuntimeEventInto = (
     event: ProviderRuntimeEvent,
     deferredCompletedTurnSessionSet: DeferredTerminalTurnSessionSet,
@@ -2357,8 +2383,10 @@ const make = Effect.gen(function* () {
         const eventInstanceId =
           event.providerInstanceId ??
           (event.type === "turn.completed" ? expectedInstanceId : defaultId);
-        if (session.providerName !== event.provider || eventInstanceId !== expectedInstanceId)
+        if (session.providerName !== event.provider || eventInstanceId !== expectedInstanceId) {
+          replayGap = true;
           return;
+        }
       }
       if (event.type === "session.exited" || event.type === "turn.aborted") {
         if (
@@ -2382,7 +2410,7 @@ const make = Effect.gen(function* () {
                   live.status === "connecting" ||
                   (live.status === "ready" &&
                     (event.type === "session.exited" ||
-                      Date.parse(live.createdAt) > Date.parse(now)))),
+                      !(Date.parse(live.createdAt) < Date.parse(now))))),
             )
           ) {
             replayGap = true;
@@ -2451,17 +2479,15 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const completedTurnState =
-        event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
-      const interruptedCompletion =
-        completedTurnState === "interrupted" || completedTurnState === "cancelled";
-      if (
-        !supersededTurn &&
-        (event.type === "turn.aborted" ||
-          (interruptedCompletion && (eventTurnId !== undefined || activeTurnId === null)))
-      ) {
-        interruptedGoalThreadIds.add(thread.id);
-      }
+      // The latest turn can be stale after a concurrent start correction.
+      // With no active pointer, require exact live proof to override history.
+      const conflictingTerminal =
+        supersededTurn && (event.type === "turn.aborted" || event.type === "turn.completed");
+      const ownsUntrackedTurn =
+        conflictingTerminal &&
+        activeTurnId === null &&
+        (yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session));
+      if (conflictingTerminal && !ownsUntrackedTurn && activeTurnId === null) replayGap = true;
 
       const activeGoalContinuationExpected =
         activeGoalThreadIds.has(thread.id) && !interruptedGoalThreadIds.has(thread.id);
@@ -2500,7 +2526,7 @@ const make = Effect.gen(function* () {
         : false;
 
       const shouldApplyThreadLifecycle = (() => {
-        if (supersededTurn && (event.type === "turn.aborted" || interruptedCompletion)) {
+        if (conflictingTerminal && !ownsUntrackedTurn) {
           return false;
         }
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
@@ -2751,7 +2777,9 @@ const make = Effect.gen(function* () {
 
           const providerInstanceId =
             event.providerInstanceId ??
-            (event.type === "turn.completed" ? thread.session?.providerInstanceId : undefined);
+            (thread.session?.providerName === event.provider
+              ? thread.session.providerInstanceId
+              : undefined);
           const sessionSetCommand = {
             type: "thread.session.set",
             commandId: providerCommandId(event, "thread-session-set"),
@@ -2767,6 +2795,16 @@ const make = Effect.gen(function* () {
               updatedAt: now,
             },
             ...(terminalTurnRecovery ? { terminalTurnRecovery } : {}),
+            ...(event.type === "session.exited" ||
+            event.type === "turn.aborted" ||
+            event.type === "turn.completed"
+              ? {
+                  expectedTerminalOwner: {
+                    session: thread.session,
+                    latestTurnId: thread.latestTurn?.turnId ?? null,
+                  },
+                }
+              : {}),
             createdAt: now,
           } satisfies Extract<OrchestrationCommand, { readonly type: "thread.session.set" }>;
 
@@ -2778,7 +2816,7 @@ const make = Effect.gen(function* () {
             // of completion ingestion. This is event ordering, not a timer.
             deferredCompletedTurnSessionSet.current = sessionSetCommand;
           } else {
-            yield* dispatchProjection(sessionSetCommand);
+            yield* dispatchSessionProjection(sessionSetCommand);
           }
         }
       }
@@ -3304,7 +3342,7 @@ const make = Effect.gen(function* () {
         deferredCompletedTurnSessionSet.current = null;
         return command === null
           ? Effect.void
-          : dispatchProjection(command).pipe(
+          : dispatchSessionProjection(command).pipe(
               Effect.tapCause((cause) =>
                 Effect.logWarning(
                   "provider runtime ingestion failed to write the terminal turn session",

@@ -11,6 +11,8 @@ type ReconciliationCommand = Extract<
   OrchestrationCommand,
   { type: "thread.session.reconcile-terminal" }
 >;
+export const TERMINAL_OWNER_CHANGED = "The session changed before the provider terminal write.";
+
 type ThreadTurn = Pick<OrchestrationThread, "id" | "session" | "latestTurn">;
 type CurrentTurn = {
   readonly id: ThreadTurn["id"];

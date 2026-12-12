@@ -1217,6 +1217,12 @@ const ThreadSessionSetCommand = Schema.Struct({
   threadId: ThreadId,
   session: OrchestrationSession,
   terminalTurnRecovery: Schema.optional(TerminalTurnRecoveryReason),
+  expectedTerminalOwner: Schema.optional(
+    Schema.Struct({
+      session: Schema.NullOr(OrchestrationSession),
+      latestTurnId: Schema.NullOr(TurnId),
+    }),
+  ),
   expectedPendingTurnStart: Schema.optional(
     Schema.Struct({
       messageId: MessageId,

@@ -45,7 +45,10 @@ import {
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
-import { canReconcileTerminalSession } from "../terminalSessionReconciliation.ts";
+import {
+  canReconcileTerminalSession,
+  TERMINAL_OWNER_CHANGED,
+} from "../terminalSessionReconciliation.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -207,6 +210,31 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   return yield* new OrchestrationCommandInvariantError({
                     commandType: command.type,
                     detail: "The running turn changed or has pending work.",
+                  });
+                }
+              }
+              if (command.type === "thread.session.set" && command.expectedTerminalOwner) {
+                // Finalizing buffered text can yield after the inventory check.
+                // Compare ownership in the same transaction as the event append.
+                const { threadId, expectedTerminalOwner } = command;
+                const expected = expectedTerminalOwner.session;
+                const owner = Option.getOrNull(
+                  yield* projectionThreadSessionRepository.getByThreadId({ threadId }),
+                );
+                const thread = yield* projectionThreadRepository.getById({ threadId });
+                if (
+                  Option.isNone(thread) ||
+                  thread.value.latestTurnId !== expectedTerminalOwner.latestTurnId ||
+                  owner?.providerName !== expected?.providerName ||
+                  (owner?.providerInstanceId ?? null) !== (expected?.providerInstanceId ?? null) ||
+                  owner?.activeTurnId !== expected?.activeTurnId ||
+                  owner?.runtimeMode !== expected?.runtimeMode ||
+                  owner?.status !== expected?.status ||
+                  owner?.updatedAt !== expected?.updatedAt
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: TERMINAL_OWNER_CHANGED,
                   });
                 }
               }
