@@ -281,13 +281,17 @@ function withFakeCodexSpawner<A, E, R>(
     stderr?: string;
     requireImage?: boolean;
     requireFastServiceTier?: boolean;
+    forbidFastServiceTier?: boolean;
     requireReasoningEffort?: string;
     forbidReasoningEffort?: boolean;
     ossMode?: boolean;
+    modelProvider?: CodexSettings["modelProvider"];
     requireOssMode?: boolean;
     expectedOssBaseUrl?: string;
     stdinMustContain?: string;
     stdinMustNotContain?: string;
+    allowPaidUsage?: boolean;
+    nativeFast?: boolean;
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -295,6 +299,8 @@ function withFakeCodexSpawner<A, E, R>(
     const config = decodeCodexSettings({
       binaryPath: "fake-codex",
       ...(input.ossMode === undefined ? {} : { ossMode: input.ossMode }),
+      ...(input.modelProvider === undefined ? {} : { modelProvider: input.modelProvider }),
+      ...(input.allowPaidUsage === undefined ? {} : { allowPaidUsage: input.allowPaidUsage }),
     });
     const spawner = ChildProcessSpawner.make((unknownCommand) =>
       Effect.gen(function* () {
@@ -315,11 +321,20 @@ function withFakeCodexSpawner<A, E, R>(
         );
 
         expect(command.command).toBe("fake-codex");
+        if (input.modelProvider && input.modelProvider !== "openai" && !input.ossMode) {
+          expect(command.args.slice(0, 3)).toEqual([
+            "-c",
+            `model_provider="${input.modelProvider}"`,
+            "exec",
+          ]);
+        }
         if (input.requireOssMode) {
-          expect(command.args.slice(0, 4)).toEqual([
+          expect(command.args.slice(0, 6)).toEqual([
             "--oss",
             "--local-provider",
             "lmstudio",
+            "-c",
+            'model_provider="lmstudio"',
             "exec",
           ]);
         }
@@ -333,6 +348,9 @@ function withFakeCodexSpawner<A, E, R>(
         const missingRequiredImage = input.requireImage && !command.args.includes("--image");
         if (input.requireFastServiceTier) {
           expect(configValues).toContain('service_tier="fast"');
+        }
+        if (input.forbidFastServiceTier) {
+          expect(configValues).not.toContain('service_tier="fast"');
         }
         if (input.requireReasoningEffort !== undefined) {
           expect(configValues).toContain(
@@ -360,6 +378,21 @@ function withFakeCodexSpawner<A, E, R>(
       input.expectedOssBaseUrl === undefined
         ? undefined
         : { CODEX_OSS_BASE_URL: input.expectedOssBaseUrl },
+      Effect.succeed({
+        modelCatalogSource: "native",
+        models: [
+          {
+            slug: "gpt-5.4",
+            isCustom: false,
+            name: "GPT-5.4",
+            capabilities: {
+              optionDescriptors: input.nativeFast
+                ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
+                : [],
+            },
+          },
+        ],
+      }),
     ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     return yield* effectFn(textGeneration);
   }).pipe(Effect.scoped);
@@ -406,6 +439,8 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           requireFastServiceTier: true,
           requireReasoningEffort: "xhigh",
           stdinMustNotContain: "branch must be a short semantic git branch fragment",
+          allowPaidUsage: true,
+          nativeFast: true,
         },
         (textGeneration) =>
           textGeneration.generateCommitMessage({
@@ -421,6 +456,53 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
       ),
   );
 
+  it.effect("omits the fast service tier from codex exec while paid usage is off", () =>
+    withFakeCodexSpawner(
+      {
+        output: JSON.stringify({
+          subject: "Add important change",
+          body: "",
+        }),
+        // Default provider settings: `allowPaidUsage` is off, so the saved
+        // Fast selection must not become `service_tier="fast"`.
+        forbidFastServiceTier: true,
+        requireReasoningEffort: "xhigh",
+      },
+      (textGeneration) =>
+        textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-effect",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4", [
+            { id: "reasoningEffort", value: "xhigh" },
+            { id: "fastMode", value: true },
+          ]),
+        }),
+    ),
+  );
+
+  it.effect("omits a saved Fast choice when the native model does not advertise it", () =>
+    withFakeCodexSpawner(
+      {
+        output: JSON.stringify({ subject: "Generate with Standard speed", body: "" }),
+        allowPaidUsage: true,
+        nativeFast: false,
+        forbidFastServiceTier: true,
+      },
+      (textGeneration) =>
+        textGeneration.generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "feature/codex-effect",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.4", [
+            { id: "fastMode", value: true },
+          ]),
+        }),
+    ),
+  );
+
   it.effect("forwards local model mode to Codex text generation", () =>
     withFakeCodexSpawner(
       {
@@ -430,6 +512,8 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
         }),
         ossMode: true,
         requireOssMode: true,
+        allowPaidUsage: true,
+        forbidFastServiceTier: true,
         expectedOssBaseUrl: "http://192.168.20.15:1234/v1",
       },
       (textGeneration) =>
@@ -438,9 +522,35 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
           branch: "feature/local-model",
           stagedSummary: "M README.md",
           stagedPatch: "diff --git a/README.md b/README.md",
-          modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "local-model", [
+            { id: "fastMode", value: true },
+          ]),
         }),
     ),
+  );
+
+  it.effect.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+    "uses native %s for Codex text generation without unsupported Persistent effort",
+    (modelProvider) =>
+      withFakeCodexSpawner(
+        {
+          output: JSON.stringify({ subject: "Generate with the native cloud provider", body: "" }),
+          modelProvider,
+          requireReasoningEffort: "low",
+        },
+        (textGeneration) =>
+          textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/vertex-ai",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            modelSelection: createModelSelection(
+              ProviderInstanceId.make("codex"),
+              modelProvider === "gcp" ? "gpt-6.3-astra" : "openai.gpt-6.3-astra",
+              [{ id: "reasoningEffort", value: "persistent" }],
+            ),
+          }),
+      ),
   );
 
   it.effect("defaults git text generation codex effort to low", () =>

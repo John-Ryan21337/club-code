@@ -22,7 +22,8 @@ import {
   TurnId,
 } from "@cafecode/contracts";
 import { CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT } from "@cafecode/shared/codexCompaction";
-import { createModelSelection } from "@cafecode/shared/model";
+import { createModelCapabilities, createModelSelection } from "@cafecode/shared/model";
+import { withCodexDelegationRequest } from "../CodexDelegation.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
@@ -258,13 +259,56 @@ const providerSessionDirectoryTestLayer = Layer.succeed(ProviderSessionDirectory
 });
 
 const validationRuntimeFactory = makeRuntimeFactory();
+const testFastModelCatalog = Effect.succeed({
+  modelCatalogSource: "native",
+  models: ["gpt-6-astra", "gpt-5.3-codex"].map((slug) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: createModelCapabilities({
+      optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
+    }),
+  })),
+} as const);
+it.effect("reads custom guidance into the Codex session without changing user input", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    fs.writeFileSync(config.systemPromptPath, "  Follow project rules.  ", "utf8");
+    const runtimeFactory = makeRuntimeFactory();
+    const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
+      makeRuntime: runtimeFactory.factory,
+    });
+    yield* adapter.startSession({
+      provider: ProviderDriverKind.make("codex"),
+      threadId: asThreadId("native-custom"),
+      runtimeMode: "approval-required",
+    });
+    assert.equal(runtimeFactory.lastRuntime?.options.customInstructions, "Follow project rules.");
+    yield* adapter.sendTurn({
+      threadId: asThreadId("native-custom"),
+      input: "Implement the feature.",
+    });
+    assert.equal(
+      runtimeFactory.lastRuntime?.sendTurnImpl.mock.calls[0]?.[0].input,
+      "Implement the feature.",
+    );
+  }).pipe(
+    Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "club-native-custom-" })),
+    Effect.provide(providerSessionDirectoryTestLayer),
+    Effect.provide(ServerSettingsService.layerTest()),
+    Effect.provide(NodeServices.layer),
+  ),
+);
 const validationLayer = it.layer(
   Layer.effect(
     CodexAdapter,
     Effect.gen(function* () {
-      const codexConfig = decodeCodexSettings({});
+      // Paid routes are opt-in per instance; these tests exercise the Fast /
+      // Ultra Fast tier plumbing, so the policy is explicitly allowed here.
+      const codexConfig = decodeCodexSettings({ allowPaidUsage: true });
       return yield* makeCodexAdapter(codexConfig, {
         makeRuntime: validationRuntimeFactory.factory,
+        loadNativeModelCatalog: testFastModelCatalog,
       });
     }),
   ).pipe(
@@ -299,6 +343,39 @@ validationLayer("CodexAdapterLive validation", (it) => {
       assert.equal(validationRuntimeFactory.factory.mock.calls.length, 0);
     }),
   );
+  it.effect("defaults new Codex sessions and subsequent turns to explicit standard speed", () =>
+    Effect.gen(function* () {
+      validationRuntimeFactory.factory.mockClear();
+      const adapter = yield* CodexAdapter;
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("default-fast-off"),
+        runtimeMode: "full-access",
+      });
+      assert.equal(validationRuntimeFactory.factory.mock.calls[0]?.[0].serviceTier, "default");
+      const runtime = validationRuntimeFactory.lastRuntime;
+      assert.ok(runtime);
+      for (const fastMode of [true, undefined, false]) {
+        yield* Effect.ignore(
+          adapter.sendTurn({
+            threadId: asThreadId("default-fast-off"),
+            input: "hello",
+            modelSelection: createModelSelection(
+              ProviderInstanceId.make("codex"),
+              "gpt-6-astra",
+              fastMode === undefined ? [] : [{ id: "fastMode", value: fastMode }],
+            ),
+            attachments: [],
+          }),
+        );
+        assert.equal(
+          runtime.sendTurnImpl.mock.lastCall?.[0].serviceTier,
+          fastMode === true ? "priority" : "default",
+        );
+      }
+    }),
+  );
+
   it.effect("maps Codex model options and thread-bound agent limits before session start", () =>
     Effect.gen(function* () {
       validationRuntimeFactory.factory.mockClear();
@@ -338,9 +415,11 @@ validationLayer("CodexAdapterLive validation", (it) => {
         cwd: process.cwd(),
         model: "gpt-5.3-codex",
         ossMode: false,
+        modelProvider: "openai",
         providerInstanceId: ProviderInstanceId.make("codex"),
         serviceTier: "priority",
         threadId: asThreadId("thread-1"),
+        effort: "high",
         runtimeMode: "full-access",
         autoCompactTokenLimit: CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
         ultraCaching: false,
@@ -354,9 +433,41 @@ const sessionErrorLayer = it.layer(
   Layer.effect(
     CodexAdapter,
     Effect.gen(function* () {
-      const codexConfig = decodeCodexSettings({});
+      const codexConfig = decodeCodexSettings({ allowPaidUsage: true });
       return yield* makeCodexAdapter(codexConfig, {
         makeRuntime: sessionRuntimeFactory.factory,
+        getModelCatalog: Effect.succeed({
+          modelCatalogSource: "native",
+          models: [
+            {
+              slug: "gpt-6-astra",
+              name: "Astra",
+              isCustom: false,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [
+                  {
+                    id: "serviceTier",
+                    type: "select",
+                    label: "Speed",
+                    options: [
+                      { id: "default", label: "Standard" },
+                      { id: "priority", label: "Fast" },
+                      { id: "ultrafast", label: "Ultra Fast" },
+                    ],
+                  },
+                ],
+              }),
+            },
+            {
+              slug: "gpt-5.3-codex",
+              name: "GPT-5.3 Codex",
+              isCustom: false,
+              capabilities: createModelCapabilities({
+                optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
+              }),
+            },
+          ],
+        }),
       });
     }),
   ).pipe(
@@ -368,6 +479,232 @@ const sessionErrorLayer = it.layer(
 );
 
 sessionErrorLayer("CodexAdapterLive session errors", (it) => {
+  it.effect("uses the cold default when the native status catalog cannot be revalidated", () =>
+    Effect.gen(function* () {
+      const runtimeFactory = makeRuntimeFactory();
+      const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
+        makeRuntime: runtimeFactory.factory,
+        getModelCatalog: Effect.succeed({
+          modelCatalogSource: "native",
+          models: [{ slug: "gpt-6.3-astra", name: "Astra", isCustom: false, capabilities: null }],
+        }),
+        loadNativeModelCatalog: Effect.succeed(undefined),
+      });
+      yield* adapter.startSession({
+        threadId: asThreadId("unverified-native-default"),
+        runtimeMode: "approval-required",
+      });
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].model, "gpt-6-astra");
+    }),
+  );
+  it.effect.each([
+    { modelProvider: "openai", slug: "gpt-6.3-astra", fastTier: "priority" },
+    { modelProvider: "amazon-bedrock", slug: "openai.gpt-6.3-astra", fastTier: "default" },
+    {
+      modelProvider: "amazon-bedrock-runtime",
+      slug: "global.openai.gpt-6.3-astra",
+      fastTier: "default",
+    },
+  ] as const)(
+    "uses the native $modelProvider default and checks paid tiers against its catalog",
+    ({ modelProvider, slug, fastTier }) => {
+      const runtimeFactory = makeRuntimeFactory();
+      const layer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({ modelProvider, allowPaidUsage: true }), {
+          makeRuntime: runtimeFactory.factory,
+          getModelCatalog: Effect.succeed({
+            modelCatalogSource: "native",
+            models: [
+              {
+                slug,
+                name: "Astra",
+                isCustom: false,
+                capabilities: createModelCapabilities({
+                  optionDescriptors:
+                    modelProvider === "openai"
+                      ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
+                      : [],
+                }),
+              },
+            ],
+          }),
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const owner = ProviderInstanceId.make("codex");
+        const threadId = asThreadId("native-model-default");
+        yield* adapter.startSession({ threadId, runtimeMode: "approval-required" });
+        const start = runtimeFactory.factory.mock.lastCall?.[0];
+        assert.equal(start?.model, slug);
+        assert.equal(start?.modelContextWindow, 200_000);
+        assert.equal(start?.serviceTier, "default");
+
+        const staleUltraFast = createModelSelection(owner, slug, [
+          { id: "serviceTier", value: "ultrafast" },
+          { id: "fastMode", value: true },
+        ]);
+        yield* adapter.startSession({
+          threadId,
+          runtimeMode: "approval-required",
+          modelSelection: staleUltraFast,
+        });
+        assert.equal(runtimeFactory.factory.mock.lastCall?.[0].serviceTier, "default");
+        const runtime = runtimeFactory.lastRuntime;
+        yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: staleUltraFast });
+        assert.equal(runtime?.sendTurnImpl.mock.lastCall?.[0].serviceTier, "default");
+        yield* adapter.sendTurn({
+          threadId,
+          input: "hello",
+          modelSelection: createModelSelection(owner, slug, [{ id: "fastMode", value: true }]),
+        });
+        assert.equal(runtime?.sendTurnImpl.mock.lastCall?.[0].serviceTier, fastTier);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+  it.effect(
+    "sends explicit speed tiers at startup and on turns without leaking across instances",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const instanceId = ProviderInstanceId.make("codex");
+        const selection = (tier: string, owner = instanceId) =>
+          createModelSelection(owner, "gpt-6-astra", [
+            { id: "serviceTier", value: tier },
+            { id: "fastMode", value: true },
+          ]);
+        const threadId = asThreadId("speed-tiers");
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          modelSelection: selection("ultrafast"),
+          runtimeMode: "full-access",
+        });
+        assert.equal(sessionRuntimeFactory.factory.mock.calls.at(-1)?.[0].serviceTier, "ultrafast");
+        const runtime = sessionRuntimeFactory.lastRuntime;
+        assert.ok(runtime);
+        for (const [modelSelection, tier] of [
+          [selection("ultrafast"), "ultrafast"],
+          [selection("priority"), "priority"],
+          [selection("default"), "default"],
+          [selection("unsupported"), "default"],
+          [undefined, "default"],
+          [selection("ultrafast", ProviderInstanceId.make("other")), "default"],
+        ] as const) {
+          yield* adapter.sendTurn({
+            threadId,
+            input: "hello",
+            ...(modelSelection ? { modelSelection } : {}),
+          });
+          assert.equal(runtime.sendTurnImpl.mock.calls.at(-1)?.[0].serviceTier, tier);
+        }
+      }),
+  );
+  it.effect(
+    "forces the standard service tier at startup and on turns while paid usage is off",
+    () => {
+      const blockedRuntimeFactory = makeRuntimeFactory();
+      const blockedLayer = Layer.effect(
+        CodexAdapter,
+        Effect.gen(function* () {
+          // Default provider settings: `allowPaidUsage` is off.
+          const codexConfig = decodeCodexSettings({});
+          assert.equal(codexConfig.allowPaidUsage, false);
+          return yield* makeCodexAdapter(codexConfig, {
+            makeRuntime: blockedRuntimeFactory.factory,
+          });
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const instanceId = ProviderInstanceId.make("codex");
+        const threadId = asThreadId("paid-usage-blocked");
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          modelSelection: createModelSelection(instanceId, "gpt-6-astra", [
+            { id: "serviceTier", value: "ultrafast" },
+          ]),
+          runtimeMode: "full-access",
+        });
+        assert.equal(blockedRuntimeFactory.factory.mock.calls.at(-1)?.[0].serviceTier, "default");
+        const runtime = blockedRuntimeFactory.lastRuntime;
+        assert.ok(runtime);
+        for (const options of [
+          [{ id: "serviceTier", value: "ultrafast" }],
+          [{ id: "serviceTier", value: "priority" }],
+          [{ id: "fastMode", value: true }],
+          [{ id: "serviceTier", value: "default" }],
+        ] as const) {
+          yield* adapter.sendTurn({
+            threadId,
+            input: "hello",
+            modelSelection: createModelSelection(instanceId, "gpt-6-astra", [...options]),
+          });
+          assert.equal(runtime.sendTurnImpl.mock.calls.at(-1)?.[0].serviceTier, "default");
+        }
+      }).pipe(Effect.provide(blockedLayer));
+    },
+  );
+  it.effect(
+    "defaults effort to high and preserves explicit effort on resumed sessions and turns",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        for (const selected of [
+          undefined,
+          "default",
+          "cliDefault",
+          "cli-default",
+          "low",
+          "xhigh",
+          "persistent",
+        ] as const) {
+          const expected =
+            selected === "low" || selected === "xhigh" || selected === "persistent"
+              ? selected
+              : "high";
+          const threadId = asThreadId(`effort-${selected ?? "unset"}`);
+          const modelSelection = createModelSelection(
+            ProviderInstanceId.make("codex"),
+            "gpt-6.3-astra",
+            selected ? [{ id: "reasoningEffort", value: selected }] : [],
+          );
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("codex"),
+            threadId,
+            modelSelection,
+            resumeCursor: { threadId: "native-existing-thread" },
+            runtimeMode: "full-access",
+          });
+          assert.equal(sessionRuntimeFactory.factory.mock.calls.at(-1)?.[0].effort, expected);
+          assert.equal(
+            sessionRuntimeFactory.factory.mock.calls.at(-1)?.[0].modelContextWindow,
+            200_000,
+          );
+          assert.equal(
+            sessionRuntimeFactory.factory.mock.calls.at(-1)?.[0].autoCompactTokenLimit,
+            180_000,
+          );
+          const runtime = sessionRuntimeFactory.lastRuntime;
+          assert.ok(runtime);
+          yield* adapter.sendTurn({ threadId, input: "hello", modelSelection });
+          assert.equal(runtime.sendTurnImpl.mock.calls.at(-1)?.[0].effort, expected);
+          assert.equal(runtime.sendTurnImpl.mock.calls.at(-1)?.[0].serviceTier, "default");
+        }
+      }),
+  );
   it.effect("returns a typed refusal when an older runtime lacks attachment support", () =>
     Effect.gen(function* () {
       const adapter = yield* CodexAdapter;
@@ -431,7 +768,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       );
 
       assert.deepStrictEqual(runtime.sendTurnImpl.mock.calls[0]?.[0], {
-        input: "hello",
+        input: withCodexDelegationRequest("hello", true, 16),
         model: "gpt-5.3-codex",
         effort: "high",
         serviceTier: "priority",
@@ -469,16 +806,45 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
     }),
   );
 
+  it.effect("sends the exact thread's delegation choice and worker ceiling", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("delegation-choice"),
+        runtimeMode: "approval-required",
+        codexSubagentThreadLimit: 64,
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime;
+      assert.ok(runtime);
+      for (const enabled of [true, false]) {
+        yield* adapter.sendTurn({
+          threadId: asThreadId("delegation-choice"),
+          input: "Review this project.",
+          modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-6.1-sol", [
+            { id: "codexSubagentThreadLimit", value: "64" },
+            { id: "codexAutoDelegate", value: enabled },
+          ]),
+        });
+        assert.equal(
+          runtime.sendTurnImpl.mock.calls.at(-1)?.[0].input,
+          withCodexDelegationRequest("Review this project.", enabled, 64),
+        );
+      }
+    }),
+  );
+
   it.effect("maps codex model options for the adapter's bound custom instance id", () => {
     const customInstanceId = ProviderInstanceId.make("codex_personal");
     const customRuntimeFactory = makeRuntimeFactory();
     const customLayer = Layer.effect(
       CodexAdapter,
       Effect.gen(function* () {
-        const codexConfig = decodeCodexSettings({});
+        const codexConfig = decodeCodexSettings({ allowPaidUsage: true });
         return yield* makeCodexAdapter(codexConfig, {
           instanceId: customInstanceId,
           makeRuntime: customRuntimeFactory.factory,
+          loadNativeModelCatalog: testFastModelCatalog,
         });
       }),
     ).pipe(
@@ -516,7 +882,7 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       );
 
       assert.deepStrictEqual(runtime.sendTurnImpl.mock.calls[0]?.[0], {
-        input: "hello",
+        input: withCodexDelegationRequest("hello", true, 16),
         model: "gpt-5.3-codex",
         effort: "high",
         serviceTier: "priority",
@@ -635,6 +1001,51 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       assert.equal(runtime.options.ultraCaching, true);
     }).pipe(Effect.provide(localLayer));
   });
+
+  it.effect.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+    "routes %s through its native runtime and drops unsupported Persistent effort",
+    (modelProvider) => {
+      const localRuntimeFactory = makeRuntimeFactory();
+      const localLayer = Layer.effect(
+        CodexAdapter,
+        makeCodexAdapter(decodeCodexSettings({ modelProvider }), {
+          makeRuntime: localRuntimeFactory.factory,
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(providerSessionDirectoryTestLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      return Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("native-cloud-thread");
+        const modelSelection = createModelSelection(
+          ProviderInstanceId.make("codex"),
+          modelProvider === "gcp" ? "gpt-6.3-astra" : "global.openai.gpt-6.3-astra",
+          [{ id: "reasoningEffort", value: "persistent" }],
+        );
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          modelSelection,
+          runtimeMode: "approval-required",
+        });
+        const input = localRuntimeFactory.factory.mock.calls[0]?.[0];
+        assert.equal(input?.modelProvider, modelProvider);
+        assert.equal(input?.transportPolicy, undefined);
+        assert.equal(input?.runtimeMode, "approval-required");
+        assert.equal(input?.model, modelSelection.model);
+        assert.equal(input?.effort, "high");
+        assert.equal(input?.modelContextWindow, 200_000);
+        yield* adapter.sendTurn({ threadId, input: "hello", modelSelection });
+        assert.equal(
+          localRuntimeFactory.lastRuntime?.sendTurnImpl.mock.lastCall?.[0].effort,
+          "high",
+        );
+      }).pipe(Effect.provide(localLayer));
+    },
+  );
 
   it.effect("propagates Codex OSS mode into runtime launch options", () => {
     const localRuntimeFactory = makeRuntimeFactory();
@@ -1575,6 +1986,105 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
+  for (const isChild of [false, true]) {
+    it.effect(`preserves safety findings without transport retries (child=${isChild})`, () =>
+      Effect.gen(function* () {
+        const { adapter, runtime } = yield* startLifecycleRuntime();
+        const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+        yield* runtime.emit({
+          id: asEventId("evt-safety-block"),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          turnId: asTurnId("turn-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: isChild ? "codex.subagent/error" : "error",
+          payload: {
+            threadId: "provider-thread-1",
+            turnId: "turn-1",
+            error: {
+              message: "Blocked by provider safety systems.",
+              codexErrorInfo: "misalignmentPolicyViolation",
+              additionalDetails: null,
+              misalignment: {
+                detailedExplanation: "A private document may have been sent to another service.",
+                steer: { message: "Do not execute this fixture instruction." },
+                reviewTarget: "opaque-review-token",
+              },
+            },
+            willRetry: true,
+          },
+        } satisfies ProviderEvent);
+        const first = yield* Fiber.join(firstEventFiber);
+        assert.equal(first._tag, "Some");
+        if (first._tag !== "Some") return;
+        assert.equal(first.value.type, isChild ? "runtime.warning" : "runtime.error");
+        if (first.value.type !== "runtime.warning" && first.value.type !== "runtime.error") return;
+        assert.match(first.value.payload.message, /Review this thread's safety finding/);
+        assert.doesNotMatch(first.value.payload.message, /A private document may have been sent/);
+        assert.doesNotMatch(
+          JSON.stringify(first.value.payload),
+          /fixture instruction|opaque-review-token/,
+        );
+        assert.match(
+          JSON.stringify(first.value.payload.detail),
+          /A private document may have been sent/,
+        );
+        assert.equal((first.value.payload.detail as { willRetry: boolean }).willRetry, false);
+      }),
+    );
+  }
+
+  it.effect("retains safety findings when only turn completion supplies the error", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
+      yield* runtime.emit({
+        id: asEventId("evt-completed-safety-block"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-1"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "turn/completed",
+        payload: {
+          threadId: "provider-thread-1",
+          turn: {
+            id: "turn-1",
+            items: [],
+            itemsView: "notLoaded",
+            status: "failed",
+            error: {
+              message: "Blocked by provider safety systems.",
+              codexErrorInfo: "misalignmentPolicyViolation",
+              additionalDetails: null,
+              misalignment: {
+                detailedExplanation: "A private document may have been sent to another service.",
+              },
+            },
+            startedAt: 1_781_212_032,
+            completedAt: 1_781_212_040,
+            durationMs: 7_502,
+          },
+        },
+      } satisfies ProviderEvent);
+      const first = yield* Fiber.join(firstEventFiber);
+      assert.equal(first._tag, "Some");
+      if (first._tag !== "Some" || first.value.type !== "turn.completed")
+        assert.fail("Expected turn completion");
+      assert.equal(first.value.payload.state, "failed");
+      assert.match(first.value.payload.errorMessage ?? "", /Review this thread's safety finding/);
+      assert.doesNotMatch(
+        first.value.payload.errorMessage ?? "",
+        /A private document may have been sent/,
+      );
+      assert.match(
+        JSON.stringify(first.value.raw?.payload),
+        /A private document may have been sent/,
+      );
+    }),
+  );
+
   it.effect("maps terminal Codex subagent errors to work-log warnings", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
@@ -2401,7 +2911,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
               reasoningOutputTokens: 0,
               totalTokens: 126,
             },
-            modelContextWindow: 258_400,
+            modelContextWindow: 190_000,
           },
         },
       } satisfies ProviderEvent);
@@ -2421,7 +2931,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         totalProcessedTokens: 11_839,
         totalOutputTokens: 6,
         totalCachedInputTokens: 3_456,
-        maxTokens: 258_400,
+        maxTokens: 190_000,
         inputTokens: 120,
         cachedInputTokens: 0,
         cacheWriteInputTokens: 12,
@@ -2435,7 +2945,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
         lastOutputTokens: 6,
         lastReasoningOutputTokens: 0,
         compactsAutomatically: true,
-        autoCompactTokenLimit: 200_000,
+        autoCompactTokenLimit: 180_000,
       });
     }),
   );
@@ -2545,6 +3055,20 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
 
       const ignoredEvents = [
         {
+          id: asEventId("evt-codex-gateway-login"),
+          kind: "notification" as const,
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "account/gatewayOAuth/changed",
+          payload: {
+            providerId: "private-gateway-account",
+            status: "inProgress",
+            authUrl: "https://example.invalid/login?secret=private-token",
+            error: "private-gateway-error",
+          },
+        },
+        {
           id: asEventId("evt-codex-model-safety-buffering"),
           kind: "notification" as const,
           provider: ProviderDriverKind.make("codex"),
@@ -2574,6 +3098,18 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
             threadId: "thread-1",
             turnId: "turn-1",
             metadata: { moderation: "provider-private" },
+          },
+        },
+        {
+          id: asEventId("evt-codex-thread-section-changed"),
+          kind: "notification" as const,
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "thread/section/changed",
+          payload: {
+            threadId: "provider-thread-1",
+            sectionId: "provider-section-1",
           },
         },
         ...[
@@ -3134,6 +3670,20 @@ it.effect("flushes managed native logs when the adapter layer shuts down", () =>
 
       const firstEventFiber = yield* Stream.runHead(adapter.streamEvents).pipe(Effect.forkChild);
       yield* runtime.emit({
+        id: asEventId("evt-native-log-gateway-login"),
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-logger"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        method: "account/gatewayOAuth/changed",
+        payload: {
+          providerId: "native-log-secret-gateway-account",
+          status: "inProgress",
+          authUrl: "https://example.invalid/login?secret=native-log-secret-token",
+          error: "native-log-secret-gateway-error",
+        },
+      } satisfies ProviderEvent);
+      yield* runtime.emit({
         id: asEventId("evt-native-log"),
         kind: "notification",
         provider: ProviderDriverKind.make("codex"),
@@ -3177,6 +3727,7 @@ it.effect("flushes managed native logs when the adapter layer shuts down", () =>
       assert.equal(fs.existsSync(threadLogPath), true);
       const contents = fs.readFileSync(threadLogPath, "utf8");
       assert.match(contents, /NTIVE: .*"model":"gpt-5\.4"/);
+      assert.doesNotMatch(contents, /account\/gatewayOAuth\/changed/);
       assert.doesNotMatch(contents, /native-log-secret/);
     } finally {
       if (!scopeClosed) {

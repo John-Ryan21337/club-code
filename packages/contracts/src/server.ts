@@ -94,6 +94,8 @@ export const ServerProviderAccountRateLimitWindow = Schema.Struct({
   // a usage figure. A window with only `resetsAt` is valid — consumers render
   // the reset and surface usage as "unknown" rather than fabricating a percentage.
   usedPercent: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  // For display. Exhaustion and pacing use usedPercent.
+  usedPercentPrecise: Schema.optionalKey(Percent),
   windowDurationMins: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   resetsAt: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   checkedAt: Schema.optionalKey(IsoDateTime),
@@ -208,6 +210,17 @@ export type ServerProviderRateLimitResetCreditOutcome =
   typeof ServerProviderRateLimitResetCreditOutcome.Type;
 
 export const ServerProviderAccountRateLimits = Schema.Struct({
+  // Ultra verification is inferred only from a complete provider usage response.
+  // Its timestamp stays separate from incremental rate-limit events.
+  claudeAccount: Schema.optionalKey(
+    Schema.Struct({
+      plan: Schema.Literals(["pro", "max", "ultra", "team", "enterprise"]),
+      verification: Schema.Literals(["verified", "pending", "unknown"]),
+      fiveHourLimit: Schema.Literals(["removed", "applies", "unknown"]),
+      checkedAt: IsoDateTime,
+    }),
+  ),
+
   rateLimits: ServerProviderAccountRateLimitSnapshot,
   rateLimitsByLimitId: Schema.optionalKey(
     Schema.NullOr(Schema.Record(TrimmedNonEmptyString, ServerProviderAccountRateLimitSnapshot)),
@@ -316,6 +329,19 @@ export const ServerProviderRuntimeCapabilities = Schema.Struct({
   ),
 });
 export type ServerProviderRuntimeCapabilities = typeof ServerProviderRuntimeCapabilities.Type;
+
+/**
+ * Club-side policy deciding whether a provider instance may request paid
+ * routes: Codex Fast (`priority`) / Ultra Fast (`ultrafast`) service tiers and
+ * Claude Fast mode. It projects the operator's per-instance `allowPaidUsage`
+ * provider setting so renderers can hide paid speed controls and explain the
+ * block. It is not account billing state: provider-reported credit and
+ * extra-usage status lives in `accountRateLimits.paidUsage`, and Club Code can
+ * never change that account-level setting. Absence means a pre-policy server;
+ * renderers treat it as `allowed` for backward compatibility.
+ */
+export const ServerProviderPaidUsagePolicy = Schema.Literals(["allowed", "blocked"]);
+export type ServerProviderPaidUsagePolicy = typeof ServerProviderPaidUsagePolicy.Type;
 
 export const ServerProviderContinuation = Schema.Struct({
   groupKey: TrimmedNonEmptyString,
@@ -455,12 +481,14 @@ export const ServerProvider = Schema.Struct({
   // Surfaces in the UI alongside the missing-driver affordance.
   unavailableReason: Schema.optional(TrimmedNonEmptyString),
   models: Schema.Array(ServerProviderModel),
+  modelCatalogSource: Schema.optionalKey(Schema.Literal("native")),
   slashCommands: Schema.Array(ServerProviderSlashCommand).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   skills: Schema.Array(ServerProviderSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   accountRateLimits: Schema.optionalKey(ServerProviderAccountRateLimits),
   runtimeCapabilities: Schema.optionalKey(ServerProviderRuntimeCapabilities),
+  paidUsagePolicy: Schema.optionalKey(ServerProviderPaidUsagePolicy),
   probeDiagnostics: Schema.optionalKey(ServerProviderProbeDiagnostics),
   probePhases: Schema.optionalKey(ServerProviderProbePhaseDiagnosticsList),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),

@@ -1117,6 +1117,74 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return enqueuedEvent;
     }
 
+    case "thread.manual-follow-up.defer": {
+      const targetThread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const message = targetThread.messages.find((entry) => entry.id === command.messageId);
+      if (targetThread.deletedAt !== null || message?.role !== "user") {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          "The original user message is unavailable for the follow-up queue.",
+        );
+      }
+      if (
+        targetThread.manualFollowUps.length >= MANUAL_FOLLOW_UP_MAX_ITEMS ||
+        targetThread.manualFollowUps.some(
+          (item) =>
+            item.id === command.followUpId ||
+            (item.status === "reserving" ? item.messageId : item.message.messageId) === message.id,
+        )
+      ) {
+        return yield* rejectManualFollowUpCommand(
+          command,
+          "The follow-up queue is full or already contains this message.",
+        );
+      }
+      const eventBase = {
+        aggregateKind: "thread" as const,
+        aggregateId: command.threadId,
+        occurredAt: command.createdAt,
+        commandId: command.commandId,
+      };
+      const enqueuedEvent: PlannedOrchestrationEvent = {
+        ...withEventBase(eventBase),
+        type: "thread.manual-follow-up-enqueued",
+        payload: {
+          threadId: command.threadId,
+          item: {
+            id: command.followUpId,
+            message: {
+              messageId: message.id,
+              role: "user",
+              text: message.text,
+              attachments: message.attachments ?? [],
+            },
+            dispatch: command.dispatch,
+            status: "queued",
+            enqueuedAt: message.createdAt,
+            activatedAt: null,
+            activationCommandId: null,
+          },
+        },
+      };
+      return [
+        enqueuedEvent,
+        {
+          ...withEventBase(eventBase),
+          causationEventId: enqueuedEvent.eventId,
+          type: "thread.manual-follow-up-count-changed",
+          payload: {
+            threadId: command.threadId,
+            count: targetThread.manualFollowUps.length + 1,
+            updatedAt: command.createdAt,
+          },
+        },
+      ];
+    }
+
     case "thread.manual-follow-up.cancel": {
       const targetThread = yield* requireThread({
         readModel,
@@ -1486,9 +1554,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           `Thread '${command.threadId}' has queued manual follow-ups. Activate the FIFO head instead of bypassing operator intent.`,
         );
       }
+      let priorActiveTurnId: NonNullable<OrchestrationThread["latestTurn"]>["turnId"] | undefined;
       if (threadHasUnsettledTurnStart(targetThread)) {
         const activeTurnId = activeTurnIdForSteer(targetThread);
-        if (activeTurnId !== null) {
+        if (activeTurnId !== null && targetThread.session?.providerName === "claudeAgent") {
+          // Keep the requested modes so the Claude runtime can verify whether
+          // this send can safely steer the existing turn.
+          priorActiveTurnId = activeTurnId;
+        } else if (activeTurnId !== null) {
           const userMessageEvent: Omit<OrchestrationEvent, "sequence"> = {
             ...withEventBase({
               aggregateKind: "thread",
@@ -1528,11 +1601,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             },
           };
           return [userMessageEvent, turnSteerRequestedEvent];
+        } else {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: `Thread '${command.threadId}' already has a turn starting or running. Queue a follow-up or steer the active turn instead of starting another turn.`,
+          });
         }
-        return yield* new OrchestrationCommandInvariantError({
-          commandType: command.type,
-          detail: `Thread '${command.threadId}' already has a turn starting or running. Queue a follow-up or steer the active turn instead of starting another turn.`,
-        });
       }
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan
@@ -1596,6 +1670,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.titleSeed !== undefined ? { titleSeed: command.titleSeed } : {}),
           runtimeMode: targetThread.runtimeMode,
           interactionMode: targetThread.interactionMode,
+          ...(priorActiveTurnId !== undefined ? { priorActiveTurnId } : {}),
           ...(sourceProposedPlan !== undefined ? { sourceProposedPlan } : {}),
           ...(command.dispatchSource !== undefined
             ? { dispatchSource: command.dispatchSource }

@@ -1998,6 +1998,105 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   });
 
   if (chatViewBrowserPart === "composer") {
+    it("sends selected-agent research instructions and resets the real composer", async () => {
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "research-agent" as MessageId,
+          targetText: "Existing discussion",
+        }),
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+            : undefined,
+      });
+      try {
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, "Compare public battery research");
+        await waitForLayout();
+        await page.getByRole("button", { name: "Deep research", exact: true }).click();
+        await page.getByRole("button", { name: "Use selected agent", exact: true }).click();
+        (await waitForSendButton()).click();
+        await vi.waitFor(() => {
+          const command = wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          );
+          expect(JSON.stringify(command)).toContain("Compare public battery research");
+          expect(JSON.stringify(command)).toContain("wait for my answers");
+        });
+        await expect
+          .element(page.getByRole("button", { name: "Deep research", exact: true }))
+          .toHaveAttribute("aria-pressed", "false");
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("submits API research into scope review and resets the real composer without starting an agent", async () => {
+      const actions: Array<{ action: string }> = [];
+      worker.use(
+        http.post("*/api/research", async ({ request }) => {
+          const body = (await request.json()) as {
+            action: string;
+            id: string;
+            scope: string;
+            prompt: string;
+          };
+          actions.push(body);
+          return HttpResponse.json({
+            configured: true,
+            jobs:
+              body.action === "prepare"
+                ? [
+                    {
+                      id: body.id,
+                      scope: body.scope,
+                      prompt: body.prompt,
+                      createdAt: new Date().toISOString(),
+                      status: "draft",
+                    },
+                  ]
+                : [],
+          });
+        }),
+      );
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "research-topic" as MessageId,
+          targetText: "Existing discussion",
+        }),
+      });
+      try {
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, "Compare public battery research");
+        await waitForLayout();
+        await page.getByRole("button", { name: "Deep research", exact: true }).click();
+        await page.getByRole("button", { name: "Use OpenAI API", exact: true }).click();
+        (await waitForSendButton()).click();
+        await expect
+          .element(page.getByRole("dialog", { name: "OpenAI API research" }))
+          .toBeVisible();
+        await vi.waitFor(() => expect(composerDraftFor(THREAD_KEY)?.prompt ?? "").toBe(""));
+        expect(actions.some((action) => action.action === "prepare")).toBe(true);
+        expect(actions.some((action) => action.action === "start")).toBe(false);
+        expect(
+          wsRequests.some(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          ),
+        ).toBe(false);
+        await page.getByRole("button", { name: "Close", exact: true }).click();
+        await expect
+          .element(page.getByRole("button", { name: "Deep research", exact: true }))
+          .toHaveAttribute("aria-pressed", "false");
+      } finally {
+        await mounted.cleanup();
+        worker.resetHandlers();
+      }
+    });
+
     it("renders locked single-environment mobile run context as a static workspace label", async () => {
       const mounted = await mountChatView({
         viewport: COMPACT_FOOTER_VIEWPORT,
@@ -7827,6 +7926,93 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   }
 
   if (chatViewBrowserPart === "layout") {
+    it("shows Claude resume closures with an active turn across thread snapshot refresh", async () => {
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-claude-resume" as MessageId,
+        targetText: "Resume this conversation",
+        provider: "claudeAgent",
+      });
+      const baseThread = snapshot.threads[0]!;
+      const turnId = "turn-claude-resume-active" as TurnId;
+      const activeWork = {
+        id: EventId.make("claude-resume-active-work"),
+        kind: "tool.completed",
+        summary: "Read workspace",
+        tone: "tool" as const,
+        payload: {},
+        turnId,
+        createdAt: isoAt(132),
+      };
+      const activeThread: OrchestrationReadModel["threads"][number] = {
+        ...baseThread,
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: isoAt(130),
+          startedAt: isoAt(131),
+          completedAt: null,
+          assistantMessageId: null,
+        },
+        session: { ...baseThread.session!, status: "running", activeTurnId: turnId },
+        messages: baseThread.messages.slice(-2),
+        activities: [activeWork],
+      };
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: { ...snapshot, threads: [activeThread] },
+      });
+      const closure = {
+        id: EventId.make("claude-resume-closure"),
+        kind: "task.completed",
+        summary: "Task closed during session resume",
+        tone: "info" as const,
+        payload: { reason: "unfinished_at_resume", status: "stopped", detail: "Prior agent" },
+        turnId: null,
+        createdAt: isoAt(133),
+      };
+      const closureLabel = page.getByText(closure.summary, { exact: true });
+
+      try {
+        await expect.element(page.getByText(activeWork.summary, { exact: true })).toBeVisible();
+        await expect.element(closureLabel).not.toBeInTheDocument();
+
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: 2,
+            eventId: EventId.make("claude-resume-closure-event"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: closure.createdAt,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD_ID, activity: closure },
+          },
+        });
+        await expect.element(closureLabel).toBeVisible();
+        expect(document.querySelector(`[data-timeline-row-id="${closure.id}"]`)).toBeTruthy();
+
+        const refreshedClosure = {
+          ...closure,
+          payload: { ...closure.payload, detail: "Refreshed prior agent" },
+        };
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "snapshot",
+          snapshot: {
+            snapshotSequence: 3,
+            thread: { ...activeThread, activities: [activeWork, refreshedClosure] },
+          },
+        });
+        await expect.element(page.getByText(/Refreshed prior agent/)).toBeVisible();
+        await expect.element(closureLabel).toHaveLength(1);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
     it("bounds the ambient legibility scrim to the prompt width", async () => {
       const mounted = await mountChatView({
         viewport: DEFAULT_VIEWPORT,
