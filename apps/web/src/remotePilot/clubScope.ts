@@ -55,7 +55,9 @@ export function bindClubPilotScope(environmentId: EnvironmentId, threadId?: Thre
     if (threadId === undefined) return undefined;
     const environment = selectEnvironmentState(useStore.getState(), environmentId);
     const thread = environment.sidebarThreadSummaryById[threadId];
-    if (thread?.archivedAt !== null) return undefined;
+    if (thread?.archivedAt !== null || !Object.hasOwn(environment.projectById, thread.projectId)) {
+      return undefined;
+    }
     const privacy = useUiStateStore.getState();
     const project = environment.projectById[thread.projectId];
     return isPilotProjectShareable(

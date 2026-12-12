@@ -52,13 +52,15 @@ vi.mock("../../remotePilot/relay", async (importOriginal) => ({
   createRemotePilotOffer: mock.createOffer,
 }));
 
-it.each(["local review", "meeting privacy"] as const)(
+it.each(["local review", "meeting privacy", "project removal"] as const)(
   "pairs with explicit owner permission and keeps the conversation scoped through %s",
   async (scenario) => {
     const code = "1234-5678-90ab-cdef-1234-5678";
     const environmentId = EnvironmentId.make("remote-pilot-env");
     const threadId = ThreadId.make("remote-pilot-thread");
-    const projectId = ProjectId.make("remote-pilot-project");
+    const projectId = ProjectId.make(
+      scenario === "project removal" ? "toString" : "remote-pilot-project",
+    );
     const hiddenProjectId = ProjectId.make("private-pilot-project");
     const missingProjectId = ProjectId.make("missing-pilot-project");
     const workspaceRoot = "/workspace/demo";
@@ -243,8 +245,14 @@ it.each(["local review", "meeting privacy"] as const)(
       });
       await expect.element(page.getByText("The other device requests a Stop.")).toBeVisible();
       expect(router.state.location.pathname).toBe("/settings/connections");
-      if (scenario === "meeting privacy") {
-        privacy.setProjectMeetingPrivacyHidden(publicProjectKey, true);
+      if (scenario !== "local review") {
+        if (scenario === "meeting privacy") {
+          privacy.setProjectMeetingPrivacyHidden(publicProjectKey, true);
+        } else {
+          useStore
+            .getState()
+            .applyShellEvent({ kind: "project-removed", sequence: 2, projectId }, environmentId);
+        }
         await expect.element(page.getByRole("button", { name: "Start again" })).toBeVisible();
         await expect
           .element(page.getByRole("button", { name: "Review in conversation" }))
