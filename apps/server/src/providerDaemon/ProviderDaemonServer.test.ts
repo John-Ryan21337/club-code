@@ -177,31 +177,48 @@ describe("ProviderDaemonServer", () => {
     );
   });
 
-  it("waits for drain and rejects close for a slow daemon event response", async () => {
+  it("waits for the frame callback even when the response never emits drain", async () => {
     class FakeSlowResponse extends EventEmitter {
       writes: string[] = [];
-      write(line: string): boolean {
+      completeWrite: ((error?: Error | null) => void) | undefined;
+      write(line: string, callback: (error?: Error | null) => void): boolean {
         this.writes.push(line);
+        this.completeWrite = callback;
         return false;
       }
     }
 
-    const draining = new FakeSlowResponse();
-    const drainPromise = writeProviderDaemonStreamLine(
-      draining as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+    const response = new FakeSlowResponse();
+    const result = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
       "record\n",
     );
     let settled = false;
-    void drainPromise.then(() => {
-      settled = true;
-    });
+    const observed = result.then(
+      () => {
+        settled = true;
+        return null;
+      },
+      (error: unknown) => error,
+    );
     await Promise.resolve();
     assert.isFalse(settled);
-    draining.emit("drain");
-    await drainPromise;
-    assert.deepEqual(draining.writes, ["record\n"]);
+    try {
+      response.completeWrite?.();
+      await Promise.resolve();
+      assert.isTrue(settled);
+      assert.deepEqual(response.writes, ["record\n"]);
+      assert.equal(response.listenerCount("drain"), 0);
+      assert.equal(response.listenerCount("close"), 0);
+      assert.equal(response.listenerCount("error"), 0);
+    } finally {
+      response.emit("close");
+      await observed;
+    }
+  });
 
-    const closing = new FakeSlowResponse();
+  it("rejects a pending daemon event write when the response closes", async () => {
+    const closing = Object.assign(new EventEmitter(), { write: () => false });
     const closePromise = writeProviderDaemonStreamLine(
       closing as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
       "record\n",
@@ -213,7 +230,48 @@ describe("ProviderDaemonServer", () => {
     closing.emit("close");
     const closeError = await closeResult;
     assert.instanceOf(closeError, Error);
-    assert.match(closeError.message, /closed before drain/u);
+    assert.match(closeError.message, /closed before the write completed/u);
+    assert.equal(closing.listenerCount("close"), 0);
+    assert.equal(closing.listenerCount("error"), 0);
+  });
+
+  it.each(["callback", "error", "throw"])("cleans up a failed daemon write (%s)", async (mode) => {
+    const cause = new Error("write failed");
+    const response = Object.assign(new EventEmitter(), {
+      write: (_line: string, callback: (error?: Error | null) => void) => {
+        if (mode === "throw") throw cause;
+        if (mode === "callback") callback(cause);
+        // A native callback error can also be followed by the same error
+        // event, before control returns to the promise consumer.
+        response.emit("error", cause);
+        return false;
+      },
+    });
+    const write = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+      "record\n",
+    );
+
+    await expect(write).rejects.toBe(cause);
+    expect(response.listenerCount("close")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+  });
+
+  it("does not write a frame to a response that is already closed", async () => {
+    const response = Object.assign(new EventEmitter(), {
+      closed: true,
+      write: () => {
+        throw new Error("unexpected write");
+      },
+    });
+    const write = writeProviderDaemonStreamLine(
+      response as unknown as Parameters<typeof writeProviderDaemonStreamLine>[0],
+      "record\n",
+    );
+
+    await expect(write).rejects.toThrow("closed before the write completed");
+    expect(response.listenerCount("close")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
   });
 
   it("filters replay/live overlap before it can overflow the finite live queue", async () => {
@@ -299,15 +357,20 @@ describe("ProviderDaemonServer", () => {
     ).toEqual(Array.from({ length: 305 }, (_, index) => index + 1));
     expect(cleanupCount).toBe(1);
     expect(liveListener).toBeNull();
+    expect(request.listenerCount("aborted")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+    expect(response.listenerCount("close")).toBe(0);
   });
 
-  it("cleans up the HTTP stream when replay-boundary acquisition fails", async () => {
+  it.each(["headers", "replay boundary"])("cleans up if %s fails", async (stage) => {
     class FakeRequest extends EventEmitter {}
     class FakeResponse extends EventEmitter {
       destroyed = false;
       writableEnded = false;
       readonly destroyCauses: unknown[] = [];
-      writeHead(): void {}
+      writeHead(): void {
+        if (stage === "headers") throw new Error("header write failed");
+      }
       write(): boolean {
         return true;
       }
@@ -332,11 +395,12 @@ describe("ProviderDaemonServer", () => {
       snapshot: Effect.die("unexpected snapshot"),
       startupMaintenance: Effect.void,
     } satisfies ProviderDaemonPersistentEventJournal;
+    const request = new FakeRequest();
     const response = new FakeResponse();
     let cleanupCount = 0;
 
     await handleProviderDaemonEventStream(
-      new FakeRequest() as unknown as Parameters<typeof handleProviderDaemonEventStream>[0],
+      request as unknown as Parameters<typeof handleProviderDaemonEventStream>[0],
       response as unknown as Parameters<typeof handleProviderDaemonEventStream>[1],
       journal,
       0,
@@ -350,6 +414,9 @@ describe("ProviderDaemonServer", () => {
     expect(response.destroyed).toBe(true);
     expect(response.destroyCauses).toHaveLength(1);
     expect(response.destroyCauses[0]).toBeInstanceOf(Error);
+    expect(request.listenerCount("aborted")).toBe(0);
+    expect(response.listenerCount("error")).toBe(0);
+    expect(response.listenerCount("close")).toBe(0);
   });
 
   it("unsubscribes when the response closes during replay-boundary acquisition", async () => {
@@ -439,16 +506,18 @@ describe("ProviderDaemonServer", () => {
       readonly cursors: number[] = [];
       readonly destroyCauses: unknown[] = [];
       gated = false;
+      completeWrite: ((error?: Error | null) => void) | undefined;
       writeHead(): void {}
-      write(line: string): boolean {
+      write(line: string, callback: (error?: Error | null) => void): boolean {
         this.cursors.push((JSON.parse(line) as ProviderDaemonEventRecord).cursor);
-        // While gated, report a full socket buffer and withhold `drain` so
-        // the writer stalls exactly like a slow backend consumer.
-        return !this.gated;
+        if (!this.gated) return true;
+        this.completeWrite = callback;
+        return false;
       }
       release(): void {
         this.gated = false;
-        this.emit("drain");
+        this.completeWrite?.();
+        this.completeWrite = undefined;
       }
       end(): void {
         this.writableEnded = true;

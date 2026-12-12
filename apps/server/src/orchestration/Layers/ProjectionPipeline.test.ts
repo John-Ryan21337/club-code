@@ -2377,7 +2377,7 @@ it.layer(Layer.fresh(makeProjectionPipelinePrefixedTestLayer("t3-projection-atta
 
 it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   it.effect(
-    "passes explicit empty attachment arrays through the projection pipeline to clear attachments",
+    "preserves attachments on omitted streaming updates and clears them on explicit empty updates",
     () =>
       Effect.gen(function* () {
         const projectionPipeline = yield* OrchestrationProjectionPipeline;
@@ -2446,7 +2446,7 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           payload: {
             threadId: ThreadId.make("thread-clear-attachments"),
             messageId: MessageId.make("message-clear-attachments"),
-            role: "user",
+            role: "assistant",
             text: "Has attachments",
             attachments: [
               {
@@ -2464,7 +2464,12 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           },
         });
 
-        yield* eventStore.append({
+        const readMessage = sql<{ readonly text: string; readonly attachmentsJson: string | null }>`
+          SELECT text, attachments_json AS "attachmentsJson"
+          FROM projection_thread_messages
+          WHERE message_id = 'message-clear-attachments'
+        `;
+        const delta = {
           type: "thread.message-sent",
           eventId: EventId.make("evt-clear-attachments-4"),
           aggregateKind: "thread",
@@ -2477,27 +2482,32 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
           payload: {
             threadId: ThreadId.make("thread-clear-attachments"),
             messageId: MessageId.make("message-clear-attachments"),
-            role: "user",
-            text: "",
-            attachments: [],
+            role: "assistant",
+            text: " with more text",
             turnId: null,
-            streaming: false,
+            streaming: true,
             createdAt: now,
             updatedAt: later,
           },
-        });
-
+        } as const;
+        yield* eventStore.append(delta);
         yield* projectionPipeline.bootstrap;
 
-        const rows = yield* sql<{
-          readonly attachmentsJson: string | null;
-        }>`
-          SELECT
-            attachments_json AS "attachmentsJson"
-          FROM projection_thread_messages
-          WHERE message_id = 'message-clear-attachments'
-        `;
+        const [updated] = yield* readMessage;
+        assert.equal(updated?.text, "Has attachments with more text");
+        assert.include(updated?.attachmentsJson ?? "", "thread-clear-attachments-att-1");
+        yield* eventStore.append({
+          ...delta,
+          eventId: EventId.make("evt-clear-attachments-5"),
+          commandId: CommandId.make("cmd-clear-attachments-5"),
+          correlationId: CorrelationId.make("cmd-clear-attachments-5"),
+          payload: { ...delta.payload, text: "", attachments: [] },
+        });
+        yield* projectionPipeline.bootstrap;
+
+        const rows = yield* readMessage;
         assert.equal(rows.length, 1);
+        assert.equal(rows[0]?.text, "Has attachments with more text");
         // @effect-diagnostics-next-line preferSchemaOverJson:off
         assert.deepEqual(JSON.parse(rows[0]?.attachmentsJson ?? "null"), []);
       }),
@@ -3281,6 +3291,100 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       for (const row of stateRows) {
         assert.equal(row.lastAppliedSequence, maxSequence);
       }
+    }),
+  );
+
+  it.effect("appends streaming text in place and rolls back a failed projector cursor write", () =>
+    Effect.gen(function* () {
+      const pipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread-sql-append");
+      const messageId = MessageId.make("message-sql-append");
+      const appendDelta = (sequence: number, text: string, updatedAt: string) =>
+        eventStore.append({
+          type: "thread.message-sent",
+          eventId: EventId.make(`evt-sql-append-${sequence}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          commandId: CommandId.make(`cmd-sql-append-${sequence}`),
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          payload: {
+            threadId,
+            messageId,
+            role: "assistant",
+            text,
+            turnId: null,
+            streaming: true,
+            createdAt: updatedAt,
+            updatedAt,
+          },
+        });
+      const readMessage = sql<{
+        readonly text: string;
+        readonly isStreaming: number;
+        readonly createdAt: string;
+        readonly updatedAt: string;
+      }>`
+        SELECT text, is_streaming AS "isStreaming",
+               created_at AS "createdAt", updated_at AS "updatedAt"
+        FROM projection_thread_messages
+        WHERE thread_id = ${threadId} AND message_id = ${messageId}
+      `;
+      const firstTime = "2026-01-02T00:00:01.000Z";
+      const first = yield* appendDelta(1, "First", firstTime);
+      yield* pipeline.projectEvent(first);
+
+      // The general-purpose upsert updates created_at even when its value
+      // stays the same. Require the eligible delta to leave the column alone.
+      yield* sql`
+        CREATE TRIGGER fail_streaming_created_at_update
+        BEFORE UPDATE OF created_at ON projection_thread_messages
+        WHEN OLD.message_id = 'message-sql-append'
+        BEGIN
+          SELECT RAISE(ABORT, 'streaming delta should append in place');
+        END;
+      `;
+      const second = yield* appendDelta(2, " 🙂", "2026-01-02T00:00:00.000Z");
+      yield* pipeline.projectEvent(second);
+      assert.deepEqual(yield* readMessage, [
+        { text: "First 🙂", isStreaming: 1, createdAt: firstTime, updatedAt: firstTime },
+      ]);
+
+      yield* sql`
+        CREATE TRIGGER fail_streaming_projection_cursor
+        BEFORE UPDATE ON projection_state
+        WHEN NEW.projector = 'projection.thread-messages'
+        BEGIN
+          SELECT RAISE(ABORT, 'forced streaming cursor failure');
+        END;
+      `;
+      const thirdTime = "2026-01-02T00:00:02.000Z";
+      const third = yield* appendDelta(3, " third", thirdTime);
+      const result = yield* Effect.result(pipeline.projectEvent(third));
+      assert.equal(result._tag, "Failure");
+      assert.deepEqual(yield* readMessage, [
+        { text: "First 🙂", isStreaming: 1, createdAt: firstTime, updatedAt: firstTime },
+      ]);
+      yield* sql`DROP TRIGGER fail_streaming_projection_cursor`;
+
+      yield* pipeline.bootstrap;
+      yield* pipeline.bootstrap;
+      assert.deepEqual(yield* readMessage, [
+        { text: "First 🙂 third", isStreaming: 1, createdAt: firstTime, updatedAt: thirdTime },
+      ]);
+      yield* sql`DROP TRIGGER fail_streaming_created_at_update`;
+
+      // Persisted timestamps allow arbitrary strings, and JS and SQLite sort
+      // supplementary code points differently. Keep JS ordering on fallback.
+      yield* pipeline.projectEvent(yield* appendDelta(4, "", "\u{10000}"));
+      yield* pipeline.projectEvent(yield* appendDelta(5, "", "\uE000"));
+      assert.deepEqual(yield* readMessage, [
+        { text: "First 🙂 third", isStreaming: 1, createdAt: firstTime, updatedAt: "\uE000" },
+      ]);
     }),
   );
 

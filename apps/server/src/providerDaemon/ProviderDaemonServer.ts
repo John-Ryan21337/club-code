@@ -838,40 +838,46 @@ function parseAfterCursor(raw: string | null): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
-function waitForResponseDrain(response: http.ServerResponse): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const cleanup = (): void => {
-      response.off("drain", onDrain);
-      response.off("close", onClose);
-      response.off("error", onError);
-    };
-    const onDrain = (): void => {
-      cleanup();
-      resolve();
-    };
-    const onClose = (): void => {
-      cleanup();
-      reject(new Error("provider daemon event response closed before drain"));
-    };
-    const onError = (cause: Error): void => {
-      cleanup();
-      reject(cause);
-    };
-    response.once("drain", onDrain);
-    response.once("close", onClose);
-    response.once("error", onError);
-  });
-}
-
-/** Public test seam for the serialized daemon writer's Node drain contract. */
-export async function writeProviderDaemonStreamLine(
+/** Respect backpressure at the exact native write for this frame. */
+export function writeProviderDaemonStreamLine(
   response: http.ServerResponse,
   line: string,
 ): Promise<void> {
-  if (!response.write(line)) {
-    addProviderDaemonStreamDiagnostics({ drainWaitCount: 1 });
-    await waitForResponseDrain(response);
-  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (error?: unknown, fromWriteCallback = false): void => {
+      if (settled) return;
+      settled = true;
+      response.off("close", onClose);
+      if (fromWriteCallback && error != null) {
+        // Node can emit the same error immediately after invoking the write
+        // callback. Keep the listener through that stack before removing it.
+        queueMicrotask(() => response.off("error", onError));
+      } else {
+        response.off("error", onError);
+      }
+      if (error == null) resolve();
+      else reject(error);
+    };
+    const onClose = (): void =>
+      settle(new Error("provider daemon event response closed before the write completed"));
+    const onError = (error: Error): void => settle(error);
+    if (response.destroyed || response.writableEnded || response.closed) {
+      onClose();
+      return;
+    }
+    response.once("close", onClose);
+    response.once("error", onError);
+    try {
+      // A backpressured write can finish without a response-level drain.
+      // Keep the fast path when the native buffer accepts the frame.
+      const accepted = response.write(line, (error) => settle(error, true));
+      if (accepted) settle();
+      else addProviderDaemonStreamDiagnostics({ drainWaitCount: 1 });
+    } catch (error) {
+      settle(error ?? new Error("provider daemon event response write failed"));
+    }
+  });
 }
 
 function yieldProviderStreamTurn(): Promise<void> {
@@ -886,13 +892,6 @@ export async function handleProviderDaemonEventStream(
   runJournalEffect: <A>(effect: Effect.Effect<A>) => Promise<A>,
   onCleanup: () => void,
 ): Promise<void> {
-  response.writeHead(200, {
-    "content-type": "application/x-ndjson; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    connection: "keep-alive",
-  });
-
   type QueuedRecord = {
     readonly record: ProviderDaemonEventRecord;
     readonly line: string;
@@ -921,14 +920,17 @@ export async function handleProviderDaemonEventStream(
     if (cleaned) return;
     cleaned = true;
     active = false;
+    request.off("aborted", onRequestAborted);
     unsubscribe?.();
+    liveQueue.length = 0;
+    liveQueueBytes = 0;
     setProviderDaemonStreamDiagnostics({ queuedLiveRecords: 0, queuedLiveBytes: 0 });
     onCleanup();
     wakeWriter?.();
     wakeWriter = null;
     if (cause !== undefined && !response.destroyed) {
       response.destroy(cause instanceof Error ? cause : new Error(String(cause)));
-    } else if (!response.destroyed && !response.writableEnded) {
+    } else if (!response.destroyed && !response.writableEnded && !response.closed) {
       response.end();
     }
   };
@@ -1014,10 +1016,29 @@ export async function handleProviderDaemonEventStream(
     });
   };
 
-  request.once("aborted", () => cleanup());
-  response.once("close", () => cleanup());
+  const onRequestAborted = (): void => cleanup();
+  const onResponseError = (cause: Error): void => cleanup(cause);
+  const onResponseClose = (): void => {
+    response.off("error", onResponseError);
+    cleanup();
+  };
+  if (response.destroyed || response.writableEnded || response.closed) {
+    cleanup();
+    return;
+  }
+  request.once("aborted", onRequestAborted);
+  response.once("close", onResponseClose);
+  // Accepted writes can report an asynchronous error while no write is pending.
+  response.on("error", onResponseError);
 
   try {
+    response.writeHead(200, {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      connection: "keep-alive",
+    });
+    if (!active) return;
     // Subscribe before capturing the high-water cursor. A record committed
     // during the SQL snapshot is then guaranteed to be represented by replay,
     // the live listener, or both. Boundary acquisition is inside this guarded

@@ -1406,11 +1406,6 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     )(function* (event, attachmentSideEffects) {
       switch (event.type) {
         case "thread.message-sent": {
-          const existingMessage = yield* projectionThreadMessageRepository.getByThreadAndMessageId({
-            threadId: event.payload.threadId,
-            messageId: event.payload.messageId,
-          });
-          const previousMessage = Option.getOrUndefined(existingMessage);
           const eventTurn =
             event.payload.turnId === null
               ? Option.none<ProjectionTurnById>()
@@ -1418,9 +1413,28 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                   threadId: event.payload.threadId,
                   turnId: event.payload.turnId,
                 });
-          const terminalTurnCompletedAt = completedAtForTerminalTurn(
-            Option.getOrUndefined(eventTurn),
-          );
+          const turn = Option.getOrUndefined(eventTurn);
+          if (
+            isStreamingAssistantMessageEvent(event) &&
+            (turn === undefined || !isTerminalTurnState(turn.state)) &&
+            event.payload.attachments === undefined
+          ) {
+            const appended = yield* projectionThreadMessageRepository.tryAppendStreamingDelta({
+              messageId: event.payload.messageId,
+              threadId: event.payload.threadId,
+              turnId: event.payload.turnId,
+              deltaText: event.payload.text,
+              createdAt: event.payload.createdAt,
+              updatedAt: event.payload.updatedAt,
+            });
+            if (appended) return;
+          }
+          const terminalTurnCompletedAt = completedAtForTerminalTurn(turn);
+          const existingMessage = yield* projectionThreadMessageRepository.getByThreadAndMessageId({
+            threadId: event.payload.threadId,
+            messageId: event.payload.messageId,
+          });
+          const previousMessage = Option.getOrUndefined(existingMessage);
           const streamingReplayForTerminalTurn =
             event.payload.streaming && terminalTurnCompletedAt !== null;
           const shouldKeepCompletedMessageText =
