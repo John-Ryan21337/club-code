@@ -59,11 +59,18 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
     let retryInventory = false;
     for (const row of evidence) {
       const {target,turnCompletion} = row;
-      const checkIdle = Effect.gen(function* () {
+      const readTarget = Effect.gen(function* () {
         const current = Option.getOrUndefined(yield* snapshots.getThreadShellById(target.threadId));
         const verified = current && candidate(current);
         if (!verified || verified.turnId !== target.turnId ||
           verified.provider !== target.provider || verified.providerInstanceId !== target.providerInstanceId) return;
+        return current;
+      });
+      // Read the provider inventory only for actual writes. Complete
+      // projections with identical finals need no daemon round trip.
+      const checkIdle = Effect.gen(function* () {
+        const current = yield* readTarget;
+        if (!current) return;
         const inventory = yield* provider.listSessionsInventory();
         if (!inventory.available) {
           retryInventory = true;
@@ -77,10 +84,15 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
           session.providerInstanceId !== target.providerInstanceId))) return;
         return current;
       });
-      if (row.inconclusive || (!turnCompletion && row.itemCompletions.length === 0)) continue;
+      if (row.inconclusive) {
+        recordProviderRuntimeIngestionRecovery("inconclusive");
+        continue;
+      }
+      if (!turnCompletion && row.itemCompletions.length === 0) continue;
+      let attempted = false;
       const applied = yield* Effect.gen(function* () {
         let repaired = false;
-        const current = yield* checkIdle;
+        const current = yield* readTarget;
         if (!current?.session || !current.latestTurn) return false;
         if (current.latestTurn.state === "running" && !turnCompletion) return false;
         const cutoff = Date.parse(current.latestTurn.startedAt ?? current.latestTurn.requestedAt);
@@ -92,6 +104,13 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
           const stored = Option.getOrUndefined(yield* messages.getByThreadAndMessageId({
             threadId:target.threadId, messageId,
           }));
+          if (current.latestTurn.assistantMessageId && current.latestTurn.assistantMessageId !== messageId) {
+            // Never move the turn's response pointer back over a successor.
+            const successor = Option.getOrUndefined(yield* messages.getByThreadAndMessageId({
+              threadId: target.threadId, messageId: current.latestTurn.assistantMessageId,
+            }));
+            if (successor && Date.parse(successor.createdAt) >= Date.parse(event.createdAt)) continue;
+          }
           const split = yield* sql`SELECT 1 FROM projection_thread_messages
             WHERE thread_id=${target.threadId} AND turn_id=${target.turnId}
               AND role='assistant' AND instr(message_id,${messageId + ":segment:"})=1 LIMIT 1`;
@@ -102,6 +121,8 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
               streaming:stored.isStreaming,text:stored.text } : undefined,
           });
           if (!selected || selected.messageId !== messageId) continue;
+          attempted = true;
+          if (!(yield* checkIdle)) return repaired;
           const key = createHash("sha256").update(JSON.stringify([target, event.eventId, messageId, stored?.text, stored?.isStreaming])).digest("hex");
           yield* engine.dispatch({
             type:"thread.message.assistant.complete",
@@ -114,6 +135,7 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
           repaired = true;
         }
         if (turnCompletion && current.session.status === "running") {
+          attempted = true;
           const fresh = yield* checkIdle;
           const command = fresh && buildTerminalSessionReconciliationCommand(fresh,turnCompletion.event);
           if (command) {
@@ -122,9 +144,12 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
           }
         }
         return repaired;
-      }).pipe(Effect.catch(() => Effect.succeed(false)));
+      }).pipe(Effect.catch((error) => {
+        if (error._tag !== "OrchestrationCommandInvariantError") retryInventory = true;
+        return Effect.succeed(false);
+      }));
       if (applied) recordProviderRuntimeIngestionRecovery("succeeded");
-      else if (turnCompletion && targets.length > 0) recordProviderRuntimeIngestionRecovery("inconclusive");
+      else if (attempted && !retryInventory) recordProviderRuntimeIngestionRecovery("inconclusive");
       if (retryInventory) break;
     }
     return !retryInventory;
@@ -138,7 +163,10 @@ export const makeProviderReplayRecovery = Effect.gen(function* () {
     const ack = origin?.ack ?? 0;
     // Inspect an older installation once even if a previous consumer persisted
     // progress beyond the lost range before this upgrade.
-    let pending = (origin?.oldest ?? 0) > 1;
+    let pending = (origin?.oldest ?? 0) > 1 || !!(yield* sql`
+      SELECT 1 FROM provider_daemon_events
+      WHERE owner_key='provider-supervisor' LIMIT 1
+    `).length;
     const boundary = origin?.newest ?? 0;
     let nextTry = 0;
     let failures = 0;

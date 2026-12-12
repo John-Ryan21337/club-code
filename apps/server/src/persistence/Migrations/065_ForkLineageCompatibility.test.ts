@@ -488,7 +488,7 @@ describe("065_ForkLineageCompatibility", () => {
         VALUES ('existing-thread', 'existing-turn', 'running', '2026-07-28T00:00:00.000Z', '[]')
       `;
       const upgrade = yield* runMigrations({ toMigrationInclusive: 72 });
-      assert.deepStrictEqual(upgrade.at(-1), [72, "RecoveredTurnMarker"]);
+      assert.deepStrictEqual(upgrade.at(-1), [73, "ProviderPendingPlans"]);
       const beforeRepair = yield* sql<{ readonly state: string; readonly recovered: number }>`
         SELECT state, terminal_reconciled AS recovered FROM projection_turns
         WHERE thread_id = 'existing-thread' AND turn_id = 'existing-turn'

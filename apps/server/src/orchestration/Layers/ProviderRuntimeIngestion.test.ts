@@ -5956,6 +5956,59 @@ describe("ProviderRuntimeIngestion", () => {
     await harness.drain();
   }
 
+  it("advances over an ordered tail quarantine receipt without a later event or provider action",async()=>{
+    const harness=await createHarness();
+    const before=await harness.readModel();
+    harness.emit(attachProviderDaemonRuntimeEventCursor({
+      provider:ProviderDriverKind.make("provider-daemon"), threadId:asThreadId("provider-daemon-quarantine"),
+      eventId:asEventId("provider-daemon-quarantine-8001-durable"),
+      createdAt:"2026-01-01T12:00:00.000Z", type:"runtime.warning",
+      payload:{message:"Quarantined",detail:{category:"provider-daemon-quarantine-gap"}},
+    },8001));
+    await vi.waitFor(async()=>expect(await harness.run(readAccountingCursor)).toBe(8001));
+    expect((await harness.readModel()).snapshotSequence).toBe(before.snapshotSequence);
+  });
+
+  it("isolates reused item IDs and frees a quiet buffer while another thread crosses retention", async()=>{
+    const harness=await createHarness({serverSettings:{enableAssistantStreaming:false}});
+    const createdAt="2026-01-01T12:00:00.000Z";
+    const other=asThreadId("thread-second");
+    await Effect.runPromise(harness.engine.dispatch({
+      type:"thread.create",commandId:CommandId.make("cmd-thread-second"),threadId:other,
+      projectId:asProjectId("project-1"),title:"Other",
+      modelSelection:{instanceId:ProviderInstanceId.make("codex"),model:"gpt-5-codex"},
+      interactionMode:DEFAULT_PROVIDER_INTERACTION_MODE,runtimeMode:"approval-required",
+      branch:null,worktreePath:null,createdAt,
+    }));
+    const identity={provider:ProviderDriverKind.make("codex"),createdAt,turnId:asTurnId("common-turn")};
+    const first={...identity,threadId:asThreadId("thread-1")};
+    const second={...identity,threadId:other};
+    const emit=(event:ProviderRuntimeEvent,cursor:number)=>harness.emit(attachProviderDaemonRuntimeEventCursor(event,cursor));
+    for(const [index,thread] of [first,second].entries()){
+      emit({...thread,type:"turn.started",payload:{},eventId:asEventId("start-"+index)},1000+index*2);
+      emit({...thread,type:"content.delta",itemId:RuntimeItemId.make("reused"),
+        payload:{streamKind:"assistant_text",delta:index===0?"quiet":"busy"},
+        eventId:asEventId("part-"+index)},1001+index*2);
+    }
+    emit({...first,type:"turn.proposed.delta",eventId:asEventId("private-plan"),payload:{delta:"private draft"}},1102);
+    emit({...second,type:"turn.completed",eventId:asEventId("finish-busy"),payload:{state:"completed"}},50100);
+    await vi.waitFor(async()=>expect(await harness.run(readAccountingCursor)).toBe(50100));
+    const busy=await waitForThread(harness.readModel,t=>t.session?.status==="ready",2000,other);
+    expect(busy.messages.map(m=>m.text)).toEqual(["busy"]);
+    const quiet=await waitForThread(harness.readModel,t=>t.messages.length===1);
+    expect(quiet.messages[0]?.text).toBe("quiet");
+    expect(quiet.proposedPlans).toEqual([]);
+    expect(quiet.session?.status).toBe("running");
+    emit({...first,type:"turn.completed",eventId:asEventId("finish-quiet"),payload:{state:"completed"}},51100);
+    const done=await waitForThread(harness.readModel,t=>t.session?.status==="ready");
+    expect(done.messages.map(m=>m.text)).toEqual(["quiet"]);
+    expect(done.proposedPlans.map(plan=>plan.planMarkdown)).toEqual(["private draft"]);
+    expect(await harness.run(Effect.gen(function*(){
+      const sql=yield* SqlClient.SqlClient;
+      return yield* sql`SELECT plan_id FROM provider_pending_plans`;
+    }))).toEqual([]);
+  });
+
   it("keeps buffered assistant bytes replayable until a failed projection can commit", async () => {
     const harness = await createHarness({ serverSettings: { enableAssistantStreaming: false } });
     const base = {

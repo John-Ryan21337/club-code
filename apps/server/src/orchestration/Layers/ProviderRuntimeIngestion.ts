@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { createHash } from "node:crypto";
 import {
   ApprovalRequestId,
@@ -1064,6 +1066,14 @@ const make = Effect.gen(function* () {
   const dispatchProjection = (command: OrchestrationCommand) =>
     retryProjectionSql(Effect.suspend(() => orchestrationEngine.dispatch(command)));
   const replayBarrier = makeBufferedReplayBarrier();
+  const sql = yield* SqlClient.SqlClient;
+  // This map holds only identifiers, never the raw notification.
+  const pendingChunks = new Map<MessageId, {
+    first: number; commandId: CommandId; threadId: ThreadId; messageId: MessageId;
+    turnId?: TurnId; createdAt:string
+  }>();
+  const pendingPlans = new Map<string,{first:number;last:number}>();
+  const stagedPlans = new Map<string,number>();
   const recovery = yield* makeProviderReplayRecovery;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
@@ -1076,8 +1086,7 @@ const make = Effect.gen(function* () {
   let scheduledAccountingRetry = false;
   let checkpointScheduled = false;
   let replayGap = false;
-  let accountingReplayRequired = false;
-  let unretainedAccountingCursor: number | undefined;
+  let nextAccountingRetry = 0;
   let lastPersistedProviderDaemonCursor = 0;
   let pendingProviderDaemonCursor = 0;
   // Codex app-server owns goal continuation and emits the next turn itself.
@@ -1096,7 +1105,6 @@ const make = Effect.gen(function* () {
     const pendingCursor = pendingAccounting.find((entry) => entry.cursor !== undefined)?.cursor;
     const barrier = Math.min(
       pendingCursor ?? Number.POSITIVE_INFINITY,
-      unretainedAccountingCursor ?? Number.POSITIVE_INFINITY,
       replayBarrier.firstPending(),
     );
     return Math.max(0, Math.min(pendingProviderDaemonCursor, barrier - 1));
@@ -1170,18 +1178,11 @@ const make = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       const cursor = readProviderDaemonRuntimeEventCursor(event);
-      if (
-        accountingReplayRequired ||
-        pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS
-      ) {
-        if (cursor !== undefined) {
-          unretainedAccountingCursor = Math.min(unretainedAccountingCursor ?? cursor, cursor);
-        }
-        if (!accountingReplayRequired) {
-          accountingReplayRequired = true;
-          yield* Effect.logWarning("usage stats: accounting queue full; daemon replay required");
-        }
-        return;
+      // An unavailable ledger may delay the watermark. Never drop an
+      // observation or accept later revisions across a permanently pinned gap.
+      while (pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS) {
+        yield* Effect.sleep(500);
+        yield* retryUsageAccounting;
       }
 
       // Snapshot the collection choice before the first write. A retry of a
@@ -1223,13 +1224,13 @@ const make = Effect.gen(function* () {
     const beforeRetry = admissibleProviderDaemonCursor();
     for (let index = 0; index < ACCOUNTING_RETRY_BATCH_SIZE; index++) {
       const observation = pendingAccounting[0];
-      if (observation === undefined || observation.retriesRemaining === 0) break;
+      if (observation === undefined) break;
       if (!(yield* tryAccountingObservation(observation))) {
-        observation.retriesRemaining--;
+        observation.retriesRemaining = Math.max(0, observation.retriesRemaining-1);
         if (observation.retriesRemaining === 0) {
-          yield* Effect.logWarning(
-            "usage stats: accounting retries exhausted; daemon replay required",
-          );
+          nextAccountingRetry = Date.now() + 5_000;
+          observation.retriesRemaining = ACCOUNTING_RETRY_LIMIT;
+          yield* Effect.logWarning("usage stats: ledger still unavailable, retrying later");
         }
         break;
       }
@@ -1597,7 +1598,7 @@ const make = Effect.gen(function* () {
 
   const clearBufferedAssistantText = (messageId: MessageId) =>
     Cache.invalidate(bufferedAssistantTextByMessageId, messageId).pipe(
-      Effect.tap(() => Effect.sync(() => replayBarrier.release(messageId))),
+      Effect.tap(() => Effect.sync(() => { pendingChunks.delete(messageId); replayBarrier.release(messageId); })),
     );
 
   const recordAssistantStreamText = (messageId: MessageId, delta: string) =>
@@ -1633,18 +1634,51 @@ const make = Effect.gen(function* () {
     );
 
   const takeBufferedProposedPlan = (planId: string) =>
-    Cache.getOption(bufferedProposedPlanById, planId).pipe(
-      Effect.flatMap((existingEntry) =>
-        Cache.invalidate(bufferedProposedPlanById, planId).pipe(
-          Effect.as(Option.getOrUndefined(existingEntry)),
-        ),
-      ),
-    );
+    Cache.getOption(bufferedProposedPlanById, planId).pipe(Effect.map(Option.getOrUndefined));
 
   const clearBufferedProposedPlan = (planId: string) =>
-    Cache.invalidate(bufferedProposedPlanById, planId).pipe(
-      Effect.tap(() => Effect.sync(() => replayBarrier.release("plan:" + planId))),
-    );
+    Effect.gen(function* () {
+      if (stagedPlans.has(planId)) {
+        yield* sql`DELETE FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
+          Effect.mapError(toPersistenceSqlError("provider.pendingPlan:delete")),
+          retryProjectionSql, Effect.orDie);
+        stagedPlans.delete(planId);
+      }
+      yield* Cache.invalidate(bufferedProposedPlanById, planId);
+      pendingPlans.delete(planId);
+      replayBarrier.release("plan:" + planId);
+    });
+
+  // Even one quiet partial answer must not pin a busy journal. Spill only
+  // after sustained interleaving, serialized with the normal completion path.
+  const releaseOldBuffers = (cursor:number) => Effect.gen(function* () {
+    const through = cursor - 128;
+    if (through < replayBarrier.firstPending()) return;
+    for (const [key, chunk] of pendingChunks) {
+      if (chunk.first > through) break;
+      const delta = yield* readBufferedAssistantText(key);
+      if(delta.length){
+        yield* dispatchProjection({type:"thread.message.assistant.delta",
+          commandId:chunk.commandId,threadId:chunk.threadId,messageId:chunk.messageId,
+          ...(chunk.turnId ? {turnId:chunk.turnId}:{}),createdAt:chunk.createdAt,delta});
+      }
+      yield* clearBufferedAssistantText(key);
+    }
+    for (const [id, range] of pendingPlans) {
+      if (range.first > through) break;
+      const plan = yield* takeBufferedProposedPlan(id);
+      if (!plan) continue;
+      if (stagedPlans.size >= 256 && !stagedPlans.has(id)) break;
+      yield* sql`INSERT INTO provider_pending_plans(plan_id,through_cursor,markdown,created_at)
+        VALUES(${id},${range.last},${plan.text},${plan.createdAt})
+        ON CONFLICT(plan_id) DO UPDATE SET through_cursor=excluded.through_cursor,markdown=excluded.markdown
+        WHERE excluded.through_cursor>provider_pending_plans.through_cursor`.pipe(
+          Effect.mapError(toPersistenceSqlError("provider.pendingPlan:stage")),retryProjectionSql);
+      stagedPlans.set(id,range.last);
+      pendingPlans.delete(id);
+      replayBarrier.release("plan:"+id);
+    }
+  });
 
   const clearAssistantMessageState = (messageId: MessageId) =>
     Effect.all(
@@ -1667,7 +1701,7 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const bufferedText = yield* readBufferedAssistantText(streamKey(input.threadId, input.messageId));
       if (!hasRenderableAssistantText(bufferedText)) {
-        replayBarrier.release(streamKey(input.threadId, input.messageId));
+        yield* clearBufferedAssistantText(streamKey(input.threadId, input.messageId));
         return false;
       }
 
@@ -1978,6 +2012,7 @@ const make = Effect.gen(function* () {
       const fallbackMarkdown = normalizeProposedPlanMarkdown(input.fallbackMarkdown);
       const planMarkdown = bufferedMarkdown ?? fallbackMarkdown;
       if (!planMarkdown) {
+        yield* clearBufferedProposedPlan(input.planId);
         return;
       }
 
@@ -2582,7 +2617,13 @@ const make = Effect.gen(function* () {
         if (cursor !== undefined) {
           if (Option.isSome(yield* Cache.getOption(bufferedAssistantTextByMessageId, bufferKey))) {
             replayBarrier.hold(bufferKey, cursor);
+            pendingChunks.set(bufferKey, {
+              first: pendingChunks.get(bufferKey)?.first ?? cursor,
+              commandId:providerCommandId(event,"assistant-pressure-spill",assistantMessageId),
+              threadId:thread.id,messageId:assistantMessageId, ...(turnId ? {turnId}:{}),createdAt:now,
+            });
           } else {
+            pendingChunks.delete(bufferKey);
             replayBarrier.release(bufferKey);
           }
         }
@@ -2632,8 +2673,14 @@ const make = Effect.gen(function* () {
 
       if (proposedPlanDelta && proposedPlanDelta.length > 0) {
         const planId = proposedPlanIdFromEvent(event, thread.id);
-        yield* appendBufferedProposedPlan(planId, proposedPlanDelta, now);
-        replayBarrier.hold("plan:" + planId, readProviderDaemonRuntimeEventCursor(event));
+        const cursor = readProviderDaemonRuntimeEventCursor(event);
+        if (cursor === undefined || cursor > (stagedPlans.get(planId) ?? 0)) {
+          yield* appendBufferedProposedPlan(planId, proposedPlanDelta, now);
+          if(cursor !== undefined){
+            pendingPlans.set(planId, {first:pendingPlans.get(planId)?.first ?? cursor,last:cursor});
+            replayBarrier.hold("plan:" + planId, cursor);
+          }
+        }
       }
 
       const assistantCompletion =
@@ -3062,6 +3109,8 @@ const make = Effect.gen(function* () {
         if (cursor !== undefined) yield* observeProviderDaemonCursor(cursor);
         return;
       }
+      const deliveryCursor = readProviderDaemonRuntimeEventCursor(event);
+      if (deliveryCursor !== undefined) yield* releaseOldBuffers(deliveryCursor);
       const eventKey = providerRuntimeEventKey(event);
       const publishTurnIngestionQuiesced = () => {
         const turnId = toTurnId(event.turnId);
@@ -3226,6 +3275,13 @@ const make = Effect.gen(function* () {
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
+      const pending = yield* sql<{planId:string;cursor:number;text:string;createdAt:string}>`
+        SELECT plan_id AS "planId", through_cursor AS "cursor",markdown AS "text", created_at AS "createdAt"
+        FROM provider_pending_plans LIMIT 256`.pipe(Effect.mapError(toPersistenceSqlError("provider.pendingPlan:hydrate")),retryProjectionSql,Effect.orDie);
+      for(const plan of pending) {
+        stagedPlans.set(plan.planId,plan.cursor);
+        yield* Cache.set(bufferedProposedPlanById,plan.planId,{text:plan.text,createdAt:plan.createdAt});
+      }
       // Rehydrate the bounded process-local continuation index from the
       // message-free command read model. Loading thread detail on every token
       // event would put a SQLite query on the provider streaming hot path.
@@ -3277,7 +3333,7 @@ const make = Effect.gen(function* () {
         Effect.sleep(ACCOUNTING_RETRY_INTERVAL).pipe(
           Effect.andThen(
             Effect.suspend(() => {
-              if (scheduledAccountingRetry || !(pendingAccounting[0]?.retriesRemaining ?? 0)) {
+              if (scheduledAccountingRetry || pendingAccounting.length === 0 || Date.now() < nextAccountingRetry) {
                 return Effect.void;
               }
               scheduledAccountingRetry = true;

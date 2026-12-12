@@ -63,7 +63,7 @@ export interface ProviderThreadReadResult {
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
-  /** The daemon bridge coalesces loss reports until the projection monitor takes them. */
+  /** This remote bridge supports ordered, durable replay and quarantine receipts. */
   readonly persistentRuntimeJournal?: boolean;
   readonly codexExperimental?: (
     input: CodexExperimentalInput,
