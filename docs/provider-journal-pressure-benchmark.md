@@ -78,7 +78,7 @@ The three candidate runs bracketed the release's write rate. All used more memor
 
 ## Application recovery
 
-From `apps/server`, set `CAFE_CODE_RUN_PROVIDER_FLOOD_E2E=1` for the test process and run the following command with an isolated temporary directory.
+From `apps/server`, set `CAFE_CODE_RUN_PROVIDER_FLOOD_E2E=1` for the test process and run the following command with an isolated temporary directory. To extend the flood from 100,000 to 500,000 command records, also set `CAFE_CODE_PROVIDER_FLOOD_SOAK=1`. This keeps the same retention window and deadlines.
 
 ```sh
 node ../../node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts --maxWorkers 1 integration/providerFloodRecovery.e2e.test.ts --disableConsoleIntercept

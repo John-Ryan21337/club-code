@@ -60,7 +60,12 @@ import {
 import { RemoteProviderServiceLive } from "../src/providerDaemon/RemoteProviderService.ts";
 import { ServerSettingsService } from "../src/serverSettings.ts";
 
-const OUTPUT_RECORDS = 100_000;
+// The optional soak keeps the same retention and recovery deadlines while
+// holding the consumer offline across ten journal windows.
+const OUTPUT_RECORDS = process.env.CAFE_CODE_PROVIDER_FLOOD_SOAK === "1" ? 500_000 : 100_000;
+const FIRST_FINISH = OUTPUT_RECORDS / 4;
+const SECOND_FINISH = FIRST_FINISH * 3;
+const LAST_REPLY = OUTPUT_RECORDS * 0.9;
 const RETENTION_CAPACITY = 50_000;
 const SQLITE_STALL_MS = 200;
 const CREATED_AT = "2026-12-12T00:00:00.000Z";
@@ -153,7 +158,11 @@ function commandOutput(index: number): ProviderRuntimeEvent {
   // Only genuine active turns can provide output. Keep both unrelated threads
   // and native subagent output interleaved throughout the retained range.
   const producers =
-    index < 25_000 ? initialProducers : index < 75_000 ? middleProducers : finalProducers;
+    index < FIRST_FINISH
+      ? initialProducers
+      : index < SECOND_FINISH
+        ? middleProducers
+        : finalProducers;
   const thread = producers[index % producers.length]!;
   const delta = `fixture stdout line ${index}\n`;
   return {
@@ -185,7 +194,7 @@ const RepositoryIdentityFixture = Layer.succeed(RepositoryIdentityResolver, {
 
 /** Opt in with CAFE_CODE_RUN_PROVIDER_FLOOD_E2E=1 and vitest.e2e.config.ts. */
 it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
-  "preserves exact text and turn state on application reconnect across 100,000 interleaved command records",
+  `preserves exact text and turn state on application reconnect across ${OUTPUT_RECORDS} interleaved command records`,
   { timeout: 240_000 },
   async () => {
     const stateParent = path.resolve(import.meta.dirname, "..", "..", "..", ".task-tmp");
@@ -525,8 +534,9 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
         });
       }
       for (const { thread, prefix, middle, suffix } of answers) {
-        const boundary = thread === completed ? 24_500 : thread === aborted ? 74_500 : 89_500;
-        if (index !== boundary) continue;
+        const boundary =
+          thread === completed ? FIRST_FINISH : thread === aborted ? SECOND_FINISH : LAST_REPLY;
+        if (index + 500 !== boundary) continue;
         await publish(assistantDelta(thread, "suffix", suffix));
         await publish(assistantCompleted(thread, prefix + middle + suffix));
         if (thread === completed) {
