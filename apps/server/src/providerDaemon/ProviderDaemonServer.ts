@@ -1464,31 +1464,31 @@ export const runProviderDaemonServer = (
             : providerService.streamEvents;
           yield* Stream.runForEach(canonicalEvents, (event) => {
             const supervisorCursor = readProviderDaemonRuntimeEventCursor(event);
-            const publish = Effect.gen(function* () {
+            return Effect.gen(function* () {
+              // Appending can wait for downstream coverage. The idle flush must
+              // still acknowledge supervisor rows the daemon has already stored.
               const appended = yield* retryJournalWrite(
                 journal.publish(event),
                 "append",
                 supervisorCursor === undefined,
               );
               if (appended === undefined) return;
-              if (
-                shouldPersistSupervisorBridgeCursor &&
-                supervisorCursor !== undefined &&
-                supervisorCursor > pendingSupervisorBridgeCursor
-              ) {
-                pendingSupervisorBridgeCursor = supervisorCursor;
-                pendingSupervisorBridgeRecords += 1;
-                if (pendingSupervisorBridgeRecords >= PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH) {
-                  yield* persistSupervisorBridgeCursor;
-                }
+              if (shouldPersistSupervisorBridgeCursor && supervisorCursor !== undefined) {
+                yield* supervisorBridgeWrite.withPermit(
+                  Effect.gen(function* () {
+                    if (supervisorCursor <= pendingSupervisorBridgeCursor) return;
+                    pendingSupervisorBridgeCursor = supervisorCursor;
+                    pendingSupervisorBridgeRecords += 1;
+                    if (pendingSupervisorBridgeRecords >= PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH) {
+                      yield* persistSupervisorBridgeCursor;
+                    }
+                  }),
+                );
               }
               yield* Effect.sync(() => options.onRuntimeEventJournaled?.(event)).pipe(
                 Effect.ignoreCause,
               );
             });
-            return shouldPersistSupervisorBridgeCursor
-              ? supervisorBridgeWrite.withPermit(publish)
-              : publish;
           });
         }).pipe(
           Effect.scoped,

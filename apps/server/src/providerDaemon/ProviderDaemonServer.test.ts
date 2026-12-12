@@ -1477,6 +1477,66 @@ describe("ProviderDaemonServer", () => {
     );
   });
 
+  it.effect("checkpoints durable supervisor coverage while a later daemon append waits", () =>
+    Effect.gen(function* () {
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const observed: EventId[] = [];
+      const retry = journalRetryProbe();
+      const layer = makeProviderDaemonServerTestLayer({
+        ...mockProviderService,
+        streamEvents: Stream.fromEffectRepeat(Queue.take(queue)),
+      });
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TEMP TRIGGER fail_next_append
+          BEFORE INSERT ON provider_daemon_events
+          WHEN json_extract(NEW.event_json, '$.eventId') = 'stream-event-2'
+          BEGIN
+            SELECT RAISE(FAIL, 'fixture append failure');
+          END
+        `;
+        yield* startProviderDaemonServerOnEphemeralPort({
+          token: TEST_TOKEN,
+          version: "0.0.0-test",
+          supervisorProcess: {
+            status: "spawned",
+            pid: process.pid,
+            httpBaseUrl: "http://127.0.0.1:1",
+            transport: "tcp",
+            markerPath: "unused-test-marker",
+            appVersion: "0.0.0-test",
+            protocolVersion: 1,
+            adoptedExistingProcess: false,
+            durationMs: 1,
+          },
+          onRuntimeEventJournaled: (event) => observed.push(event.eventId),
+        });
+        yield* Queue.offerAll(queue, [
+          attachProviderDaemonRuntimeEventCursor(makeDaemonRecord(1).event, 101),
+          attachProviderDaemonRuntimeEventCursor(makeDaemonRecord(2).event, 102),
+        ]);
+        yield* retry.wait;
+        const readCheckpoint = sql<{ readonly cursor: number }>`
+          SELECT last_applied_sequence AS cursor
+          FROM projection_state
+          WHERE projector = ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
+        `;
+        assert.deepEqual(yield* readCheckpoint, []);
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 101);
+        assert.deepEqual(observed, [asEventId("stream-event-1")]);
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 1);
+
+        yield* sql`DROP TRIGGER fail_next_append`;
+        yield* TestClock.adjust("500 millis");
+        assert.equal((yield* readCheckpoint)[0]?.cursor, 102);
+        assert.deepEqual(observed, [asEventId("stream-event-1"), asEventId("stream-event-2")]);
+        assert.lengthOf(yield* sql`SELECT cursor FROM provider_daemon_events`, 2);
+      }).pipe(Effect.scoped, Effect.provide(layer), Effect.provide(retry.layer));
+    }),
+  );
+
   it.effect("retries the same supervisor checkpoint and flushes the remaining cursor", () =>
     Effect.gen(function* () {
       const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
