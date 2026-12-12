@@ -9,4 +9,12 @@ export default Effect.gen(function* () {
     owner_key TEXT NOT NULL CHECK(owner_key = 'provider-projection-failure'),
     event_json TEXT NOT NULL
   )`;
+  yield* sql`CREATE TABLE provider_pending_activities (
+    ordinal INTEGER PRIMARY KEY,
+    command_id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    command_json TEXT NOT NULL
+  )`;
+  yield* sql`CREATE INDEX provider_pending_activities_thread
+    ON provider_pending_activities(thread_id, ordinal)`;
 });

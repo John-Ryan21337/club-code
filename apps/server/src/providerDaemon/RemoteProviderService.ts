@@ -50,7 +50,6 @@ import {
   attachProviderDaemonRuntimeEventCursor,
   PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
   PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-  rewindProviderDaemonCursorForReplay,
 } from "./ProviderDaemonRuntimeCursor.ts";
 import {
   makeProviderDaemonRecordReader,
@@ -99,7 +98,6 @@ const PROMPT_ROUTING_READ_RPC_METHODS = new Set<ProviderDaemonRpcRequest["method
   "getCapabilities",
   "getInstanceInfo",
 ]);
-const PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS = 1_000;
 const PROVIDER_DAEMON_EVENT_IDLE_INTERVAL_MS = 30_000;
 const PROVIDER_DAEMON_EVENT_HEALTH_DEADLINE_MS = 5_000;
 // Session materialization can legitimately exceed the transport's 30-second
@@ -405,11 +403,10 @@ const makeRemoteProviderService = Effect.gen(function* () {
     );
   let eventCursor = Option.match(initialProjectionState, {
     onNone: () => 0,
-    onSome: (state) =>
-      rewindProviderDaemonCursorForReplay(
-        state.lastAppliedSequence,
-        PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
-      ),
+    // The durable checkpoint already stops before any uncommitted text.
+    // Rewinding an arbitrary window could append committed tokens twice
+    // when a restarted process chooses different coalescing boundaries.
+    onSome: (state) => Math.max(0, Math.trunc(state.lastAppliedSequence)),
   });
 
   // An idle supervisor may just have completed a turn while the daemon
@@ -418,7 +415,6 @@ const makeRemoteProviderService = Effect.gen(function* () {
     yield* Effect.logInfo("provider daemon event stream resuming from persisted cursor", {
       projector: remoteCursorProjector,
       afterCursor: eventCursor,
-      replayOverlapEvents: PROVIDER_DAEMON_REPLAY_OVERLAP_EVENTS,
     });
   }
 

@@ -6078,6 +6078,45 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([]);
   });
 
+  it("retries request display and resolution in order after a prolonged projection outage", async () => {
+    let blocked = true;
+    const harness = await createHarness({
+      failDispatch: (command) => command.type === "thread.activity.append" && blocked,
+    });
+    const base = {
+      provider: ProviderDriverKind.make("codex"),
+      threadId: asThreadId("thread-1"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+      requestId: ApprovalRequestId.make("queued-display"),
+    };
+    harness.emit({
+      ...base,
+      type: "request.opened",
+      eventId: asEventId("open-pending"),
+      payload: { requestType: "command_execution_approval" },
+    });
+    harness.emit({
+      ...base,
+      type: "request.resolved",
+      eventId: asEventId("resolve-pending"),
+      payload: { requestType: "command_execution_approval", decision: "decline" },
+    });
+    const queueSize = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return (yield* sql`SELECT command_id FROM provider_pending_activities`).length;
+    });
+    await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(2));
+    await vi.waitFor(() => expect(harness.rejectedCommands.length).toBeGreaterThan(1), {
+      timeout: 3500,
+    });
+    blocked = false;
+    await vi.waitFor(async () => expect(await harness.run(queueSize)).toBe(0), { timeout: 4000 });
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === base.threadId);
+    expect(
+      thread?.activities.filter((row) => row.kind.startsWith("approval.")).map((row) => row.kind),
+    ).toEqual(["approval.requested", "approval.resolved"]);
+  });
+
   it("isolates a rejected event durably without pinning the next projection", async () => {
     const harness = await createHarness({
       serverSettings: { enableAssistantStreaming: true },

@@ -1,3 +1,4 @@
+import { isRequestProjection, pendingRequestActivities } from "../providerPendingActivities.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { createHash } from "node:crypto";
@@ -1078,6 +1079,7 @@ const make = Effect.gen(function* () {
     retryProjectionSql(Effect.suspend(() => orchestrationEngine.dispatch(command)));
   const replayBarrier = makeBufferedReplayBarrier();
   const sql = yield* SqlClient.SqlClient;
+  const requestActivities = pendingRequestActivities(sql, orchestrationEngine);
   // This map holds only identifiers, never the raw notification.
   const pendingChunks = new Map<
     MessageId,
@@ -3124,8 +3126,8 @@ const make = Effect.gen(function* () {
       // event, and they are the last work an event performs. Isolating each
       // dispatch keeps one failing append from discarding the remaining ones
       // and from aborting the event before it can be marked processed.
-      yield* Effect.forEach(activities, (activity) =>
-        dispatchProjection({
+      yield* Effect.forEach(activities, (activity) => {
+        const command = {
           type: "thread.activity.append",
           commandId:
             activity === childReply
@@ -3134,7 +3136,9 @@ const make = Effect.gen(function* () {
           threadId: thread.id,
           activity,
           createdAt: activity.createdAt,
-        }).pipe(
+        } as const;
+        if (isRequestProjection(command)) return requestActivities.append(command);
+        return dispatchProjection(command).pipe(
           // A transient SQLITE_BUSY should not cost the work log an entry: retry
           // briefly before giving up, since the event is marked processed
           // afterwards and replay will not deliver it again.
@@ -3154,8 +3158,8 @@ const make = Effect.gen(function* () {
                   cause: Cause.pretty(cause),
                 }),
           ),
-        ),
-      ).pipe(Effect.asVoid);
+        );
+      }).pipe(Effect.asVoid);
     });
 
   /**
@@ -3177,7 +3181,7 @@ const make = Effect.gen(function* () {
         return command === null
           ? Effect.void
           : dispatchProjection(command).pipe(
-              Effect.tapErrorCause((cause) =>
+              Effect.tapCause((cause) =>
                 Effect.logWarning(
                   "provider runtime ingestion failed to write the terminal turn session",
                   {
@@ -3424,6 +3428,7 @@ const make = Effect.gen(function* () {
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
+      yield* Effect.forkScoped(requestActivities.monitor);
       const pending = yield* sql<{
         planId: string;
         cursor: number;

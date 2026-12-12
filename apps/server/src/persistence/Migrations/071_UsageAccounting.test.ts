@@ -39,8 +39,10 @@ it.effect("preserves prior usage and rolls back an interrupted schema migration 
     );
     yield* sql`DROP TABLE usage_accounting_days`;
 
-    assert.deepStrictEqual(yield* runMigrations(), [[71, "UsageAccounting"]]);
-    assert.deepStrictEqual(yield* runMigrations(), []);
+    assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 71 }), [
+      [71, "UsageAccounting"],
+    ]);
+    assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 71 }), []);
     assert.deepStrictEqual(yield* usage.listDays, [legacyDay]);
     assert.deepStrictEqual(yield* usage.listTokenBreakdownDays, [legacyModel]);
     assert.deepStrictEqual(yield* usage.listAccountingDays(legacyDay.day), []);
