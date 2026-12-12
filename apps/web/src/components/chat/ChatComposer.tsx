@@ -78,6 +78,7 @@ import { type ComposerPromptEditorHandle, ComposerPromptEditor } from "../Compos
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ThreadAgentControl } from "./ThreadAgentControl";
 import { ComposerFastMode } from "./ComposerFastMode";
+import { ComposerPersistentMode, useComposerPersistentMode } from "./ComposerPersistentMode";
 import { CameraCaptureDialog } from "./CameraCaptureDialog";
 import { type ComposerCommandItem, ComposerCommandMenu } from "./ComposerCommandMenu";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
@@ -1682,6 +1683,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     modelOptions: selectedComposerModelOptions,
     prompt,
     onPromptChange: setPromptFromTraits,
+  });
+  const persistentMode = useComposerPersistentMode({
+    provider: selectedProvider,
+    providerInstanceId: selectedInstanceId,
+    model: selectedModel,
+    models: selectedProviderModels,
+    modelOptions: selectedComposerModelOptions,
+    threadTarget: composerDraftTarget,
   });
   const pendingPrimaryAction = useMemo(
     () =>
@@ -3724,6 +3733,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 />
 
                 {providerTraitsPicker}
+                {persistentMode && (
+                  <ComposerPersistentMode compact={isComposerFooterCompact} {...persistentMode} />
+                )}
                 <ComposerFastMode
                   provider={selectedProvider}
                   providerInstanceId={selectedInstanceId}
