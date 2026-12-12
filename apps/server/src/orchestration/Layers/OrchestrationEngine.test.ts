@@ -73,6 +73,7 @@ async function createOrchestrationSystem() {
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   return {
     engine,
+    snapshotQuery,
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     run: <A, E>(effect: Effect.Effect<A, E>) => runtime.runPromise(effect),
     dispose: () => runtime.dispose(),
@@ -105,7 +106,8 @@ describe("OrchestrationEngine", () => {
     const completedAt = "2026-01-01T00:00:02.000Z";
     const instanceId = ProviderInstanceId.make("codex");
     const modelSelection = { instanceId, model: "gpt-5-codex" };
-    const thread = async () => (await system.readModel()).threads.find((row) => row.id === threadId);
+    const thread = async () =>
+      (await system.readModel()).threads.find((row) => row.id === threadId);
     const dispatch = (command: OrchestrationCommand) => system.run(engine.dispatch(command));
     const options = {
       runtimeMode: "approval-required",
@@ -279,12 +281,31 @@ describe("OrchestrationEngine", () => {
         activeTurnId: null,
         updatedAt: completedAt,
       });
-      expect(repaired?.latestTurn).toMatchObject({
+      const recoveredTurn = {
         turnId,
         state: "completed",
         completedAt,
         recovered: true,
-      });
+      };
+      expect(repaired?.latestTurn).toMatchObject(recoveredTurn);
+
+      const { snapshotQuery } = system;
+      const { command, shell, threadShell, detail } = await system.run(
+        Effect.all({
+          command: snapshotQuery.getCommandReadModel(),
+          shell: snapshotQuery.getShellSnapshot(),
+          threadShell: snapshotQuery.getThreadShellById(threadId),
+          detail: snapshotQuery.getThreadDetailSnapshotById(threadId),
+        }),
+      );
+      expect(command.threads.find((row) => row.id === threadId)?.latestTurn).toMatchObject(
+        recoveredTurn,
+      );
+      expect(shell.threads.find((row) => row.id === threadId)?.latestTurn).toMatchObject(
+        recoveredTurn,
+      );
+      expect(Option.getOrUndefined(threadShell)?.latestTurn).toMatchObject(recoveredTurn);
+      expect(Option.getOrUndefined(detail)?.thread.latestTurn).toMatchObject(recoveredTurn);
       expect(repaired?.messages).toEqual([
         expect.objectContaining({ text: "Keep present text exactly", streaming: false }),
       ]);
