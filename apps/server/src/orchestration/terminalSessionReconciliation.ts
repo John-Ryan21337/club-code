@@ -16,7 +16,7 @@ type CurrentTurn = {
   readonly id: ThreadTurn["id"];
   readonly session:
     | (Omit<OrchestrationSession, "providerInstanceId"> & {
-        readonly providerInstanceId?: ProviderInstanceId | null;
+        readonly providerInstanceId?: ProviderInstanceId | null | undefined;
       })
     | null;
   readonly latestTurn:

@@ -64,7 +64,7 @@ export interface ProviderThreadReadResult {
  */
 export interface ProviderServiceShape {
   /** The daemon bridge coalesces loss reports until the projection monitor takes them. */
-  readonly takeReplayGap?: () => boolean;
+  readonly persistentRuntimeJournal?: boolean;
   readonly codexExperimental?: (
     input: CodexExperimentalInput,
   ) => Effect.Effect<CodexExperimentalResult, ProviderServiceError>;

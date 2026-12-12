@@ -5963,7 +5963,7 @@ describe("ProviderRuntimeIngestion", () => {
       createdAt: "2026-01-01T12:00:00.000Z",
       threadId: asThreadId("thread-1"),
       turnId: asTurnId("turn-storage"),
-      itemId: asItemId("item-storage"),
+      itemId: RuntimeItemId.make("item-storage"),
     };
     harness.emit(attachProviderDaemonRuntimeEventCursor({
       ...base,

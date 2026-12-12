@@ -5868,6 +5868,7 @@ export default function ChatView(props: ChatViewProps) {
     const itemKey = manualFollowUpMapKey(targetThread.environmentId, targetThread.id, item.id);
     const api = readEnvironmentApi(targetThread.environmentId);
     const localApi = readLocalApi();
+    if (item.status !== "handoff") return;
     const activationCommandId = item.activationCommandId;
     const inFlightKeys = manualFollowUpCancellationInFlightKeysRef.current;
     if (!api || !localApi || activationCommandId === null || inFlightKeys.has(itemKey)) {

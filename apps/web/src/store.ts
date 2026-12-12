@@ -2292,7 +2292,7 @@ function applyEnvironmentOrchestrationEvent(
               ? { ...message, streaming: false, completedAt }
               : message,
           ),
-          updatedAt: maxIso(thread.updatedAt, event.occurredAt),
+          updatedAt: maxIso(thread.updatedAt ?? null, event.occurredAt),
         };
       });
 

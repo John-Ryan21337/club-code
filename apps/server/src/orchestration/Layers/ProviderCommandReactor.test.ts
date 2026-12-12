@@ -1944,7 +1944,7 @@ describe("ProviderCommandReactor", () => {
         threadId,
         provider: ProviderDriverKind.make("codex"),
         providerInstanceId: ProviderInstanceId.make("codex"),
-        status: bindingState === "stale-running" ? "running" : "ready",
+        status: bindingState === "stale-running" ? "running" : "stopped",
         runtimeMode: "approval-required",
         // The daemon may clear its active turn before its terminal event is
         // applied by startup replay. Mirror that inventory/projection split.

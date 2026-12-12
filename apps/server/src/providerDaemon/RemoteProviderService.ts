@@ -343,17 +343,6 @@ async function readRemoteHealth(
   return decodeHealthJson(response.body);
 }
 
-function isProviderDaemonQuarantineGap(event: ProviderRuntimeEvent): boolean {
-  if (event.type !== "runtime.warning") return false;
-  const detail = event.payload.detail;
-  return (
-    detail !== null &&
-    typeof detail === "object" &&
-    "category" in detail &&
-    detail.category === "provider-daemon-quarantine-gap"
-  );
-}
-
 export function remoteProviderCursorProjectorForConfig(config: {
   readonly providerDaemon?: unknown;
   readonly providerSupervisor?: unknown;
@@ -414,7 +403,6 @@ const makeRemoteProviderService = Effect.gen(function* () {
         }).pipe(Effect.as(Option.none())),
       ),
     );
-  let gapReported = false;
   let eventCursor = Option.match(initialProjectionState, {
     onNone: () => 0,
     onSome: (state) =>
@@ -446,27 +434,9 @@ const makeRemoteProviderService = Effect.gen(function* () {
               ? {}
               : { idleIntervalMs: PROVIDER_DAEMON_EVENT_IDLE_INTERVAL_MS }),
             onRecord: async (record) => {
-              if (isProviderDaemonQuarantineGap(record.event)) {
-                gapReported = true;
-                // The daemon made a durable payload-free forward-progress
-                // decision. Re-read live session inventory before advancing the
-                // bridge cursor so the backend does not infer session truth from
-                // the missing incompatible event.
-                await publishRuntimeEvent(
-                  rpc(daemonConfig, { method: "listSessions", payload: {} }).pipe(
-                    Effect.tap((sessions) =>
-                      Effect.logWarning("provider daemon event quarantine gap reconciled", {
-                        cursor: record.cursor,
-                        activeSessionCount: sessions.length,
-                      }),
-                    ),
-                    Effect.catch(() => Effect.void),
-                  ),
-                  { signal },
-                );
-                eventCursor = Math.max(eventCursor, record.cursor);
-                return;
-              }
+              // A quarantine receipt is itself an ordered, payload-free journal
+              // record. Forward it across both hops, even when it is the tail.
+              // Only the canonical consumer may acknowledge it.
               await publishRuntimeEvent(
                 bridge.publish(attachProviderDaemonRuntimeEventCursor(record.event, record.cursor)),
                 { signal },
@@ -495,11 +465,7 @@ const makeRemoteProviderService = Effect.gen(function* () {
   );
 
   const service: ProviderServiceShape = {
-    takeReplayGap: () => {
-      const pending = gapReported;
-      gapReported = false;
-      return pending;
-    },
+    persistentRuntimeJournal: true,
     grantAgentBrowser: (input) =>
       rpc(daemonConfig, { method: "agentBrowserGrant", payload: input }),
     revokeAgentBrowser: (input) =>
