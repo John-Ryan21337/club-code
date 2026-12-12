@@ -1886,77 +1886,86 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
-  it("preserves recovery context alongside custom guidance for a first user turn on a fallback provider", async () => {
-    const harness = await createHarness();
-    const threadId = ThreadId.make("thread-1");
-    const now = "2026-01-01T00:00:00.000Z";
-    fs.mkdirSync(path.dirname(harness.systemPromptPath), { recursive: true });
-    fs.writeFileSync(harness.systemPromptPath, "Follow the repository rules.", "utf8");
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.message.assistant.delta",
-        commandId: CommandId.make("cmd-recovery-context-delta"),
-        threadId,
-        messageId: asMessageId("assistant-recovery-context"),
-        turnId: asTurnId("prior-turn"),
-        delta: "The previous session inspected the workspace.",
-        createdAt: now,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.message.assistant.complete",
-        commandId: CommandId.make("cmd-recovery-context-complete"),
-        threadId,
-        messageId: asMessageId("assistant-recovery-context"),
-        turnId: asTurnId("prior-turn"),
-        createdAt: now,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.make("cmd-recovery-context-session"),
-        threadId,
-        session: {
+  it.each(["opencode", "grokApi"])(
+    "scopes the first cross-provider turn to the context allowed for %s",
+    async (provider) => {
+      const harness = await createHarness();
+      const threadId = ThreadId.make("thread-1");
+      const now = "2026-01-01T00:00:00.000Z";
+      fs.mkdirSync(path.dirname(harness.systemPromptPath), { recursive: true });
+      fs.writeFileSync(harness.systemPromptPath, "Follow the repository rules.", "utf8");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("cmd-recovery-context-delta"),
           threadId,
-          status: "ready",
-          providerName: "codex",
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          messageId: asMessageId("assistant-recovery-context"),
+          turnId: asTurnId("prior-turn"),
+          delta: "The previous session inspected the workspace.",
+          createdAt: now,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.message.assistant.complete",
+          commandId: CommandId.make("cmd-recovery-context-complete"),
+          threadId,
+          messageId: asMessageId("assistant-recovery-context"),
+          turnId: asTurnId("prior-turn"),
+          createdAt: now,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-recovery-context-session"),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: now,
+          },
+          createdAt: now,
+        }),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-recovery-context-start"),
+          threadId,
+          message: {
+            messageId: asMessageId("user-recovery-context"),
+            role: "user",
+            text: "continue the work",
+            attachments: [],
+          },
+          modelSelection: { instanceId: ProviderInstanceId.make(provider), model: "test-model" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
           runtimeMode: "approval-required",
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: now,
-        },
-        createdAt: now,
-      }),
-    );
-    await Effect.runPromise(
-      harness.engine.dispatch({
-        type: "thread.turn.start",
-        commandId: CommandId.make("cmd-recovery-context-start"),
-        threadId,
-        message: {
-          messageId: asMessageId("user-recovery-context"),
-          role: "user",
-          text: "continue the work",
-          attachments: [],
-        },
-        modelSelection: { instanceId: ProviderInstanceId.make("opencode"), model: "test-model" },
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: "approval-required",
-        createdAt: now,
-      }),
-    );
-    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
-    const sent = harness.sendTurn.mock.calls[0]?.[0];
-    const sentInput =
-      typeof sent === "object" && sent !== null && "input" in sent ? sent.input : undefined;
-    expect(sentInput).toContain("System prompt:\nFollow the repository rules.\n\nUser request:\n");
-    expect(sentInput).toContain("You are taking over an existing Club Code chat");
-    expect(sentInput).toContain("Assistant:\nThe previous session inspected the workspace.");
-    expect(sentInput).toContain("Current user request:\ncontinue the work");
-  });
+          createdAt: now,
+        }),
+      );
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      const sent = harness.sendTurn.mock.calls[0]?.[0];
+      const sentInput =
+        typeof sent === "object" && sent !== null && "input" in sent ? sent.input : undefined;
+      if (provider === "grokApi") {
+        expect(sentInput).toBe("continue the work");
+        return;
+      }
+      expect(sentInput).toContain(
+        "System prompt:\nFollow the repository rules.\n\nUser request:\n",
+      );
+      expect(sentInput).toContain("You are taking over an existing Club Code chat");
+      expect(sentInput).toContain("Assistant:\nThe previous session inspected the workspace.");
+      expect(sentInput).toContain("Current user request:\ncontinue the work");
+    },
+  );
 
   it("does not prepend a blank system prompt or apply the prompt to later provider turns", async () => {
     const harness = await createHarness();
