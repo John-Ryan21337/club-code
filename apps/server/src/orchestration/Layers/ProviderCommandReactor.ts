@@ -156,6 +156,7 @@ const STARTUP_REPAIR_RETRY_LIMIT = 4;
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const DEFAULT_THREAD_TITLE = "New thread";
 const RESTART_RECOVERY_COMMAND_PREFIX = "server:restart-recovery:";
+const STALE_STEER_RECOVERY_COMMAND_PREFIX = "server:startup-post-terminal-stale-steer:";
 const PAID_API_MANUAL_SEND_DETAIL = "Send a message manually to use the paid xAI API.";
 const RESTART_RECOVERY_PROMPT = "Club Code restarted, continue what you were doing";
 const RESTART_RECOVERY_DETAIL =
@@ -2045,6 +2046,10 @@ const make = Effect.gen(function* () {
           if (staleSteerMessage === undefined) {
             return;
           }
+          const target = yield* resolveConfiguredDriver(thread.modelSelection.instanceId);
+          if (Option.isNone(target) || target.value === GROK_API_DRIVER_KIND) {
+            return;
+          }
 
           const hasStaleSteerRecoveryDiagnostic = thread.activities.some(
             (activity) =>
@@ -2104,12 +2109,7 @@ const make = Effect.gen(function* () {
           yield* orchestrationEngine.dispatch({
             type: "thread.turn.start",
             commandId: CommandId.make(
-              [
-                "server:startup-post-terminal-stale-steer",
-                thread.id,
-                staleSteerMessage.id,
-                latestTurn.turnId,
-              ].join(":"),
+              `${STALE_STEER_RECOVERY_COMMAND_PREFIX}${thread.id}:${staleSteerMessage.id}:${latestTurn.turnId}`,
             ),
             threadId: thread.id,
             message: {
@@ -2356,7 +2356,8 @@ const make = Effect.gen(function* () {
       event.payload.modelSelection ?? threadModelSelections.get(thread.id) ?? thread.modelSelection;
     const automatic =
       event.payload.dispatchSource === "auto-nudge" ||
-      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) === true;
+      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) === true ||
+      event.commandId?.startsWith(STALE_STEER_RECOVERY_COMMAND_PREFIX) === true;
     const automaticTarget = automatic
       ? yield* resolveConfiguredDriver(desiredModelSelection.instanceId)
       : Option.none();

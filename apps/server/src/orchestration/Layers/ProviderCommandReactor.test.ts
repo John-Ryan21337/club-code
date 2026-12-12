@@ -1452,22 +1452,45 @@ describe("ProviderCommandReactor", () => {
       threadModelSelection: modelSelection,
     });
     const threadId = ThreadId.make("thread-1");
+    const completedTurnId = asTurnId("paid-auto-nudge-completed-turn");
+    const createdAt = "2026-01-01T00:00:01.000Z";
     await Effect.runPromise(
       harness.engine.dispatch({
-        type: "thread.turn.start",
+        type: "thread.auto-nudge.configure",
+        commandId: CommandId.make("paid-auto-nudge-configure"),
+        threadId,
+        expectedAuthorityRevision: 0,
+        mode: "steady-progress",
+        prompt: "Continue",
+        backgroundContinuation: false,
+        maxRounds: 1,
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("paid-auto-nudge-checkpoint"),
+        threadId,
+        turnId: completedTurnId,
+        completedAt: createdAt,
+        checkpointRef: CheckpointRef.make("refs/cafe/test"),
+        status: "ready",
+        files: [],
+        checkpointTurnCount: 1,
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.auto-nudge.dispatch",
         commandId: CommandId.make("paid-auto-nudge"),
         threadId,
-        message: {
-          messageId: asMessageId("paid-auto-nudge"),
-          role: "user",
-          text: "Continue",
-          attachments: [],
-        },
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        modelSelection,
-        dispatchSource: "auto-nudge",
-        createdAt: "2026-01-01T00:00:01.000Z",
+        expectedAuthorityRevision: 1,
+        completedTurnId,
+        messageId: asMessageId("paid-auto-nudge"),
+        dispatchSource: "foreground",
+        createdAt,
       }),
     );
     await waitFor(async () => {
@@ -1480,6 +1503,45 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startSession).not.toHaveBeenCalled();
     expect(harness.sendTurn).not.toHaveBeenCalled();
   });
+
+  it.each(["restart-recovery", "startup-post-terminal-stale-steer"])(
+    "blocks an admitted %s command before opening a Grok session",
+    async (source) => {
+      const instanceId = ProviderInstanceId.make("paid_workspace");
+      const modelSelection = { instanceId, model: "grok-fixture" };
+      const harness = await createHarness({
+        providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
+        threadModelSelection: modelSelection,
+      });
+      const threadId = ThreadId.make("thread-1");
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`server:${source}:thread-1:stale-turn`),
+          threadId,
+          message: {
+            messageId: asMessageId("paid-recovery-message"),
+            role: "user",
+            text: "Continue",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          modelSelection,
+          createdAt: "2026-01-01T00:00:01.000Z",
+        }),
+      );
+      await waitFor(async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        return (
+          thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed") ===
+          true
+        );
+      });
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+    },
+  );
 
   it("skips restart recovery entirely when the provider session inventory is unavailable", async () => {
     const listSessionsInventory = vi.fn(() =>
