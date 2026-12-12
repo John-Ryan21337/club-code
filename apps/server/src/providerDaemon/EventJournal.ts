@@ -84,6 +84,11 @@ export interface ProviderDaemonPersistentEventJournal {
     cursor: number,
     limit?: number,
   ) => Effect.Effect<ReadonlyArray<ProviderDaemonEventRecord>>;
+  /** Skip only a long, fully proven disposable prefix during HTTP catch-up. */
+  readonly commandReplayPrefix?: (
+    cursor: number,
+    throughCursor: number,
+  ) => Effect.Effect<{ readonly cursor: number; readonly skipped: number }>;
   /**
    * Reads one bounded replay page without crossing a previously captured
    * journal high-water cursor.
@@ -631,6 +636,32 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
         return repaired;
       });
 
+    // Interleaved stdout has no chat projection. Inspect a bounded metadata
+    // page, never payloads. Unknown rows (including unfinished backfill) are
+    // barriers. Leave a real record at the tail for delivery and checkpointing.
+    const commandReplayPrefix = (cursor: number, throughCursor: number) =>
+      Effect.gen(function* () {
+        const [prefix] = yield* sql<{ cursor: number | null; skipped: number }>`
+          WITH page AS MATERIALIZED (
+            SELECT events.cursor, COALESCE(metadata.disposable, 0) AS disposable
+            FROM provider_daemon_events AS events
+            LEFT JOIN provider_daemon_journal_records AS metadata
+              ON metadata.cursor = events.cursor AND metadata.owner_key = events.owner_key
+            WHERE events.owner_key = ${ownerKey} AND events.cursor > ${cursor}
+              AND events.cursor <= ${throughCursor}
+            ORDER BY events.cursor LIMIT 256
+          )
+          SELECT MAX(cursor) AS cursor, COUNT(*) AS skipped FROM page
+          WHERE cursor < COALESCE(
+            (SELECT MIN(cursor) FROM page WHERE disposable <> 1),
+            (SELECT MAX(cursor) FROM page)
+          )
+        `.pipe(Effect.orDie);
+        return prefix && prefix.cursor !== null && prefix.skipped >= 32
+          ? { cursor: prefix.cursor, skipped: prefix.skipped }
+          : { cursor, skipped: 0 };
+      });
+
     const replayPageAfter = (
       cursor: number,
       limit: number = PROVIDER_PIPELINE_POLICY.daemonReplayPageRecords,
@@ -869,6 +900,7 @@ export const makePersistentProviderDaemonEventJournal = (options?: {
       publish,
       replayAfter,
       replayPageAfter,
+      commandReplayPrefix,
       replayPageThrough,
       subscribe,
       subscribeWithReplayBoundary,

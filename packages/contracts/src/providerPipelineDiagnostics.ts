@@ -26,6 +26,7 @@ export const ProviderPipelineDaemonStreamDiagnostics = Schema.Struct({
   activeStreamCount: NonNegativeInt,
   replayPageCount: NonNegativeInt,
   replayRecordCount: NonNegativeInt,
+  skippedReplayOutputCount: NonNegativeInt.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
   replayBytes: NonNegativeInt,
   drainWaitCount: NonNegativeInt,
   queuedLiveRecords: NonNegativeInt,

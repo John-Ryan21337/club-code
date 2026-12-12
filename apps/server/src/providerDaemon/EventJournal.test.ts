@@ -439,6 +439,38 @@ describe("ProviderDaemonEventJournal", () => {
     );
   });
 
+  it("limits catch-up sampling to a proven prefix and keeps a real checkpoint", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const journal = yield* makePersistentProviderDaemonEventJournal({ capacity: 100 });
+        const records = yield* Effect.forEach(
+          Array.from({ length: 40 }, (_, i) => i),
+          (i) => journal.publish(makeCommandDelta(`output-${i}`)),
+        );
+        const protectedRow = yield* journal.publish({
+          ...makeCommandDelta("correlated"),
+          requestId: RuntimeRequestId.make("request"),
+        });
+        const tail = yield* journal.publish(makeCommandDelta("tail"));
+        expect(yield* journal.commandReplayPrefix!(0, records[30]!.cursor)).toEqual({
+          cursor: 0,
+          skipped: 0,
+        });
+        expect(yield* journal.commandReplayPrefix!(0, records[39]!.cursor)).toEqual({
+          cursor: records[38]!.cursor,
+          skipped: 39,
+        });
+        const prefix = yield* journal.commandReplayPrefix!(0, tail.cursor);
+        expect(prefix).toEqual({ cursor: records[39]!.cursor, skipped: 40 });
+        expect(yield* journal.replayPageThrough(prefix.cursor, tail.cursor)).toEqual([
+          protectedRow,
+          tail,
+        ]);
+        expect((yield* journal.snapshot).retainedEventCount).toBe(42);
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistenceMemory)),
+    );
+  });
+
   it("makes only scoped native command-output fragments disposable under pressure", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {

@@ -27,6 +27,7 @@ import {
   type ProviderRuntimeEventBase,
   type ProviderSession,
 } from "@cafecode/contracts";
+import { snapshotProviderPipelineDiagnostics } from "@cafecode/shared/providerPipelineDiagnostics";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -483,17 +484,21 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
     for (let index = 0; index < OUTPUT_RECORDS; index += 500) {
       // The production journal still encodes, inserts, deduplicates, and prunes
       // each event. Batching commits keeps fsync throughput out of the test.
-      const writing = runtime.runPromise(
-        sql.withTransaction(
-          Effect.gen(function* () {
-            for (let offset = 0; offset < 500; offset += 1) {
-              yield* journal.publish(commandOutput(index + offset));
-            }
-          }),
-        ),
-      );
-      if (index % 5_000 === 0) await Promise.all([writing, checkResponsive()]);
-      else await writing;
+      // Do not hold the writer lock for all 500 synthetic publishes. The
+      // actual producer commits each publish separately.
+      for (let batch = 0; batch < 500; batch += 100) {
+        const writing = runtime.runPromise(
+          sql.withTransaction(
+            Effect.gen(function* () {
+              for (let offset = batch; offset < batch + 100; offset += 1) {
+                yield* journal.publish(commandOutput(index + offset));
+              }
+            }),
+          ),
+        );
+        if (index % 5_000 === 0) await Promise.all([writing, checkResponsive()]);
+        else await writing;
+      }
       if (index === 5_000) {
         for (const fixture of answers)
           await publish(assistantDelta(fixture.thread, "middle", fixture.middle));
@@ -676,11 +681,14 @@ it.skipIf(process.env.CAFE_CODE_RUN_PROVIDER_FLOOD_E2E !== "1")(
     expect(events.filter(({ type }) => outboundActions.has(type))).toEqual([]);
     expect(rpcMethods.filter((method) => method !== "listSessions")).toEqual([]);
     expect(transportFailures).toEqual([]);
+    const { skippedReplayOutputCount } = snapshotProviderPipelineDiagnostics().daemonStream;
+    expect(skippedReplayOutputCount).toBeGreaterThan(40_000);
     expect(peakReadMs).toBeLessThan(2_000);
     expect(rssGrowth).toBeLessThan(384 * 1024 * 1024);
     console.info("Provider flood fixture passed its recovery assertions", {
       commandRecords: OUTPUT_RECORDS,
       retainedRecords: retained.retainedEventCount,
+      skippedReplayOutputCount,
       oldestRetainedCursor: retained.oldestCursor,
       lagAtReconnect: endCursor - partialCursor,
       publishRecordsPerSecond: Math.round((OUTPUT_RECORDS * 1000) / publishMs),

@@ -1173,6 +1173,14 @@ export async function handleProviderDaemonEventStream(
       for (;;) {
         if (!active) return cursor;
         const bound = throughCursor();
+        if (journal.commandReplayPrefix && bound - cursor > 2_048) {
+          const prefix = await runJournalEffect(journal.commandReplayPrefix(cursor, bound));
+          if (!active) return cursor;
+          if (prefix.skipped > 0) {
+            addProviderDaemonStreamDiagnostics({ skippedReplayOutputCount: prefix.skipped });
+            cursor = prefix.cursor;
+          }
+        }
         const page = await runJournalEffect(
           journal.replayPageThrough(
             cursor,
