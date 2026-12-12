@@ -30,6 +30,10 @@ const encodeSnapshotJson = Schema.encodeEffect(snapshotJson);
 const decodeDay = Schema.decodeUnknownEffect(UsageStatsDayKey);
 const rejectObservation = () => new UsageAccountingObservationRejected({ reason: "invalid" });
 
+// One revision cannot reasonably report more than six years of continuous
+// work at 5,000 tokens per second. Keep the lifetime ceiling separate.
+const MAX_PROCESSED_TOKENS_PER_OBSERVATION = 1_000_000_000_000;
+
 function optionalDelta(current: number | undefined, previous: number | undefined) {
   if (current === undefined && (previous ?? 0) > 0) {
     throw new Error("Accounting revision dropped a previously reported subset.");
@@ -191,11 +195,16 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
             catch: rejectObservation,
           });
 
+          const processed = deltas.reduce(
+            (total, delta) => total + delta.inputTokens + delta.outputTokens,
+            0,
+          );
+          // Reject an outlier across all models before debiting capacity or
+          // allowing it to become the baseline of a disabled observation.
+          if (processed > MAX_PROCESSED_TOKENS_PER_OBSERVATION) {
+            return yield* Effect.fail(rejectObservation());
+          }
           if (input.enabled && deltas.length > 0) {
-            const processed = deltas.reduce(
-              (total, delta) => total + delta.inputTokens + delta.outputTokens,
-              0,
-            );
             const capacity = yield* sql<{ id: number }>`
           UPDATE usage_accounting_capacity SET processed_tokens = processed_tokens + ${processed}
           WHERE id = 1 AND processed_tokens <= 9007199254740991 - ${processed}

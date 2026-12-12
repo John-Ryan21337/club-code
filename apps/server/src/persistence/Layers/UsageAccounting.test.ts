@@ -155,6 +155,40 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
+it.effect("rejects a combined model outlier without changing the disabled watermark", () =>
+  Effect.gen(function* () {
+    const ledger = yield* UsageStatsRepository;
+    const input = { day: DAY, provider: CODEX, enabled: false };
+    const rejected = yield* ledger
+      .recordAccountingSnapshot({
+        ...input,
+        snapshot: snapshot(
+          [
+            counters("sol", 600_000_000_000),
+            { ...counters("astra", 0), outputTokens: 500_000_000_000 },
+          ],
+          1,
+        ),
+      })
+      .pipe(
+        Effect.catchTag("UsageAccountingObservationRejected", (error) =>
+          Effect.succeed(error.reason),
+        ),
+      );
+    assert.strictEqual(rejected, "invalid");
+
+    const valid = counters("sol", 10);
+    yield* ledger.recordAccountingSnapshot({
+      ...input,
+      enabled: true,
+      snapshot: snapshot([valid], 2),
+    });
+    assert.deepStrictEqual(yield* ledger.listAccountingDays, [
+      { ...valid, day: DAY, provider: CODEX, role: "primary" },
+    ]);
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect("rolls back every row and the replay checkpoint if one model write fails", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -168,7 +202,11 @@ it.effect("rolls back every row and the replay checkpoint if one model write fai
       END
     `;
 
-    const available = counters("available", Number.MAX_SAFE_INTEGER - 1);
+    yield* sql`
+      UPDATE usage_accounting_capacity SET processed_tokens = ${Number.MAX_SAFE_INTEGER - 3}
+      WHERE id = 1
+    `;
+    const available = counters("available", 2);
     const blocked = counters("blocked", 1);
     const observation = {
       day: DAY,

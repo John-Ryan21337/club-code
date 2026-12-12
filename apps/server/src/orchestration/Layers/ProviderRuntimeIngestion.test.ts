@@ -5702,13 +5702,35 @@ describe("ProviderRuntimeIngestion", () => {
 
   it("advances the daemon cursor when the accounting ledger reaches its safe token limit", async () => {
     const harness = await createHarness();
-    harness.emit(accountingObservation(1, Number.MAX_SAFE_INTEGER, 1_000));
+    await harness.run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+        UPDATE usage_accounting_capacity SET processed_tokens = ${Number.MAX_SAFE_INTEGER - 1}
+        WHERE id = 1
+      `;
+      }),
+    );
+    harness.emit(accountingObservation(1, 1, 1_000));
     await emitAccountingFence(harness, 1_001);
-    expect(await harness.run(readAccountingInput)).toEqual([Number.MAX_SAFE_INTEGER]);
+    expect(await harness.run(readAccountingInput)).toEqual([1]);
 
     harness.emit(accountingObservation(1, 1, 2_000, "77536999-7c94-4d17-87ba-afa5cc6f169f"));
     await emitAccountingFence(harness, 2_001);
-    expect(await harness.run(readAccountingInput)).toEqual([Number.MAX_SAFE_INTEGER]);
+    expect(await harness.run(readAccountingInput)).toEqual([1]);
+    expect(await harness.run(readAccountingCursor)).toBe(2_000);
+  });
+
+  it("rejects an implausible accounting observation without exhausting unrelated scopes", async () => {
+    const harness = await createHarness();
+    harness.emit(accountingObservation(1, Number.MAX_SAFE_INTEGER, 1_000));
+    await emitAccountingFence(harness, 1_001);
+    expect(await harness.run(readAccountingInput)).toEqual([]);
+    expect(await harness.run(readAccountingCursor)).toBe(1_000);
+
+    harness.emit(accountingObservation(1, 73, 2_000, "77536999-7c94-4d17-87ba-afa5cc6f169f"));
+    await emitAccountingFence(harness, 2_001);
+    expect(await harness.run(readAccountingInput)).toEqual([73]);
     expect(await harness.run(readAccountingCursor)).toBe(2_000);
   });
 
