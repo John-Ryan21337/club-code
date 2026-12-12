@@ -14,25 +14,33 @@ Open **Settings > Usage > Detailed token usage**. Choose a role and period, then
 - The **API rate calculator** uses the USD rates per million tokens you enter for one provider and model. Net savings compare charging all input at the fresh rate with charging reads and writes at their own rates. A negative result means the cache cost more. The estimate excludes unpriced records and cannot determine subscription charges, quota or actual billing.
 - Codex reports primary and child counters separately when it can attribute them. A first cumulative reading after resume, rewind or child discovery can establish a baseline. Claude can include delegated work in primary usage. Compare models within the same coverage period. Detailed counts can differ from headline totals.
 - The **tokens/s** indicator appears during a running Codex or Claude turn when Club can match reported output to its measured generation interval. It updates on provider observations. It can be absent during a short reply, before the first sample, or when timing is ambiguous. It excludes unrelated tool time where the provider exposes the boundary.
-- Turning collection off pauses the totals. The server keeps replay checkpoints to avoid counting paused observations when collection resumes.
+- Turning collection off pauses the totals. The server keeps replay checkpoints to avoid counting paused observations when collection resumes. If a database failure prevents a checkpoint and you change collection settings before a backend restart, replay uses the setting in effect at recovery.
 
 Providers control prompt reuse. Club does not replay generated answers or reuse a previous tool result to answer a new request.
 
 ## Add an optional chat provider
 
-1. Install a trusted native CLI and sign in through that CLI. Use Antigravity CLI for Gemini, Grok Build for Grok, or AxiomCLI for Axiom.
+### Gemini and Axiom
+
+1. Install a trusted native CLI and sign in through that CLI. Use Antigravity CLI for Gemini or AxiomCLI for Axiom.
 2. In **Settings > Providers**, add an instance. Enter the absolute path to the CLI executable. The status check verifies the file. Starting a chat verifies the protocol and access.
 3. Select the instance, **Supervised** mode and ordinary chat in one project. Start with the CLI default model. Explicit model IDs require support from the CLI.
 
-These instances use the Agent Client Protocol over standard input and output. They support streamed text and cancellation. Club denies client tool and permission requests. Grok requires its native read-only sandbox. Gemini and Axiom use native approval modes. Review each CLI's own permissions and account costs before using it. Club does not manage billing, install tools, start these providers on discovery, or give them automatic title and commit generation work.
+These instances use the Agent Client Protocol over standard input and output. They support streamed text and cancellation. Club denies client tool and permission requests. Review each CLI's own permissions and account costs before using it. Club does not manage billing, install tools, start these providers on discovery, or give them automatic title and commit generation work.
+
+### Grok
+
+In **Settings > Providers**, add the Grok API instance. Choose a model ID that your xAI account can access. Enter the API key in the instance's key field. Club stores it as a sensitive **XAI_API_KEY**. Explicitly allow paid API requests before sending a message. Use **Supervised** text chat.
+
+This option sends messages to the xAI Responses API. It uses the completed turns in the current chat session for context. A session supports up to 12 exchanges, with a 32 KiB message limit and a 128 KiB request limit including history. Start a new chat when a limit is reached. It cannot use a Grok Build sign-in or resume an earlier CLI session. Stopping a turn closes Club's connection and ends that session. The provider can charge for a request even if you stop the turn or the connection fails. Check your usage before trying again. Club never retries an uncertain request automatically.
 
 ## Connect a phone or a second browser
 
 The [Android pilot](../apps/android/README.md) opens the authenticated mobile WebUI over trusted HTTPS. A paired client has the rights of its Club session. Revoke the client from **Settings > WebUI > Authorized clients** to end server access. Clearing the device alone leaves the server session valid until it expires or is revoked.
 
-The optional **Settings > WebUI > Remote pilot** uses a separate direct WebRTC data channel. Both browsers need a valid Club session and a private network path. The desktop or loopback owner chooses one conversation. Exchange the offer and answer through a trusted channel. Compare and confirm the verification code on both devices. Keep pairing text private because it can contain network addresses. Invitations expire after five minutes.
+The optional **Settings > WebUI > Remote pilot** uses a separate WebRTC data channel. Both browsers need separate valid sessions on the same Club server. The server checks that the viewer and owner are still authorized. The desktop or loopback owner chooses one conversation. Exchange the offer and answer through a trusted channel. Compare and confirm the verification code on both devices. Keep pairing text private because it can contain network addresses. Invitations expire after five minutes.
 
-The channel carries activity status and Stop requests. A Stop request opens the conversation for review on the host. The owner must use the existing Stop control. Close the pilot on either side to end sharing. Pair again to reconnect. There is no hosted signaling service, public relay or TURN fallback.
+The channel carries activity status and Stop requests. A Stop request opens the conversation for review on the host. The owner must use the existing Stop control. Close the pilot on either side to end sharing. Pair again to reconnect. Direct mode needs a private network path. If the devices cannot connect directly, both operators can select TURN over TLS and supply their own trusted relay address, port and temporary credentials. The relay sees network metadata. Pairing text includes the relay address allocated to the peer. Club does not provide a hosted relay or switch connection modes automatically.
 
 ## Runtime and recovery
 
