@@ -580,6 +580,9 @@ export type ItemLifecyclePayload = typeof ItemLifecyclePayload.Type;
 const ContentDeltaPayload = Schema.Struct({
   streamKind: RuntimeContentStreamKind,
   delta: Schema.String,
+  // Assistant text loss retains the stream edge with an empty delta. A preview
+  // would appear to be real text and interfere with exact completion recovery.
+  deltaTextStatus: Schema.optional(Schema.Literals(["oversized", "legacy-compacted"])),
   contentIndex: Schema.optional(Schema.Int),
   summaryIndex: Schema.optional(Schema.Int),
 });

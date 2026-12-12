@@ -38,6 +38,60 @@ function commandEvent(output: string): ProviderRuntimeEvent {
 }
 
 describe("compactProviderRuntimeEvent", () => {
+  it("keeps a 300 KiB assistant delta byte-for-byte rather than appending a preview marker", () => {
+    const delta = "x".repeat(300 * 1024);
+    const original = assistantDelta(delta);
+    const { event } = compactProviderRuntimeEvent(original);
+    if (event.type !== "content.delta") throw new Error("Expected the original delta event");
+    expect(event.payload.delta.length).toBe(delta.length);
+    expect(event.payload.delta === delta).toBe(true);
+    expect(event.raw?.payload).toEqual({ threadId: "native-thread" });
+    expect(providerRuntimeEventMaxBytes(event)).toBe(ASSISTANT_COMPLETION_MAX_BYTES);
+    expect(compactProviderRuntimeEvent(event).event).toEqual(event);
+  });
+
+  it("marks a delta that exceeds the encoded byte limit without emitting invented text", () => {
+    const delta = "\u{1f642}\r\n".repeat(150_000);
+    const original = assistantDelta(delta);
+    const { event, stats } = compactProviderRuntimeEvent(original);
+    const encoded = JSON.stringify(event);
+    const decoded = Schema.decodeUnknownSync(ProviderRuntimeEvent)(JSON.parse(encoded));
+    expect(original.payload.delta.length).toBeLessThan(ASSISTANT_COMPLETION_MAX_BYTES);
+    expect(decoded).toMatchObject({
+      eventId: original.eventId,
+      threadId: original.threadId,
+      turnId: original.turnId,
+      itemId: original.itemId,
+      type: "content.delta",
+      payload: { streamKind: "assistant_text", delta: "", deltaTextStatus: "oversized" },
+      raw: { payload: { threadId: "native-thread" } },
+    });
+    expect(stats.truncatedStrings).toBe(1);
+    expect(encoded).not.toContain("omit");
+    expect(compactProviderRuntimeEvent(decoded).event).toEqual(decoded);
+  });
+
+  it("does not replay a historical compacted delta as observed assistant text", () => {
+    const original = {
+      ...assistantDelta("cached preview\u2026"),
+      compaction: {
+        version: 1,
+        originalEncodedBytes: 300_000,
+        compactedEncodedBytes: 5_000,
+        sha256: "digest",
+        truncatedStrings: 1,
+        omittedArrayItems: 0,
+        omittedObjectKeys: 0,
+        depthOmissions: 0,
+      },
+    } as const;
+    const { event } = compactProviderRuntimeEvent(original);
+    expect(event).toMatchObject({
+      payload: { delta: "", deltaTextStatus: "legacy-compacted" },
+    });
+    expect(JSON.stringify(event)).not.toContain("cached preview");
+  });
+
   it("keeps small events byte-for-byte unchanged", () => {
     const event = commandEvent("ok");
     const result = compactProviderRuntimeEvent(event);
@@ -85,6 +139,24 @@ describe("compactProviderRuntimeEvent", () => {
     expect(JSON.stringify(result.event)).not.toContain("�");
   });
 });
+
+function assistantDelta(delta: string) {
+  return {
+    eventId: EventId.make("event-assistant-delta"),
+    provider: ProviderDriverKind.make("codex"),
+    threadId: ThreadId.make("thread-assistant"),
+    turnId: TurnId.make("assistant-turn"),
+    itemId: RuntimeItemId.make("assistant-item"),
+    createdAt: "2026-07-16T00:00:00.000Z",
+    type: "content.delta",
+    payload: { streamKind: "assistant_text", delta, contentIndex: 0 },
+    raw: {
+      source: "codex.app-server.notification",
+      method: "item/agentMessage/delta",
+      payload: { threadId: "native-thread", delta, unrelatedPrivateField: "omit" },
+    },
+  } as const satisfies ProviderRuntimeEvent;
+}
 
 function assistantEvent(detail: string): Extract<ProviderRuntimeEvent, { type: "item.completed" }> {
   const itemId = RuntimeItemId.make("assistant-item");

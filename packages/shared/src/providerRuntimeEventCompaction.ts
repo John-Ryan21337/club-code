@@ -61,11 +61,21 @@ export function isProviderAssistantCompletion(
   return event.type === "item.completed" && event.payload.itemType === "assistant_message";
 }
 
+type AssistantTextDeltaEvent = Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }> & {
+  readonly payload: { readonly streamKind: "assistant_text" };
+};
+
+export function isProviderAssistantTextDelta(
+  event: ProviderRuntimeEvent,
+): event is AssistantTextDeltaEvent {
+  return event.type === "content.delta" && event.payload.streamKind === "assistant_text";
+}
+
 export function providerRuntimeEventMaxBytes(
   event: ProviderRuntimeEvent,
   policy: ProviderPipelinePolicy = PROVIDER_PIPELINE_POLICY,
 ): number {
-  return isProviderAssistantCompletion(event)
+  return isProviderAssistantCompletion(event) || isProviderAssistantTextDelta(event)
     ? ASSISTANT_COMPLETION_MAX_BYTES
     : policy.canonicalEventMaxBytes;
 }
@@ -74,6 +84,50 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+function compactAssistantTextDelta(
+  original: AssistantTextDeltaEvent,
+  originalEncodedBytes: number,
+): CompactProviderRuntimeEventResult {
+  const { raw, compaction, ...base } = original;
+  const threadId = record(raw?.payload)?.threadId;
+  const routingRaw =
+    raw !== undefined && typeof threadId === "string" && NATIVE_THREAD_ID.test(threadId)
+      ? { source: raw.source, payload: { threadId } }
+      : undefined;
+  const deltaTextStatus =
+    original.payload.deltaTextStatus ?? (compaction === undefined ? undefined : "legacy-compacted");
+  let event: AssistantTextDeltaEvent = {
+    ...base,
+    ...(routingRaw === undefined ? {} : { raw: routingRaw }),
+    payload:
+      deltaTextStatus === undefined
+        ? original.payload
+        : { ...original.payload, delta: "", deltaTextStatus },
+  };
+  let compactedEncodedBytes = utf8ByteLength(JSON.stringify(event));
+  if (compactedEncodedBytes > ASSISTANT_COMPLETION_MAX_BYTES) {
+    event = { ...event, payload: { ...event.payload, delta: "", deltaTextStatus: "oversized" } };
+    compactedEncodedBytes = utf8ByteLength(JSON.stringify(event));
+  }
+  if (compactedEncodedBytes > ASSISTANT_COMPLETION_MAX_BYTES) {
+    throw new RangeError("assistant text delta identity exceeds the canonical event size limit");
+  }
+
+  return {
+    event,
+    stats: {
+      compacted: compactedEncodedBytes !== originalEncodedBytes,
+      originalEncodedBytes,
+      compactedEncodedBytes,
+      sha256: null,
+      truncatedStrings: Number(original.payload.delta !== event.payload.delta),
+      omittedArrayItems: 0,
+      omittedObjectKeys: Number(raw !== undefined),
+      depthOmissions: 0,
+    },
+  };
 }
 
 /** The native channel also routes terminal edges whose exact body is unavailable. */
@@ -377,6 +431,14 @@ export function compactProviderRuntimeEvent(
   const originalEncodedBytes = utf8ByteLength(originalJson);
   if (isProviderAssistantCompletion(original)) {
     return compactAssistantCompletion(original, originalEncodedBytes, policy);
+  }
+  if (
+    isProviderAssistantTextDelta(original) &&
+    (originalEncodedBytes > policy.canonicalEventMaxBytes ||
+      original.compaction !== undefined ||
+      (original.payload.deltaTextStatus !== undefined && original.payload.delta.length > 0))
+  ) {
+    return compactAssistantTextDelta(original, originalEncodedBytes);
   }
   if (originalEncodedBytes <= policy.canonicalEventMaxBytes) {
     return {
