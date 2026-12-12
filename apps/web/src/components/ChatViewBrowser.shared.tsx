@@ -5247,6 +5247,14 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
         turnId,
         payload: { taskId: "native-task-1" },
       } as const;
+      const child = {
+        id: "native-task-1",
+        provider: "claudeAgent",
+        activityId: childActivity.id,
+        label: "Link reviewer",
+        turnId,
+        startedAt: childActivity.createdAt,
+      } as const;
       const usage = { generatingMs: 3_000, outputTokens: 450, userMessages: 8 };
       const mounted = await mountChatView({
         viewport: WIDE_FOOTER_VIEWPORT,
@@ -5324,6 +5332,38 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
               activities: [childActivity],
             };
           }
+          if (body._tag === ORCHESTRATION_WS_METHODS.getThreadAgentConversations) {
+            if (body.projectId !== SECOND_PROJECT_ID || body.threadId !== threadId) {
+              return { kind: "list", children: [], nextBefore: null };
+            }
+            if (body.child) {
+              return {
+                kind: "detail",
+                entries: [
+                  {
+                    id: "child-reply",
+                    kind: "reply",
+                    text: "Checked the internal links.",
+                    createdAt: isoAt(34),
+                  },
+                ],
+                nextBefore: null,
+              };
+            }
+            return {
+              kind: "list",
+              children: [
+                child,
+                {
+                  ...child,
+                  id: "prior-task",
+                  label: "Earlier agent",
+                  turnId: TurnId.make("prior-turn"),
+                },
+              ],
+              nextBefore: null,
+            };
+          }
           return undefined;
         },
       });
@@ -5342,8 +5382,10 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
           .element(dialog.getByRole("button", { name: new RegExp(THREAD_TITLE) }))
           .not.toBeInTheDocument();
         await expect.element(dialog.getByText("Archived Docs Notes")).not.toBeInTheDocument();
+        await dialog.getByRole("combobox", { name: "Project", exact: true }).selectOptions("");
         await dialog.getByRole("button", { name: /Release checklist/ }).click({ timeout: 5_000 });
-        await expect.element(dialog.getByText(/Child agent 1 · Running/)).toBeVisible();
+        await expect.element(dialog.getByText(/Link reviewer · Running/)).toBeVisible();
+        await expect.element(dialog.getByText("Earlier agent")).not.toBeInTheDocument();
         await expect
           .element(
             dialog
@@ -5352,6 +5394,21 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
           )
           .toBeVisible();
         await page.screenshot({ path: "./__screenshots__/task-atrium.png" });
+        await dialog.getByText(/Link reviewer · Running/).click({ timeout: 5_000 });
+        await dialog.getByRole("button", { name: "Open conversation" }).click({ timeout: 5_000 });
+        const childDialog = page.getByRole("dialog", { name: "Link reviewer" });
+        await expect.element(childDialog.getByText("Checked the internal links.")).toBeVisible();
+        expect(wsRequests).toContainEqual(
+          expect.objectContaining({
+            _tag: ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+            projectId: SECOND_PROJECT_ID,
+            threadId,
+            child: { id: child.id, provider: child.provider, activityId: child.activityId },
+          }),
+        );
+        await childDialog
+          .getByRole("button", { name: "Close", exact: true })
+          .click({ timeout: 5_000 });
         await dialog.getByRole("button", { name: "Open thread" }).click({ timeout: 5_000 });
         await waitForURL(
           mounted.router,

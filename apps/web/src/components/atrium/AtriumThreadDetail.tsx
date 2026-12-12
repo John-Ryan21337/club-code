@@ -1,4 +1,4 @@
-import { ArrowUpRightIcon, BotIcon } from "lucide-react";
+import { ArrowUpRightIcon } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import type { OrchestrationThreadActivity, TurnId } from "@cafecode/contracts";
 
@@ -10,7 +10,8 @@ import {
 import { selectEnvironmentState, useStore } from "../../store";
 import type { SidebarThreadSummary } from "../../types";
 import { Button } from "../ui/button";
-import { atriumThreadStatus, childStatusLabels, deriveAtriumWork } from "./atriumWork";
+import { AtriumChildAgents } from "./AtriumChildAgents";
+import { atriumThreadStatus, deriveAtriumWork } from "./atriumWork";
 import { useAtriumResource } from "./useAtriumResource";
 
 const EMPTY_ACTIVITIES: readonly OrchestrationThreadActivity[] = [];
@@ -88,29 +89,8 @@ export function AtriumThreadDetail({
       ) : null}
       <div className="mt-4 border-t border-border/70 pt-3">
         <h4 className="text-sm font-medium">Child agents</h4>
-        {workflow.nodes.length > 0 ? (
-          <ul className="mt-2 grid gap-2">
-            {workflow.nodes.map((node, index) => (
-              <li key={node.id}>
-                <details className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-xs">
-                  <summary className="cursor-pointer break-words font-medium">
-                    <BotIcon className="mx-1 inline size-3.5 text-muted-foreground" aria-hidden />
-                    {node.name ?? `Child agent ${index + 1}`} · {childStatusLabels[node.status]}
-                  </summary>
-                  <ul className="mt-2 grid gap-1 pl-4 text-muted-foreground">
-                    {workflow.recentActivities
-                      .filter((activity) => activity.nodeId === node.id)
-                      .slice(0, 5)
-                      .map((activity) => (
-                        <li className="break-words" key={activity.id}>
-                          {activity.summary.slice(0, 200)}
-                        </li>
-                      ))}
-                  </ul>
-                </details>
-              </li>
-            ))}
-          </ul>
+        {turnId ? (
+          <AtriumChildAgents thread={thread} turnId={turnId} workflow={workflow} />
         ) : (
           <p className="mt-2 text-xs text-muted-foreground">
             No child agents reported for this turn.
