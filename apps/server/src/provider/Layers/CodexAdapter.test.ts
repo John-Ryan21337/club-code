@@ -367,11 +367,14 @@ it.effect("samples native command output before the detached journal handoff", (
       Stream.takeUntil((event) => event.eventId === assistantId),
       Stream.runCollect,
     );
-    assert.deepEqual(retained.map((event) => event.eventId), [
-      ...Array.from({ length: 8 }, (_, index) => asEventId(`output-${index}`)),
-      asEventId("child-output"),
-      assistantId,
-    ]);
+    assert.deepEqual(
+      retained.map((event) => event.eventId),
+      [
+        ...Array.from({ length: 8 }, (_, index) => asEventId(`output-${index}`)),
+        asEventId("child-output"),
+        assistantId,
+      ],
+    );
   }).pipe(
     Effect.provide(ServerConfig.layerTest(process.cwd(), process.cwd())),
     Effect.provide(providerSessionDirectoryTestLayer),

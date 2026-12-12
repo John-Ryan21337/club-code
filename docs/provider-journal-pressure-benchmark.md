@@ -52,17 +52,17 @@ The runner writes its measurement JSON after the workload and before the SQLite 
 
 On December 12, 2026, the same Windows host ran the installed revision's source and the upgraded journal in separate fixtures, one at a time. Both used the harness from `7807867b`, the default event envelope and the same 120,000 inputs. Each run used its own SQLite database. The benchmark measures the journal directly. It excludes renderer work, provider calls and HTTP replay sampling. Other host workloads were not controlled.
 
-| Measure | Release `16246138` | Candidate `6153d957` |
-| --- | ---: | ---: |
-| Watched records verified | 0/3 | 3/3 |
-| Remaining cursor lag | 44,920 | 0 |
-| Replay | 5,080 in 20.021 s, incomplete | 113,333 in 8.658 s |
-| Writes/s | 236.68 | 206.92 |
-| Sampled write p95 | 15.35 ms | 10.97 ms |
-| Contended write | failed at 155.50 ms | succeeded in 84.90 ms |
-| Peak process RSS | 232.82 MiB | 318.85 MiB |
-| HTTP heartbeat p95 / failures | 962.24 ms / 10 | 3.43 ms / 0 |
-| Timer drift p95 | 292.41 ms | 1.09 ms |
+| Measure                       |            Release `16246138` |  Candidate `6153d957` |
+| ----------------------------- | ----------------------------: | --------------------: |
+| Watched records verified      |                           0/3 |                   3/3 |
+| Remaining cursor lag          |                        44,920 |                     0 |
+| Replay                        | 5,080 in 20.021 s, incomplete |    113,333 in 8.658 s |
+| Writes/s                      |                        236.68 |                206.92 |
+| Sampled write p95             |                      15.35 ms |              10.97 ms |
+| Contended write               |           failed at 155.50 ms | succeeded in 84.90 ms |
+| Peak process RSS              |                    232.82 MiB |            318.85 MiB |
+| HTTP heartbeat p95 / failures |                962.24 ms / 10 |           3.43 ms / 0 |
+| Timer drift p95               |                     292.41 ms |               1.09 ms |
 
 Release replay jumped from cursor 1 to 70,001. None of the three records at 2, 59,994 and 59,995 survived. In the candidate, admission paused at 53,334 and 106,667 publishes to let the reader commit protected work. Replay verified all three records and the durable checkpoint reached 120,000. Every skipped cursor matched the count of disposable command-output records. The initial lag at the first read was 119,999 on the release and 53,333 on the candidate. The workload is identical, but admission control changes when the reader must run. The single-run measurements show a throughput and memory cost for the reliability and responsiveness gains.
 
