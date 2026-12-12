@@ -98,6 +98,7 @@ const withHarness = <A, E>(body: (harness: Harness) => Effect.Effect<A, E, Scope
           ...DEFAULT_SERVER_SETTINGS,
           usageStatsEnabled,
         })),
+        readGrokApiCredentials: () => Effect.succeed(undefined),
         updateSettings: () => unsupported(),
         streamChanges: Stream.fromPubSub(settingsPubSub),
       } as ServerSettingsShape;
