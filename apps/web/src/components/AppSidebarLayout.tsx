@@ -13,6 +13,7 @@ import { useStore } from "../store";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
 import { AmbientVideoWorkspace } from "./ambient/AmbientVideoWorkspace";
+import { TaskAtriumProvider } from "./atrium/TaskAtriumLauncher";
 
 const THREAD_SIDEBAR_WIDTH_STORAGE_KEY = "chat_thread_sidebar_width";
 const THREAD_SIDEBAR_MIN_WIDTH = 13 * 16;
@@ -42,6 +43,7 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
     activeEnvironmentId,
     settingsRouteActive,
   });
+  const workspaceEnvironmentId = environmentScope.retainedRouteEnvironmentId ?? activeEnvironmentId;
   const navigationSidebarOpen = useUiStateStore((state) => state.navigationSidebarOpen);
   const setNavigationSidebarOpen = useUiStateStore((state) => state.setNavigationSidebarOpen);
 
@@ -94,32 +96,34 @@ export function AppSidebarLayout({ children }: { children: ReactNode }) {
       open={navigationSidebarOpen}
       onOpenChange={setNavigationSidebarOpen}
     >
-      <Sidebar
-        side="left"
-        collapsible="icon"
-        className="cafe-thread-sidebar border-r border-border bg-card text-foreground"
-        resizable={{
-          minWidth: THREAD_SIDEBAR_MIN_WIDTH,
-          shouldAcceptWidth: ({ nextWidth, wrapper }) =>
-            wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-          storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-        }}
-      >
-        <ThreadSidebar />
-        <SidebarRail />
-      </Sidebar>
-      {/*
-       * Settings remains inside the same environment-scoped workspace so its
-       * player iframe survives route changes. Changing to an unrelated saved
-       * environment deliberately remounts the streaming player instead of
-       * carrying an iframe's playback/controller state across server identities.
-       */}
-      <AmbientVideoWorkspace
-        environmentScopeKey={environmentScope.scopeKey}
-        retainPlayerWithoutAnchor={settingsRouteActive}
-      >
-        {children}
-      </AmbientVideoWorkspace>
+      <TaskAtriumProvider environmentId={workspaceEnvironmentId}>
+        <Sidebar
+          side="left"
+          collapsible="icon"
+          className="cafe-thread-sidebar border-r border-border bg-card text-foreground"
+          resizable={{
+            minWidth: THREAD_SIDEBAR_MIN_WIDTH,
+            shouldAcceptWidth: ({ nextWidth, wrapper }) =>
+              wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
+            storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+          }}
+        >
+          <ThreadSidebar />
+          <SidebarRail />
+        </Sidebar>
+        {/*
+         * Settings remains inside the same environment-scoped workspace so its
+         * player iframe survives route changes. Changing to an unrelated saved
+         * environment deliberately remounts the streaming player instead of
+         * carrying an iframe's playback/controller state across server identities.
+         */}
+        <AmbientVideoWorkspace
+          environmentScopeKey={environmentScope.scopeKey}
+          retainPlayerWithoutAnchor={settingsRouteActive}
+        >
+          {children}
+        </AmbientVideoWorkspace>
+      </TaskAtriumProvider>
     </SidebarProvider>
   );
 }

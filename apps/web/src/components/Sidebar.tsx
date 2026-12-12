@@ -191,6 +191,7 @@ import {
 } from "./Sidebar.logic";
 import { sortThreads } from "../lib/threadSort";
 import { SidebarUpdatePill } from "./sidebar/SidebarUpdatePill";
+import { TaskAtriumLauncher } from "./atrium/TaskAtriumLauncher";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useIsPhysicalMobile } from "~/hooks/useMediaQuery";
 import { CommandDialogTrigger } from "./ui/command";
@@ -3254,6 +3255,7 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter() {
         </>
       ) : null}
       <SidebarMenu className="group-data-[collapsible=icon]:items-center">
+        <TaskAtriumLauncher />
         <SidebarMenuItem
           className={cn("flex items-center gap-1", open ? "w-full" : "justify-center")}
         >

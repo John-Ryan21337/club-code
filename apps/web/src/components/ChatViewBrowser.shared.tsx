@@ -22,7 +22,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ThreadAutoNudgeConfig,
   type ThreadId,
-  type TurnId,
+  TurnId,
   WS_METHODS,
   OrchestrationSessionStatus,
   DEFAULT_SERVER_SETTINGS,
@@ -5234,6 +5234,155 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   }
 
   if (chatViewBrowserPart === "navigation") {
+    it("opens Task Atrium on demand, filters work, and opens the exact thread", async () => {
+      const snapshot = createSnapshotWithSecondaryProject();
+      const threadId = "thread-secondary-project" as ThreadId;
+      const turnId = TurnId.make("atrium-turn");
+      const childActivity = {
+        id: EventId.make("atrium-child"),
+        createdAt: isoAt(33),
+        tone: "info",
+        kind: "task.progress",
+        summary: "Checking links",
+        turnId,
+        payload: { taskId: "native-task-1" },
+      } as const;
+      const usage = { generatingMs: 3_000, outputTokens: 450, userMessages: 8 };
+      const mounted = await mountChatView({
+        viewport: WIDE_FOOTER_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) =>
+            thread.id !== threadId || !thread.session
+              ? thread
+              : {
+                  ...thread,
+                  latestTurn: {
+                    turnId,
+                    state: "running",
+                    requestedAt: isoAt(31),
+                    startedAt: isoAt(32),
+                    completedAt: null,
+                    assistantMessageId: null,
+                  },
+                  session: {
+                    ...thread.session,
+                    providerName: "claudeAgent",
+                    status: "running",
+                    activeTurnId: turnId,
+                  },
+                  activities: [
+                    childActivity,
+                    {
+                      ...childActivity,
+                      id: EventId.make("atrium-rate"),
+                      createdAt: isoAt(34),
+                      kind: "context-window.updated",
+                      summary: "Context updated",
+                      payload: {
+                        usedTokens: 12_000,
+                        maxTokens: 200_000,
+                        responseGeneration: { outputTokens: 160, durationMs: 2_000 },
+                      },
+                    },
+                  ],
+                },
+          ),
+        },
+        resolveRpc: (body) => {
+          if (body._tag === WS_METHODS.usageStatsGet) {
+            return {
+              totals: usage,
+              today: { day: "2026-03-04", ...usage },
+              days: [],
+              tokenBreakdown: [],
+              accountingDays: [
+                {
+                  day: "2026-03-04",
+                  provider: "claudeAgent",
+                  role: "child",
+                  model: "claude-sonnet",
+                  inputTokens: 1_000,
+                  cachedInputTokens: 0,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 120,
+                  reasoningOutputTokens: 0,
+                },
+              ],
+              activeSessionCount: 1,
+              collectionEnabled: true,
+              asOfMs: BASE_TIME_MS,
+            };
+          }
+          if (body._tag === ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage) {
+            return {
+              threadId,
+              turnId,
+              offset: 0,
+              limit: 1,
+              totalCount: 1,
+              activities: [childActivity],
+            };
+          }
+          return undefined;
+        },
+      });
+      try {
+        const dialog = page.getByRole("dialog", { name: "Task Atrium" });
+        await expect.element(dialog).not.toBeInTheDocument();
+        expect(wsRequests.some((body) => body._tag === WS_METHODS.usageStatsGet)).toBe(false);
+        await page.getByRole("button", { name: "Task Atrium" }).click();
+        await expect.element(dialog.getByText("120 output tokens")).toBeVisible();
+        await dialog.getByLabelText("Project", { exact: true }).selectOptions(SECOND_PROJECT_ID);
+        await expect
+          .element(dialog.getByRole("button", { name: new RegExp(THREAD_TITLE) }))
+          .not.toBeInTheDocument();
+        await expect.element(dialog.getByText("Archived Docs Notes")).not.toBeInTheDocument();
+        await dialog.getByRole("button", { name: /Release checklist/ }).click();
+        await expect.element(dialog.getByText(/Child agent 1 · Running/)).toBeVisible();
+        await expect.element(dialog.getByText("Checking links")).toBeVisible();
+        await page.screenshot({ path: "./__screenshots__/task-atrium.png" });
+        await dialog.getByRole("button", { name: "Open thread" }).click();
+        await waitForURL(
+          mounted.router,
+          (pathname) => pathname === `/${LOCAL_ENVIRONMENT_ID}/${threadId}`,
+          "Open the selected environment's thread.",
+        );
+        await expect.element(dialog).not.toBeInTheDocument();
+        await expect.element(page.getByText("80 tokens/s")).toBeVisible();
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: snapshot.snapshotSequence + 1,
+            eventId: EventId.make("atrium-reroute-event"),
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: isoAt(35),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.activity-appended",
+            payload: {
+              threadId,
+              activity: {
+                ...childActivity,
+                id: EventId.make("atrium-reroute"),
+                sequence: 2,
+                createdAt: isoAt(35),
+                kind: "model.rerouted",
+                summary: "Model rerouted",
+                payload: {},
+              },
+            },
+          },
+        });
+        await expect.element(page.getByText("80 tokens/s")).not.toBeInTheDocument();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
     it("keeps the exact ambient YouTube player alive through Settings navigation and resize", async () => {
       const mounted = await mountChatView({
         viewport: DEFAULT_VIEWPORT,

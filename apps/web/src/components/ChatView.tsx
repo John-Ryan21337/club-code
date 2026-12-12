@@ -50,6 +50,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useShallow } from "zustand/react/shallow";
 import { useGitStatus } from "~/lib/gitStatusState";
 import { useDesktopDebugEnabled } from "~/lib/desktopDebugState";
+import { deriveGenerationRate, formatTokensPerSecond } from "~/lib/generationRate";
 import { readPrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
 import { readEnvironmentApi } from "../environmentApi";
 import { isElectron } from "../env";
@@ -2198,6 +2199,10 @@ export default function ChatView(props: ChatViewProps) {
   // Keep recovered and ordinary queued input available, but prevent the queue
   // watchdog from converting a user cancellation into a fresh provider turn.
   const manualStopBarrierByThreadKeyRef = useRef<Record<string, ManualStopBarrier>>({});
+  const [rateStoppedTurn, setRateStoppedTurn] = useState<{
+    threadKey: string;
+    turnId: TurnId;
+  } | null>(null);
   const desktopDebugEnabled = useDesktopDebugEnabled();
   const [desktopDebugRevision, setDesktopDebugRevision] = useState(0);
   const lastDesktopDebugSnapshotPublishedAtMsRef = useRef(0);
@@ -3098,6 +3103,15 @@ export default function ChatView(props: ChatViewProps) {
   const isProviderConnecting = phase === "connecting";
   const isComposerConnecting = isConnecting || isProviderConnecting;
   const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
+  const activeSession = activeThread?.session ?? null;
+  const generationRate = useMemo(
+    () =>
+      rateStoppedTurn?.threadKey === routeThreadKey &&
+      rateStoppedTurn.turnId === activeLatestTurn?.turnId
+        ? null
+        : deriveGenerationRate(threadActivities, activeSession, activeLatestTurn),
+    [activeLatestTurn, activeSession, rateStoppedTurn, routeThreadKey, threadActivities],
+  );
   const workLogEntries = useMemo(
     () =>
       deriveWorkLogEntries(threadActivities, activeLatestTurn?.turnId ?? undefined, {
@@ -7497,6 +7511,7 @@ export default function ChatView(props: ChatViewProps) {
     const api = readEnvironmentApi(environmentId);
     if (!api || !activeThread) return;
     const turnId = activeThread.session?.activeTurnId ?? undefined;
+    if (turnId) setRateStoppedTurn({ threadKey: routeThreadKey, turnId });
     updateManualStopBarrier(activeThread.environmentId, activeThread.id, {
       environmentId: activeThread.environmentId,
       threadId: activeThread.id,
@@ -8253,6 +8268,17 @@ export default function ChatView(props: ChatViewProps) {
           >
             <div className="relative isolate">
               <ComposerBannerStack className="relative z-0" items={composerBannerItems} />
+              {generationRate ? (
+                <div className="cafe-composer-width mx-auto flex justify-end pb-1">
+                  <span
+                    className="text-xs text-muted-foreground tabular-nums"
+                    title="Measured output tokens per second"
+                    data-chat-generation-rate="true"
+                  >
+                    {formatTokensPerSecond(generationRate)} tokens/s
+                  </span>
+                </div>
+              ) : null}
               <div className="relative z-10">
                 {settings.showComposerThreadAutomationControls ? (
                   <div
