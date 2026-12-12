@@ -45,7 +45,7 @@ import {
 } from "./types";
 import { resolveEnvironmentHttpUrl } from "./environments/runtime";
 import { sanitizeThreadErrorMessage } from "./rpc/transportError";
-import { getThreadFromEnvironmentState } from "./threadDerivation";
+import { clearDerivedThreadCache, getThreadFromEnvironmentState } from "./threadDerivation";
 const isProviderDriverKindValue = Schema.is(ProviderDriverKind);
 
 export interface EnvironmentState {
@@ -1735,11 +1735,75 @@ export function syncServerThreadDetail(
 ): AppState {
   const environmentState = getStoredEnvironmentState(state, environmentId);
   const previousThread = getThreadFromEnvironmentState(environmentState, thread.id);
+  const nextThread = mapThread(thread, environmentId);
+  const sidebar = environmentState.sidebarThreadSummaryById[thread.id];
+  if (
+    previousThread?.updatedAt &&
+    !Object.hasOwn(environmentState.messageIdsByThreadId, thread.id) &&
+    thread.updatedAt <= previousThread.updatedAt &&
+    sidebar?.branch === thread.branch &&
+    sidebar.worktreePath === thread.worktreePath &&
+    (previousThread.branch !== thread.branch || previousThread.worktreePath !== thread.worktreePath)
+  ) {
+    // The detail cache can reopen while the optimistic workspace choice is
+    // still ahead of the sidebar projection. Hydrate content without reverting
+    // that choice to the older workspace. Newer server updates still win.
+    nextThread.branch = previousThread.branch;
+    nextThread.worktreePath = previousThread.worktreePath;
+    if (previousThread.worktreePath !== thread.worktreePath) {
+      nextThread.session = previousThread.session;
+    }
+  }
   return commitEnvironmentState(
     state,
     environmentId,
-    writeThreadState(environmentState, mapThread(thread, environmentId), previousThread),
+    writeThreadState(environmentState, nextThread, previousThread),
   );
+}
+
+export function evictServerThreadDetail(
+  state: AppState,
+  threadId: ThreadId,
+  environmentId: EnvironmentId,
+): AppState {
+  const environmentState = getStoredEnvironmentState(state, environmentId);
+  if (
+    !Object.hasOwn(environmentState.messageIdsByThreadId, threadId) &&
+    !Object.hasOwn(environmentState.activityIdsByThreadId, threadId) &&
+    !Object.hasOwn(environmentState.turnDiffIdsByThreadId, threadId)
+  ) {
+    return state;
+  }
+
+  const { [threadId]: _removedMessageIds, ...messageIdsByThreadId } =
+    environmentState.messageIdsByThreadId;
+  const { [threadId]: _removedMessages, ...messageByThreadId } = environmentState.messageByThreadId;
+  const { [threadId]: _removedActivityIds, ...activityIdsByThreadId } =
+    environmentState.activityIdsByThreadId;
+  const { [threadId]: _removedActivities, ...activityByThreadId } =
+    environmentState.activityByThreadId;
+  const { [threadId]: _removedTurnDiffIds, ...turnDiffIdsByThreadId } =
+    environmentState.turnDiffIdsByThreadId;
+  const { [threadId]: _removedTurnDiffs, ...turnDiffSummaryByThreadId } =
+    environmentState.turnDiffSummaryByThreadId;
+
+  const shell = environmentState.threadShellById[threadId];
+  if (shell) {
+    // The derived Thread cache is keyed by this long-lived shell.
+    clearDerivedThreadCache(shell);
+  }
+
+  // Plans can be referenced by another thread. Keep those alongside the shell
+  // and control data while releasing the transcript, work log, and diff cache.
+  return commitEnvironmentState(state, environmentId, {
+    ...environmentState,
+    messageIdsByThreadId,
+    messageByThreadId,
+    activityIdsByThreadId,
+    activityByThreadId,
+    turnDiffIdsByThreadId,
+    turnDiffSummaryByThreadId,
+  });
 }
 
 function applyEnvironmentOrchestrationEvent(
@@ -1883,7 +1947,14 @@ function applyEnvironmentOrchestrationEvent(
       const sourceThread = getThreadFromEnvironmentState(state, event.payload.sourceThreadId);
       const targetThread = getThreadFromEnvironmentState(state, event.payload.targetThreadId);
       const targetSummary = state.sidebarThreadSummaryById[event.payload.targetThreadId];
-      if (!sourceThread || !targetThread || !targetSummary) {
+      // A shell-only source cannot supply the duplicate's transcript. Its
+      // persisted server snapshot supplies the content when the copy opens.
+      if (
+        !sourceThread ||
+        !Object.hasOwn(state.messageIdsByThreadId, event.payload.sourceThreadId) ||
+        !targetThread ||
+        !targetSummary
+      ) {
         return state;
       }
       const nextThread = cloneThreadContextForDuplicate({
@@ -2787,6 +2858,7 @@ interface AppStore extends AppState {
     environmentId: EnvironmentId,
   ) => void;
   syncServerThreadDetail: (thread: OrchestrationThread, environmentId: EnvironmentId) => void;
+  evictServerThreadDetail: (threadId: ThreadId, environmentId: EnvironmentId) => void;
   applyOrchestrationEvent: (event: OrchestrationEvent, environmentId: EnvironmentId) => void;
   applyOrchestrationEvents: (
     events: ReadonlyArray<OrchestrationEvent>,
@@ -2811,6 +2883,8 @@ export const useStore = create<AppStore>((set) => ({
     set((state) => syncServerShellSnapshot(state, snapshot, environmentId)),
   syncServerThreadDetail: (thread, environmentId) =>
     set((state) => syncServerThreadDetail(state, thread, environmentId)),
+  evictServerThreadDetail: (threadId, environmentId) =>
+    set((state) => evictServerThreadDetail(state, threadId, environmentId)),
   applyOrchestrationEvent: (event, environmentId) =>
     set((state) => applyOrchestrationEvent(state, event, environmentId)),
   applyOrchestrationEvents: (events, environmentId) =>

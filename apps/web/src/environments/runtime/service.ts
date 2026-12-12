@@ -62,9 +62,11 @@ import {
   useStore,
   selectProjectsAcrossEnvironments,
   selectSidebarThreadSummaryByRef,
-  selectThreadByRef,
-  selectThreadsAcrossEnvironments,
+  selectEnvironmentState,
+  selectThreadExistsByRef,
+  selectThreadShellsAcrossEnvironments,
 } from "~/store";
+import type { Thread, ThreadSession } from "~/types";
 import { useUiStateStore } from "~/uiStateStore";
 import type { WsProtocolCloseContext } from "../../rpc/protocol";
 import { getServerConfig } from "../../rpc/serverState";
@@ -100,6 +102,7 @@ type ThreadDetailSubscriptionEntry = {
   snapshotAssembly: ThreadDetailSnapshotAssembly | null;
   snapshotVerificationInFlight: boolean;
   snapshotGeneration: number;
+  streamGeneration: number;
   bufferedSnapshotEvents: OrchestrationEvent[];
   bufferedSnapshotEventBytes: number;
   snapshotRecoveryTimeoutId: ReturnType<typeof setTimeout> | null;
@@ -435,12 +438,16 @@ function flushPendingThreadDetailEvents(): void {
     return;
   }
 
-  const batches = Array.from(pendingThreadDetailEventsByEnvironment.entries());
-  pendingThreadDetailEventsByEnvironment.clear();
-  pendingThreadDetailSequenceByKey.clear();
-
-  for (const [environmentId, events] of batches) {
+  for (const environmentId of [...pendingThreadDetailEventsByEnvironment.keys()]) {
+    const events = pendingThreadDetailEventsByEnvironment.get(environmentId);
+    if (!events) {
+      continue;
+    }
+    // Keep other environments' queues protected while this batch reconciles
+    // capacity across all subscriptions.
+    pendingThreadDetailEventsByEnvironment.delete(environmentId);
     const applicableEvents: OrchestrationEvent[] = [];
+    const queuedThreadIds = new Set<ThreadId>();
     for (const event of events.toSorted((left, right) => left.sequence - right.sequence)) {
       if (event.aggregateKind !== "thread") {
         applicableEvents.push(event);
@@ -448,17 +455,18 @@ function flushPendingThreadDetailEvents(): void {
       }
 
       const threadId = ThreadId.make(event.aggregateId);
+      queuedThreadIds.add(threadId);
+      pendingThreadDetailSequenceByKey.delete(
+        getThreadDetailSubscriptionKey(environmentId, threadId),
+      );
       const current = readLastAppliedThreadDetailSequence(environmentId, threadId);
       if (shouldApplyThreadDetailEvent({ current, sequence: event.sequence })) {
         applicableEvents.push(event);
       }
     }
 
-    if (applicableEvents.length === 0) {
-      continue;
-    }
-
-    applyRecoveredEventBatch(applicableEvents, environmentId);
+    // A synchronous store observer can dispose a subscription during the
+    // batch, so publish its cursor before the store can clear it on disposal.
     for (const event of applicableEvents) {
       if (event.aggregateKind === "thread") {
         markAppliedThreadDetailSequence(
@@ -468,7 +476,13 @@ function flushPendingThreadDetailEvents(): void {
         );
       }
     }
+    applyRecoveredEventBatch(applicableEvents, environmentId);
+    // Even a batch fully covered by a new snapshot may have deferred eviction.
+    for (const threadId of queuedThreadIds) {
+      reconcileThreadDetailSubscriptionEvictionForThread(environmentId, threadId);
+    }
   }
+  evictIdleThreadDetailSubscriptionsToCapacity();
 }
 
 function applyThreadDetailSnapshot(
@@ -480,8 +494,15 @@ function applyThreadDetailSnapshot(
     return;
   }
 
-  useStore.getState().syncServerThreadDetail(snapshot.thread, entry.environmentId);
   markAppliedThreadDetailSequence(entry.environmentId, entry.threadId, snapshot.snapshotSequence);
+  useStore.getState().syncServerThreadDetail(snapshot.thread, entry.environmentId);
+  if (
+    threadDetailSubscriptions.get(
+      getThreadDetailSubscriptionKey(entry.environmentId, entry.threadId),
+    ) === entry
+  ) {
+    reconcileThreadDetailSubscriptionEvictionState(entry);
+  }
 }
 
 function resetThreadDetailSnapshotHydration(entry: ThreadDetailSubscriptionEntry): void {
@@ -520,10 +541,7 @@ function scheduleThreadDetailSnapshotRecovery(
     reason,
   });
 
-  const unsubscribe = entry.unsubscribe;
-  entry.unsubscribe = NOOP;
-  unsubscribe();
-  resetThreadDetailSnapshotHydration(entry);
+  detachThreadDetailSubscription(entry);
   entry.snapshotRecoveryTimeoutId = setTimeout(() => {
     entry.snapshotRecoveryTimeoutId = null;
     const current = threadDetailSubscriptions.get(
@@ -612,13 +630,16 @@ function receiveThreadDetailSnapshotChunk(
           return;
         }
 
-        applyThreadDetailSnapshot(entry, snapshot);
         entry.snapshotVerificationInFlight = false;
         const bufferedEvents = entry.bufferedSnapshotEvents;
         entry.bufferedSnapshotEvents = [];
         entry.bufferedSnapshotEventBytes = 0;
+        applyThreadDetailSnapshot(entry, snapshot);
+        if (entry.snapshotGeneration !== generation) {
+          return;
+        }
         for (const event of bufferedEvents) {
-          applyEnvironmentThreadDetailEvent(event, entry.environmentId);
+          enqueueThreadDetailEvent(event, entry.environmentId);
         }
       })
       .catch(() => {
@@ -645,53 +666,101 @@ function clearThreadDetailSubscriptionEviction(
   return entry;
 }
 
-function isNonIdleThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): boolean {
-  const threadRef = scopeThreadRef(entry.environmentId, entry.threadId);
-  const state = useStore.getState();
-  const sidebarThread = selectSidebarThreadSummaryByRef(state, threadRef);
+function isActiveSession(session: ThreadSession | null | undefined): boolean {
+  return (
+    session?.activeTurnId != null ||
+    session?.orchestrationStatus === "starting" ||
+    session?.orchestrationStatus === "running"
+  );
+}
 
-  // Prefer shell/sidebar state first because it carries the coarse thread
-  // readiness flags used throughout the UI (pending approvals/input/plan).
-  if (sidebarThread) {
-    if (
-      sidebarThread.hasPendingApprovals ||
-      sidebarThread.hasPendingUserInput ||
-      sidebarThread.hasActionableProposedPlan
-    ) {
-      return true;
-    }
-
-    const orchestrationStatus = sidebarThread.session?.orchestrationStatus;
-    if (
-      orchestrationStatus &&
-      orchestrationStatus !== "idle" &&
-      orchestrationStatus !== "stopped"
-    ) {
-      return true;
-    }
-
-    if (sidebarThread.latestTurn?.state === "running") {
-      return true;
-    }
-  }
-
-  const thread = selectThreadByRef(state, threadRef);
-  if (!thread) {
+function hasUnfinishedProviderTask(
+  ids: ReadonlyArray<string> | undefined,
+  activities: Record<string, Thread["activities"][number]> | undefined,
+): boolean {
+  if (!ids || !activities) {
     return false;
   }
+  const completedTaskIds = new Set<string>();
+  for (let index = ids.length - 1; index >= 0; index -= 1) {
+    const activity = activities[ids[index]!];
+    if (
+      activity?.kind !== "task.started" &&
+      activity?.kind !== "task.progress" &&
+      activity?.kind !== "task.completed"
+    ) {
+      continue;
+    }
+    const payload = activity.payload;
+    const taskId =
+      payload && typeof payload === "object" && "taskId" in payload ? payload.taskId : undefined;
+    if (typeof taskId !== "string") {
+      continue;
+    }
+    if (activity.kind === "task.completed") {
+      completedTaskIds.add(taskId);
+    } else if (!completedTaskIds.has(taskId)) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  const orchestrationStatus = thread.session?.orchestrationStatus;
+function isNonIdleThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): boolean {
+  const { environmentId, threadId } = entry;
+  const appState = useStore.getState();
+  const state = selectEnvironmentState(appState, environmentId);
+  const sidebarThread = selectSidebarThreadSummaryByRef(
+    appState,
+    scopeThreadRef(environmentId, threadId),
+  );
+  const shell = state.threadShellById[threadId];
+  const session = state.threadSessionById[threadId];
+  const turnState = state.threadTurnStateById[threadId];
+
+  if (
+    sidebarThread?.hasPendingApprovals ||
+    sidebarThread?.hasPendingUserInput ||
+    sidebarThread?.hasActionableProposedPlan ||
+    sidebarThread?.latestTurn?.state === "running" ||
+    isActiveSession(sidebarThread?.session) ||
+    isActiveSession(session) ||
+    turnState?.latestTurn?.state === "running" ||
+    turnState?.pendingSourceProposedPlan !== undefined ||
+    (shell && (shell.manualFollowUpCount > 0 || shell.autoNudge.mode !== "off"))
+  ) {
+    return true;
+  }
+
+  // A provider can report a ready session while delegated tasks keep working.
+  // Club's detail activities carry their lifecycle and stable task ids.
   return (
-    Boolean(
-      orchestrationStatus && orchestrationStatus !== "idle" && orchestrationStatus !== "stopped",
-    ) ||
-    thread.latestTurn?.state === "running" ||
-    thread.pendingSourceProposedPlan !== undefined
+    session != null &&
+    session.orchestrationStatus !== "idle" &&
+    session.orchestrationStatus !== "stopped" &&
+    hasUnfinishedProviderTask(
+      state.activityIdsByThreadId[threadId],
+      state.activityByThreadId[threadId],
+    )
   );
 }
 
 function shouldEvictThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): boolean {
-  return entry.refCount === 0 && !isNonIdleThreadDetailSubscription(entry);
+  return (
+    entry.refCount === 0 &&
+    !pendingThreadDetailSequenceByKey.has(
+      getThreadDetailSubscriptionKey(entry.environmentId, entry.threadId),
+    ) &&
+    !isNonIdleThreadDetailSubscription(entry)
+  );
+}
+
+function detachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): void {
+  entry.streamGeneration += 1;
+  resetThreadDetailSnapshotHydration(entry);
+  const unsubscribe = entry.unsubscribe;
+  entry.unsubscribe = NOOP;
+  unsubscribe();
 }
 
 function attachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): boolean {
@@ -712,9 +781,13 @@ function attachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): b
   }
 
   resetThreadDetailSnapshotHydration(entry);
-  entry.unsubscribe = connection.client.orchestration.subscribeThread(
+  const streamGeneration = ++entry.streamGeneration;
+  const unsubscribe = connection.client.orchestration.subscribeThread(
     { threadId: entry.threadId },
     (item) => {
+      if (entry.streamGeneration !== streamGeneration) {
+        return;
+      }
       if (item.kind === "snapshot") {
         resetThreadDetailSnapshotHydration(entry);
         applyThreadDetailSnapshot(entry, item.snapshot);
@@ -727,7 +800,7 @@ function attachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): b
       if (bufferThreadDetailEventDuringSnapshot(entry, item.event)) {
         return;
       }
-      applyEnvironmentThreadDetailEvent(item.event, entry.environmentId);
+      enqueueThreadDetailEvent(item.event, entry.environmentId);
     },
     {
       // Detail streams carry assistant text, tool logs, and turn terminal
@@ -736,6 +809,11 @@ function attachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): b
       retryNonTransportErrors: true,
     },
   );
+  if (entry.streamGeneration !== streamGeneration) {
+    unsubscribe();
+    return false;
+  }
+  entry.unsubscribe = unsubscribe;
   return true;
 }
 
@@ -760,12 +838,22 @@ function disposeThreadDetailSubscriptionByKey(key: string): boolean {
 
   clearThreadDetailSubscriptionEviction(entry);
   clearThreadDetailSnapshotRecovery(entry);
-  resetThreadDetailSnapshotHydration(entry);
   entry.unsubscribeConnectionListener?.();
   entry.unsubscribeConnectionListener = null;
   threadDetailSubscriptions.delete(key);
-  entry.unsubscribe();
-  entry.unsubscribe = NOOP;
+  detachThreadDetailSubscription(entry);
+  lastAppliedThreadDetailSequenceByKey.delete(key);
+  if (pendingThreadDetailSequenceByKey.delete(key)) {
+    const remaining = pendingThreadDetailEventsByEnvironment
+      .get(entry.environmentId)
+      ?.filter((event) => event.aggregateId !== entry.threadId);
+    if (remaining?.length) {
+      pendingThreadDetailEventsByEnvironment.set(entry.environmentId, remaining);
+    } else {
+      pendingThreadDetailEventsByEnvironment.delete(entry.environmentId);
+    }
+  }
+  useStore.getState().evictServerThreadDetail(entry.threadId, entry.environmentId);
   return true;
 }
 
@@ -782,9 +870,7 @@ function detachThreadDetailSubscriptionsForEnvironment(environmentId: Environmen
     if (entry.environmentId !== environmentId) {
       continue;
     }
-    entry.unsubscribe();
-    entry.unsubscribe = NOOP;
-    resetThreadDetailSnapshotHydration(entry);
+    detachThreadDetailSubscription(entry);
     watchThreadDetailSubscriptionConnection(entry);
   }
 }
@@ -819,7 +905,7 @@ function scheduleThreadDetailSubscriptionEviction(entry: ThreadDetailSubscriptio
     const currentEntry = threadDetailSubscriptions.get(
       getThreadDetailSubscriptionKey(entry.environmentId, entry.threadId),
     );
-    if (!currentEntry) {
+    if (currentEntry !== entry) {
       return;
     }
 
@@ -842,23 +928,27 @@ function evictIdleThreadDetailSubscriptionsToCapacity(): void {
     .filter(([, entry]) => shouldEvictThreadDetailSubscription(entry))
     .toSorted(([, left], [, right]) => left.lastAccessedAt - right.lastAccessedAt);
 
-  for (const [key] of idleEntries) {
+  for (const [key, entry] of idleEntries) {
     if (threadDetailSubscriptions.size <= MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS) {
       return;
     }
-    disposeThreadDetailSubscriptionByKey(key);
+    if (
+      threadDetailSubscriptions.get(key) === entry &&
+      shouldEvictThreadDetailSubscription(entry)
+    ) {
+      disposeThreadDetailSubscriptionByKey(key);
+    }
   }
 }
 
 function reconcileThreadDetailSubscriptionEvictionState(
   entry: ThreadDetailSubscriptionEntry,
 ): void {
-  clearThreadDetailSubscriptionEviction(entry);
   if (!shouldEvictThreadDetailSubscription(entry)) {
-    return;
+    clearThreadDetailSubscriptionEviction(entry);
+  } else if (entry.evictionTimeoutId === null) {
+    scheduleThreadDetailSubscriptionEviction(entry);
   }
-
-  scheduleThreadDetailSubscriptionEviction(entry);
 }
 
 function reconcileThreadDetailSubscriptionEvictionForThread(
@@ -925,6 +1015,7 @@ export function retainThreadDetailSubscription(
     snapshotAssembly: null,
     snapshotVerificationInFlight: false,
     snapshotGeneration: 0,
+    streamGeneration: 0,
     bufferedSnapshotEvents: [],
     bufferedSnapshotEventBytes: 0,
     snapshotRecoveryTimeoutId: null,
@@ -1107,16 +1198,20 @@ function syncProjectUiFromStore() {
   );
 }
 
-function syncThreadUiFromStore() {
-  const threads = selectThreadsAcrossEnvironments(useStore.getState());
+function syncThreadUiStateFromStore() {
+  const threads = selectThreadShellsAcrossEnvironments(useStore.getState());
   useUiStateStore.getState().syncThreads(
     threads.map((thread) => ({
       key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
       seedVisitedAt: thread.updatedAt ?? thread.createdAt,
     })),
   );
+  return threads;
+}
+
+function syncThreadUiFromStore() {
   markPromotedDraftThreadsByRef(
-    threads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+    syncThreadUiStateFromStore().map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
   );
 }
 
@@ -1167,13 +1262,7 @@ function applyRecoveredEventBatch(
       event.type === "thread.restored",
   );
   if (needsThreadUiSync) {
-    const threads = selectThreadsAcrossEnvironments(useStore.getState());
-    useUiStateStore.getState().syncThreads(
-      threads.map((thread) => ({
-        key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        seedVisitedAt: thread.updatedAt ?? thread.createdAt,
-      })),
-    );
+    syncThreadUiStateFromStore();
   }
 
   const draftStore = useComposerDraftStore.getState();
@@ -1191,14 +1280,6 @@ function applyRecoveredEventBatch(
       draftStore.clearProjectDraftThreadId(scopeProjectRef(environmentId, event.payload.projectId));
     }
   }
-  reconcileThreadDetailSubscriptionEvictionForEnvironment(environmentId);
-}
-
-export function applyEnvironmentThreadDetailEvent(
-  event: OrchestrationEvent,
-  environmentId: EnvironmentId,
-) {
-  enqueueThreadDetailEvent(event, environmentId);
 }
 
 function applyShellEvent(event: OrchestrationShellStreamEvent, environmentId: EnvironmentId) {
@@ -1218,7 +1299,7 @@ function applyShellEvent(event: OrchestrationShellStreamEvent, environmentId: En
         ? event.threadId
         : null;
   const threadRef = threadId ? scopeThreadRef(environmentId, threadId) : null;
-  const previousThread = threadRef ? selectThreadByRef(useStore.getState(), threadRef) : undefined;
+  const threadAlreadyExists = selectThreadExistsByRef(useStore.getState(), threadRef);
 
   useStore.getState().applyShellEvent(event, environmentId);
   markAppliedProjectionEvent(environmentId, event.sequence);
@@ -1228,21 +1309,28 @@ function applyShellEvent(event: OrchestrationShellStreamEvent, environmentId: En
     case "project-removed":
       syncProjectUiFromStore();
       return;
-    case "thread-upserted":
-      syncThreadUiFromStore();
-      if (!previousThread && threadRef) {
+    case "thread-upserted": {
+      if (threadRef) {
+        const threadKey = scopedThreadKey(threadRef);
+        if (
+          !threadAlreadyExists ||
+          useUiStateStore.getState().threadLastVisitedAtById[threadKey] === undefined
+        ) {
+          syncThreadUiStateFromStore();
+        }
         markPromotedDraftThreadByRef(threadRef);
       }
       reconcileThreadDetailSubscriptionEvictionForThread(environmentId, event.thread.id);
       evictIdleThreadDetailSubscriptionsToCapacity();
       return;
+    }
     case "thread-removed":
       if (threadRef) {
         disposeThreadDetailSubscriptionByKey(scopedThreadKey(threadRef));
         useComposerDraftStore.getState().clearDraftThread(threadRef);
         useUiStateStore.getState().clearThreadUi(scopedThreadKey(threadRef));
       }
-      syncThreadUiFromStore();
+      syncThreadUiStateFromStore();
       return;
   }
 }

@@ -1,6 +1,7 @@
 import "../index.css";
+import { getHighlighterIfLoaded } from "@pierre/diffs";
 import { page, userEvent } from "vitest/browser";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import ChatMarkdown from "./ChatMarkdown";
 
@@ -104,5 +105,46 @@ it("renders salary ranges and emphasis as readable, normally copied prose", asyn
   } finally {
     paste.remove();
     await screen.unmount();
+  }
+});
+
+it("reuses completed highlights during streaming and preserves exact code identity", async () => {
+  // These two equal-length blocks collided under the previous hash-only key.
+  const firstCode = 'const code = "00f14jp";';
+  const secondCode = 'const code = "0jbv1ik";';
+  const fence = (code: string) => `\`\`\`js
+${code}
+\`\`\``;
+  const first = await render(<Fixture text={fence(firstCode)} streaming={false} />);
+  const codeBlock = () => document.querySelector(".chat-markdown-shiki code")?.textContent?.trim();
+  try {
+    await expect.poll(codeBlock).toBe(firstCode);
+  } finally {
+    await first.unmount();
+  }
+
+  const highlighter = getHighlighterIfLoaded();
+  if (!highlighter) {
+    throw new Error("Expected the shared highlighter to be initialized.");
+  }
+  const tokenize = vi.spyOn(highlighter, "codeToHtml");
+  try {
+    const streaming = await render(<Fixture text={fence(firstCode) + "\n\nStreaming tail"} />);
+    try {
+      await expect.poll(codeBlock).toBe(firstCode);
+      expect(tokenize).not.toHaveBeenCalled();
+    } finally {
+      await streaming.unmount();
+    }
+
+    const second = await render(<Fixture text={fence(secondCode)} streaming={false} />);
+    try {
+      await expect.poll(codeBlock).toBe(secondCode);
+      expect(tokenize).toHaveBeenCalled();
+    } finally {
+      await second.unmount();
+    }
+  } finally {
+    tokenize.mockRestore();
   }
 });
