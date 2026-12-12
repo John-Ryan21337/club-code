@@ -803,6 +803,13 @@ function attachThreadDetailSubscription(entry: ThreadDetailSubscriptionEntry): b
       enqueueThreadDetailEvent(item.event, entry.environmentId);
     },
     {
+      onStreamEnd: () => {
+        if (entry.streamGeneration === streamGeneration) {
+          // A digest started by the old stream can finish after the independent
+          // shell stream already applied a newer session or turn.
+          resetThreadDetailSnapshotHydration(entry);
+        }
+      },
       // Detail streams carry assistant text, tool logs, and turn terminal
       // markers. A one-off stream failure must never leave the visible thread
       // pinned to an old snapshot while the backend projection keeps moving.
