@@ -1045,7 +1045,7 @@ describe("ProviderCommandReactor", () => {
           ? []
           : [
               {
-                provider: "codex",
+                provider: ProviderDriverKind.make("codex"),
                 providerInstanceId,
                 threadId,
                 status,
