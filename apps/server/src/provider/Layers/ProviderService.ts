@@ -632,26 +632,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
     const activeTurnId = runtimeActiveTurnIdFromEvent(event);
     const lastError = runtimeLastErrorFromEvent(event);
+    const terminalEvent =
+      event.type === "session.exited" ||
+      event.type === "turn.completed" ||
+      event.type === "turn.aborted"
+        ? { turnId: event.turnId }
+        : undefined;
     const resumeCursor =
       event.payload && typeof event.payload === "object" && "resumeCursor" in event.payload
         ? (event.payload as { readonly resumeCursor?: unknown }).resumeCursor
         : undefined;
     return Effect.gen(function* () {
       const runtimeOwnerHeartbeatAt = yield* nowIso;
-      yield* directory.upsert({
-        threadId: event.threadId,
-        provider: event.provider,
-        providerInstanceId,
-        status,
-        ...(resumeCursor !== undefined ? { resumeCursor } : {}),
-        runtimePayload: {
-          ...(activeTurnId !== undefined ? { activeTurnId } : {}),
-          ...(lastError !== undefined ? { lastError } : {}),
-          lastRuntimeEvent: event.type,
-          lastRuntimeEventAt: event.createdAt,
-          ...makeProviderRuntimeOwnerPayload(runtimeOwner, runtimeOwnerHeartbeatAt),
+      const applied = yield* directory.upsert(
+        {
+          threadId: event.threadId,
+          provider: event.provider,
+          providerInstanceId,
+          status,
+          ...(resumeCursor !== undefined ? { resumeCursor } : {}),
+          runtimePayload: {
+            ...(activeTurnId !== undefined ? { activeTurnId } : {}),
+            ...(lastError !== undefined ? { lastError } : {}),
+            lastRuntimeEvent: event.type,
+            lastRuntimeEventAt: event.createdAt,
+            ...makeProviderRuntimeOwnerPayload(runtimeOwner, runtimeOwnerHeartbeatAt),
+          },
         },
-      });
+        terminalEvent,
+      );
+      if (applied === false) return;
       if (status === "running" && activeTurnId !== null && activeTurnId !== undefined) {
         runtimeOwnerHeartbeatWrittenAt.set(event.threadId, Date.parse(runtimeOwnerHeartbeatAt));
       } else {

@@ -2577,7 +2577,7 @@ const fanout = makeProviderServiceLayer();
 fanout.layer("ProviderServiceLive fanout", (it) => {
   beforeEach(fanout.reset);
 
-  it.effect("persists stopped runtime state when an adapter session exits", () =>
+  it.effect("persists stopped runtime state when the active adapter turn exits", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
       const runtimeRepository = yield* ProviderSessionRuntimeRepository;
@@ -2589,7 +2589,7 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
         runtimeMode: "full-access",
       });
 
-      yield* provider.sendTurn({
+      const turn = yield* provider.sendTurn({
         threadId: session.threadId,
         input: "before exit",
         attachments: [],
@@ -2602,6 +2602,7 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
         provider: ProviderDriverKind.make("codex"),
         createdAt: "2026-01-01T00:00:10.000Z",
         threadId: session.threadId,
+        turnId: turn.turnId,
         payload: {
           reason: "Codex App Server exited with code 1.",
         },
@@ -2621,6 +2622,101 @@ fanout.layer("ProviderServiceLive fanout", (it) => {
       assert.equal(runtimePayload.lastRuntimeEventAt, "2026-01-01T00:00:10.000Z");
     }),
   );
+
+  for (const eventType of ["session.exited", "turn.completed", "turn.aborted"] as const) {
+    it.effect(`fences ${eventType} against the current runtime binding`, () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const runtimeRepository = yield* ProviderSessionRuntimeRepository;
+        const currentTurnId = asTurnId("turn-current");
+        const staleTurnId = asTurnId("turn-retired");
+        const eventTime = "2026-01-01T00:00:10.000Z";
+        const fixtures = [
+          { name: "older-turn", eventTurnId: staleTurnId },
+          { name: "untagged-active" },
+          { name: "different-instance", instance: ProviderInstanceId.make("codex_successor") },
+          {
+            name: "different-driver",
+            driver: CLAUDE_AGENT_DRIVER,
+            instance: claudeAgentInstanceId,
+          },
+          { name: "missing-binding", missing: true },
+          { name: "legacy-owner", instance: null, applied: true },
+          { name: "untagged-idle", idle: true, applied: true },
+        ];
+        const consumer = yield* provider.streamEvents.pipe(
+          Stream.take(fixtures.length),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* advanceTestClock(50);
+
+        const emitAndRead = yield* Effect.forEach(fixtures, (fixture) =>
+          Effect.gen(function* () {
+            const threadId = asThreadId(`thread-${eventType}-${fixture.name}`);
+            const eventId = asEventId(`event-${eventType}-${fixture.name}`);
+            if (!fixture.missing) {
+              yield* runtimeRepository.upsert({
+                threadId,
+                providerName: fixture.driver ?? CODEX_DRIVER,
+                providerInstanceId:
+                  fixture.instance === undefined ? codexInstanceId : fixture.instance,
+                adapterKey: "existing-adapter",
+                runtimeMode: "approval-required",
+                status: "running",
+                lastSeenAt: "2026-01-01T00:00:05.000Z",
+                resumeCursor: { opaque: "preserve-current-cursor" },
+                runtimePayload: {
+                  activeTurnId: fixture.idle ? null : currentTurnId,
+                  lastError: "previous error",
+                  modelSelection: { model: "current model" },
+                },
+              });
+            }
+            const before = yield* runtimeRepository.getByThreadId({ threadId });
+            fanout.codex.emit({
+              type: eventType,
+              eventId,
+              provider: CODEX_DRIVER,
+              createdAt: eventTime,
+              threadId,
+              ...(fixture.name === "untagged-active" || fixture.idle
+                ? {}
+                : { turnId: fixture.eventTurnId ?? currentTurnId }),
+              ...(eventType === "turn.completed" ? { payload: { state: "completed" } } : {}),
+            });
+            return { fixture, before, eventId, threadId };
+          }),
+        );
+
+        const events = yield* Fiber.join(consumer);
+        assert.deepEqual(
+          Array.from(events, (event) => event.eventId),
+          emitAndRead.map(({ eventId }) => eventId),
+        );
+        for (const { fixture, before, threadId } of emitAndRead) {
+          const after = yield* runtimeRepository.getByThreadId({ threadId });
+          if (!fixture.applied) {
+            assert.deepEqual(after, before, fixture.name);
+            continue;
+          }
+          const persisted = Option.getOrThrow(after);
+          assert.equal(persisted.providerInstanceId, codexInstanceId);
+          assert.equal(persisted.status, eventType === "session.exited" ? "stopped" : "running");
+          assert.equal(persisted.adapterKey, "existing-adapter");
+          assert.equal(persisted.runtimeMode, "approval-required");
+          assert.deepEqual(persisted.resumeCursor, { opaque: "preserve-current-cursor" });
+          assert.deepInclude(persisted.runtimePayload as Record<string, unknown>, {
+            activeTurnId: null,
+            lastError: eventType === "turn.aborted" ? "Turn aborted" : null,
+            lastRuntimeEvent: eventType,
+            lastRuntimeEventAt: eventTime,
+            modelSelection: { model: "current model" },
+          });
+        }
+      }),
+    );
+  }
 
   it.effect("fans out adapter turn completion events", () =>
     Effect.gen(function* () {

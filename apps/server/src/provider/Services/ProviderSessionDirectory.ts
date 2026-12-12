@@ -4,6 +4,7 @@ import type {
   ProviderSessionRuntimeStatus,
   RuntimeMode,
   ThreadId,
+  TurnId,
 } from "@cafecode/contracts";
 import * as Option from "effect/Option";
 import * as Context from "effect/Context";
@@ -41,9 +42,13 @@ export type ProviderSessionDirectoryWriteError =
   | ProviderSessionDirectoryPersistenceError;
 
 export interface ProviderSessionDirectoryShape {
+  /** Returns false when a terminal event no longer owns the stored session. */
   readonly upsert: (
     binding: ProviderRuntimeBinding,
-  ) => Effect.Effect<void, ProviderSessionDirectoryWriteError>;
+    terminalEvent?: {
+      readonly turnId: TurnId | undefined;
+    },
+  ) => Effect.Effect<void | false, ProviderSessionDirectoryWriteError>;
 
   readonly getProvider: (
     threadId: ThreadId,
