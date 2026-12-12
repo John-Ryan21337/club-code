@@ -2337,6 +2337,285 @@ describe("ProviderRuntimeIngestion", () => {
     },
   );
 
+  function exactCodexCompletion(input: {
+    eventId: string;
+    turnId: TurnId;
+    itemId: ProviderItemId;
+    text: string;
+    createdAt: string;
+    providerInstanceId?: ProviderInstanceId;
+  }): ProviderRuntimeEvent {
+    const native = {
+      threadId: "native-assistant-repair-thread",
+      turnId: input.turnId,
+      item: { type: "agentMessage", id: input.itemId, phase: "final_answer", text: input.text },
+    };
+    return {
+      type: "item.completed",
+      eventId: asEventId(input.eventId),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: input.providerInstanceId ?? ProviderInstanceId.make("codex"),
+      threadId: asThreadId("thread-1"),
+      turnId: input.turnId,
+      itemId: RuntimeItemId.make(input.itemId),
+      createdAt: input.createdAt,
+      payload: {
+        itemType: "assistant_message",
+        status: "completed",
+        detail: input.text,
+        data: native,
+      },
+      raw: {
+        source: "codex.app-server.notification",
+        method: "item/completed",
+        payload: native,
+      },
+    };
+  }
+
+  it("keeps newer divergent stored text when the retained Codex completion is replayed", async () => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-newer-assistant-text");
+    const itemId = asItemId("item-newer-assistant-text");
+    const messageId = asMessageId(`assistant:${itemId}`);
+    const oldCompletion = exactCodexCompletion({
+      eventId: "old-completion",
+      turnId,
+      itemId,
+      text: "A superseded answer",
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("started-newer-assistant-text"),
+      provider: oldCompletion.provider,
+      providerInstanceId: oldCompletion.providerInstanceId,
+      threadId,
+      turnId,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === turnId);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("seed-newer-assistant-text"),
+        threadId,
+        turnId,
+        messageId,
+        finalText: "A complete and materially different answer",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    harness.emit(oldCompletion);
+    await harness.drain();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.messages.find((message) => message.id === messageId)).toMatchObject({
+      text: "A complete and materially different answer",
+      streaming: false,
+    });
+  });
+
+  it("recovers preexisting gaps and a missing final once while a newer turn keeps running", async () => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const provider = ProviderDriverKind.make("codex");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const oldTurnId = asTurnId("turn-retained-assistant");
+    const activeTurnId = asTurnId("turn-live-assistant");
+    const gappedItem = asItemId("item-retained-assistant-gap");
+    const missingItem = asItemId("item-retained-assistant-missing");
+    const fragmentedMessageId = asMessageId(`assistant:${gappedItem}`);
+    const missingMessageId = asMessageId(`assistant:${missingItem}`);
+    const startedAt = "2026-01-01T00:00:01.000Z";
+    const completionAt = "2026-01-01T00:00:02.000Z";
+    const closedAt = "2026-01-01T00:00:03.000Z";
+    const currentAt = "2026-01-01T00:00:04.000Z";
+    const finalText = "Details fill the internal gap, exactly.\n";
+    const missingText = "The whole answer was missing.\n";
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("started-old-turn"),
+      provider,
+      providerInstanceId,
+      threadId,
+      turnId: oldTurnId,
+      createdAt: startedAt,
+    });
+    await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === oldTurnId);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("seed-fragmented-assistant-text"),
+        threadId,
+        turnId: oldTurnId,
+        messageId: fragmentedMessageId,
+        finalText: "Details the gap, exactly.\n",
+        createdAt: closedAt,
+      }),
+    );
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("closed-old-turn"),
+      provider,
+      providerInstanceId,
+      threadId,
+      turnId: oldTurnId,
+      createdAt: closedAt,
+      payload: { state: "completed" },
+    });
+    await waitForThread(
+      harness.readModel,
+      (thread) => thread.session?.status === "ready" && thread.latestTurn?.turnId === oldTurnId,
+    );
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("started-new-turn"),
+      provider,
+      providerInstanceId,
+      threadId,
+      turnId: activeTurnId,
+      createdAt: currentAt,
+    });
+    await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === activeTurnId);
+
+    const gappedCompletion = exactCodexCompletion({
+      eventId: "retained-gapped-completion",
+      turnId: oldTurnId,
+      itemId: gappedItem,
+      text: finalText,
+      createdAt: completionAt,
+    });
+    const missingCompletion = exactCodexCompletion({
+      eventId: "retained-missing-completion",
+      turnId: oldTurnId,
+      itemId: missingItem,
+      text: missingText,
+      createdAt: completionAt,
+    });
+    harness.emit(gappedCompletion);
+    harness.emit(missingCompletion);
+    harness.emit(gappedCompletion);
+    harness.emit({ ...gappedCompletion, eventId: asEventId("after-reconnect-gapped") });
+    harness.emit({ ...missingCompletion, eventId: asEventId("after-reconnect-missing") });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session).toMatchObject({ status: "running", activeTurnId });
+    expect(thread?.latestTurn).toMatchObject({ turnId: activeTurnId, state: "running" });
+    expect(thread?.messages.filter((message) => message.turnId === oldTurnId)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: fragmentedMessageId, text: finalText, streaming: false }),
+        expect.objectContaining({ id: missingMessageId, text: missingText, streaming: false }),
+      ]),
+    );
+    expect(thread?.messages.filter((message) => message.turnId === oldTurnId)).toHaveLength(2);
+    const events = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+    for (const messageId of [fragmentedMessageId, missingMessageId]) {
+      expect(
+        Array.from(events).filter(
+          (event) =>
+            event.type === "thread.message-sent" &&
+            event.payload.messageId === messageId &&
+            event.payload.text !== "Details the gap, exactly.\n",
+        ),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("rejects an exact assistant completion from a different provider instance", async () => {
+    const harness = await createHarness();
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-provider-instance-mismatch");
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("started-provider-instance-mismatch"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      threadId,
+      turnId,
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === turnId);
+
+    harness.emit(
+      exactCodexCompletion({
+        eventId: "wrong-provider-instance-completed",
+        turnId,
+        itemId: asItemId("unowned-assistant-item"),
+        text: "Different provider instance's answer.",
+        createdAt: "2026-01-01T00:00:02.000Z",
+        providerInstanceId: ProviderInstanceId.make("codex-other-instance"),
+      }),
+    );
+    await harness.drain();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session).toMatchObject({ status: "running", activeTurnId: turnId });
+    expect(thread?.messages.some((message) => message.turnId === turnId)).toBe(false);
+  });
+
+  it("keeps an open message when a compacted completion has no exact text", async () => {
+    const harness = await createHarness({ serverSettings: { enableAssistantStreaming: true } });
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-oversized-assistant-completion");
+    const itemId = asItemId("item-oversized-assistant-completion");
+    const messageId = asMessageId(`assistant:${itemId}`);
+    const finalText = "The answer keeps the complete ending.\n";
+    const completion = exactCodexCompletion({
+      eventId: "intact-after-oversized-completion",
+      turnId,
+      itemId,
+      text: finalText,
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("turn-started-before-oversized-completion"),
+      provider: completion.provider,
+      providerInstanceId: completion.providerInstanceId,
+      threadId,
+      turnId,
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("delta-before-oversized-completion"),
+      provider: completion.provider,
+      providerInstanceId: completion.providerInstanceId,
+      threadId,
+      turnId,
+      itemId,
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { streamKind: "assistant_text", delta: "The answer" },
+    });
+    await waitForThread(harness.readModel, (thread) =>
+      thread.messages.some((message) => message.id === messageId && message.streaming),
+    );
+    harness.emit({
+      ...completion,
+      type: "item.completed",
+      eventId: asEventId("oversized-completion"),
+      payload: {
+        itemType: "assistant_message",
+        status: "completed",
+        assistantCompletion: { textStatus: "oversized" },
+      },
+    });
+    await harness.drain();
+    const before = (await harness.readModel()).threads.find((thread) => thread.id === threadId);
+    expect(before?.messages.find((message) => message.id === messageId)).toMatchObject({
+      text: "The answer",
+      streaming: true,
+    });
+    harness.emit(completion);
+    const after = await waitForThread(harness.readModel, (thread) =>
+      thread.messages.some((message) => message.id === messageId && !message.streaming),
+    );
+    expect(after.messages.find((message) => message.id === messageId)?.text).toBe(finalText);
+    expect(after.session).toMatchObject({ status: "running", activeTurnId: turnId });
+  });
+
   it("ignores Codex snapshot backfill assistant completions that duplicate live assistant output", async () => {
     const harness = await createHarness({ serverSettings: { enableAssistantStreaming: false } });
     const now = "2026-01-01T00:00:00.000Z";

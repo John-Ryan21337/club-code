@@ -64,11 +64,18 @@ import {
 } from "../Services/ProviderRuntimeIngestion.ts";
 import { RuntimeReceiptBus } from "../Services/RuntimeReceiptBus.ts";
 import {
+  assistantCompletionSourceThreadId,
   assistantCompletionTextFromRuntimeEvent,
+  assistantCompletionTextUnavailable,
   completedAssistantTextDelta,
   hasRenderableAssistantText,
   isAuthoritativeCodexAssistantCompletion,
 } from "../providerAssistantCompletionText.ts";
+import {
+  canRestoreAssistantText,
+  hasSplitAssistantSegments,
+  selectHistoricalAssistantFinalText,
+} from "../providerAssistantFinalTextReconciliation.ts";
 import { AssistantStreamTextCommitment } from "../providerAssistantStreamCommitment.ts";
 import { classifyMatrixActivityObservation } from "../matrixActivityObservation.ts";
 import { sanitizeProviderToolData } from "@cafecode/shared/activityPayloadSanitizer";
@@ -337,6 +344,11 @@ function assistantSegmentHasStableItemKey(event: ProviderRuntimeEvent): boolean 
 }
 
 function assistantSegmentChannelKeyFromEvent(event: ProviderRuntimeEvent): string {
+  const completionSourceThreadId = assistantCompletionSourceThreadId(event);
+  if (completionSourceThreadId !== undefined) {
+    return `${event.provider}:${completionSourceThreadId}`;
+  }
+
   const rawPayload = event.raw?.payload;
   if (typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)) {
     const providerThreadId = Reflect.get(rawPayload, "threadId");
@@ -1575,13 +1587,9 @@ const make = Effect.gen(function* () {
       return "";
     });
 
-  const takeBufferedAssistantText = (messageId: MessageId) =>
+  const readBufferedAssistantText = (messageId: MessageId) =>
     Cache.getOption(bufferedAssistantTextByMessageId, messageId).pipe(
-      Effect.flatMap((existingText) =>
-        Cache.invalidate(bufferedAssistantTextByMessageId, messageId).pipe(
-          Effect.as(Option.getOrElse(existingText, () => "")),
-        ),
-      ),
+      Effect.map(Option.getOrElse(() => "")),
     );
 
   const clearBufferedAssistantText = (messageId: MessageId) =>
@@ -1654,7 +1662,7 @@ const make = Effect.gen(function* () {
     commandTag: string;
   }) =>
     Effect.gen(function* () {
-      const bufferedText = yield* takeBufferedAssistantText(input.messageId);
+      const bufferedText = yield* readBufferedAssistantText(input.messageId);
       if (!hasRenderableAssistantText(bufferedText)) {
         replayBarrier.release(input.messageId);
         return false;
@@ -1669,7 +1677,7 @@ const make = Effect.gen(function* () {
         ...(input.turnId ? { turnId: input.turnId } : {}),
         createdAt: input.createdAt,
       });
-      replayBarrier.release(input.messageId);
+      yield* clearBufferedAssistantText(input.messageId);
       return true;
     });
 
@@ -1716,31 +1724,58 @@ const make = Effect.gen(function* () {
     finalDeltaCommandTag: string;
     fallbackText?: string;
     projectedText?: string;
+    projectedStreaming?: boolean;
     hasProjectedMessage?: boolean;
+    authoritativeFinalText?: string;
   }) =>
     Effect.gen(function* () {
-      const bufferedText = yield* takeBufferedAssistantText(input.messageId);
+      const bufferedText = yield* readBufferedAssistantText(input.messageId);
+      if (input.authoritativeFinalText !== undefined) {
+        if (
+          !canRestoreAssistantText(
+            `${input.projectedText ?? ""}${bufferedText}`,
+            input.authoritativeFinalText,
+          )
+        ) {
+          yield* Effect.logWarning("provider.assistantCompletion/textMismatch", {
+            provider: input.event.provider,
+            reason: "completion-diverged-from-observed-text",
+          });
+          return undefined;
+        }
+
+        const expectedAssistantProjection =
+          input.projectedText !== undefined && input.projectedStreaming !== undefined
+            ? { text: input.projectedText, streaming: input.projectedStreaming }
+            : null;
+        yield* dispatchProjection({
+          type: "thread.message.assistant.complete",
+          commandId: providerCommandId(input.event, "assistant-complete-exact", input.messageId),
+          threadId: input.threadId,
+          messageId: input.messageId,
+          finalText: input.authoritativeFinalText,
+          ...(input.turnId ? { turnId: input.turnId, expectedAssistantProjection } : {}),
+          createdAt: input.createdAt,
+        });
+        yield* clearAssistantMessageState(input.messageId);
+        return true;
+      }
+
       const streamCommitment = yield* Cache.getOption(
         assistantStreamCommitmentsByMessageId,
         input.messageId,
       );
       const streamObserved = Option.isSome(streamCommitment);
-      // Preserve upstream exact-text checks for ambiguous or split items.
-      // An intact, matching native Codex completion can also repair lost deltas.
-      const authoritativeCodexItem = isAuthoritativeCodexAssistantCompletion(
-        input.event,
-        input.messageId,
-      );
-      const canonicalFinalText =
-        streamObserved && !authoritativeCodexItem
-          ? hasRenderableAssistantText(input.fallbackText) &&
-            streamCommitment.value.matchesPrefixOf(input.fallbackText!)
-            ? input.fallbackText
-            : undefined
-          : input.fallbackText;
+      const fallbackText = input.fallbackText;
+      const fallbackPreservesObservedText =
+        fallbackText !== undefined &&
+        (streamObserved
+          ? streamCommitment.value.matchesPrefixOf(fallbackText)
+          : fallbackText.startsWith(`${input.projectedText ?? ""}${bufferedText}`));
+      const canonicalFinalText = fallbackPreservesObservedText ? fallbackText : undefined;
       if (
         streamObserved &&
-        hasRenderableAssistantText(input.fallbackText) &&
+        hasRenderableAssistantText(fallbackText) &&
         canonicalFinalText === undefined
       ) {
         // A lossy provider mapping (even trimming a final newline) can make an
@@ -1752,11 +1787,11 @@ const make = Effect.gen(function* () {
         yield* Effect.logWarning("provider.assistantCompletion/textMismatch", {
           provider: input.event.provider,
           reason:
-            input.fallbackText!.length < streamCommitment.value.codeUnitLength
+            fallbackText!.length < streamCommitment.value.codeUnitLength
               ? "completion-shorter-than-stream"
               : "completion-prefix-mismatch",
           streamedCodeUnits: streamCommitment.value.codeUnitLength,
-          completionCodeUnits: input.fallbackText!.length,
+          completionCodeUnits: fallbackText!.length,
         });
       }
       const text = completedAssistantTextDelta({
@@ -1778,9 +1813,11 @@ const make = Effect.gen(function* () {
           ...(input.turnId ? { turnId: input.turnId } : {}),
           createdAt: input.createdAt,
         });
+        yield* clearBufferedAssistantText(input.messageId);
       }
 
-      if (input.hasProjectedMessage || hasRenderableText || hasCanonicalFinalText) {
+      const completed = input.hasProjectedMessage || hasRenderableText || hasCanonicalFinalText;
+      if (completed) {
         yield* dispatchProjection({
           type: "thread.message.assistant.complete",
           commandId: providerCommandId(input.event, input.commandTag, input.messageId),
@@ -1792,6 +1829,7 @@ const make = Effect.gen(function* () {
         });
       }
       yield* clearAssistantMessageState(input.messageId);
+      return completed;
     });
 
   const finalizeActiveAssistantSegmentForTurn = (input: {
@@ -2595,7 +2633,9 @@ const make = Effect.gen(function* () {
       }
 
       const assistantCompletion =
-        event.type === "item.completed" && event.payload.itemType === "assistant_message"
+        event.type === "item.completed" &&
+        event.payload.itemType === "assistant_message" &&
+        !assistantCompletionTextUnavailable(event)
           ? {
               messageId: MessageId.make(
                 `assistant:${event.itemId ?? event.turnId ?? event.eventId}`,
@@ -2613,7 +2653,17 @@ const make = Effect.gen(function* () {
           : undefined;
 
       let childReply: OrchestrationThreadActivity | undefined;
-      if (assistantCompletion) {
+      const sessionProviderInstanceId = thread.session?.providerInstanceId;
+      const matchesSessionProvider =
+        thread.session?.providerName === event.provider &&
+        sessionProviderInstanceId !== undefined &&
+        sessionProviderInstanceId === event.providerInstanceId;
+      if (
+        assistantCompletion &&
+        (event.providerInstanceId === undefined ||
+          sessionProviderInstanceId === undefined ||
+          matchesSessionProvider)
+      ) {
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
         const turnId = toTurnId(event.turnId);
@@ -2635,18 +2685,51 @@ const make = Effect.gen(function* () {
             text: assistantCompletion.fallbackText,
             excludeMessageId: assistantMessageId,
           });
-        const shouldSkipRedundantCompletion =
-          Option.isNone(activeAssistantMessageId) &&
+        const matchesMessageTurn =
+          existingAssistantMessage === undefined ||
+          (existingAssistantMessage.role === "assistant" &&
+            existingAssistantMessage.turnId === (turnId ?? null));
+        const splitSegments =
           turnId !== undefined &&
-          existingAssistantMessage !== undefined &&
-          (assistantCompletion.fallbackText?.trim().length ?? 0) === 0;
+          hasSplitAssistantSegments(messages, turnId, assistantCompletion.messageId);
+        const earlierCodexTurn =
+          event.provider === "codex" &&
+          turnId !== undefined &&
+          existingAssistantMessage?.streaming !== false &&
+          !eventMatchesTrackedActiveTurn &&
+          Option.isNone(activeAssistantMessageId) &&
+          !isCodexSnapshotBackfillEvent(event)
+            ? yield* projectionTurnRepository.getByTurnId({ threadId: thread.id, turnId })
+            : Option.none();
+        const isHistorical =
+          existingAssistantMessage?.streaming === false ||
+          (Option.isSome(earlierCodexTurn) && earlierCodexTurn.value.state !== "running");
+        const historicalFinal =
+          isHistorical && turnId && matchesSessionProvider
+            ? selectHistoricalAssistantFinalText({
+                event,
+                threadId: thread.id,
+                turnId,
+                provider: event.provider,
+                providerInstanceId: sessionProviderInstanceId,
+                message: existingAssistantMessage,
+                hasSplitSegments: splitSegments,
+              })
+            : undefined;
+        const liveFinalText =
+          !isHistorical &&
+          !splitSegments &&
+          isAuthoritativeCodexAssistantCompletion(event, assistantMessageId)
+            ? assistantCompletion.fallbackText
+            : undefined;
+        const authoritativeFinalText = historicalFinal?.finalText ?? liveFinalText;
+        const shouldFinalize =
+          matchesMessageTurn &&
+          !shouldSkipDuplicateSnapshotCompletion &&
+          (!isHistorical || historicalFinal !== undefined);
 
-        if (!shouldSkipRedundantCompletion && !shouldSkipDuplicateSnapshotCompletion) {
-          if (turnId && Option.isNone(activeAssistantMessageId)) {
-            yield* rememberAssistantMessageId(thread.id, turnId, assistantMessageId);
-          }
-
-          yield* finalizeAssistantMessage({
+        if (shouldFinalize) {
+          const completed = yield* finalizeAssistantMessage({
             event,
             threadId: thread.id,
             messageId: assistantMessageId,
@@ -2656,15 +2739,19 @@ const make = Effect.gen(function* () {
             finalDeltaCommandTag: "assistant-delta-finalize",
             hasProjectedMessage: existingAssistantMessage !== undefined,
             ...(existingAssistantMessage !== undefined
-              ? { projectedText: existingAssistantMessage.text }
+              ? {
+                  projectedText: existingAssistantMessage.text,
+                  projectedStreaming: existingAssistantMessage.streaming,
+                }
               : {}),
             ...(assistantCompletion.fallbackText !== undefined
               ? { fallbackText: assistantCompletion.fallbackText }
               : {}),
+            ...(authoritativeFinalText === undefined ? {} : { authoritativeFinalText }),
           });
 
           const childId = event.providerRefs?.childProviderThreadId;
-          if (turnId && event.provider === "codex" && childId) {
+          if (completed && turnId && event.provider === "codex" && childId) {
             // Store a reference to the exact finalized reply under its existing
             // parent turn. The transcript remains in the message projection.
             const reference = createHash("sha256")
@@ -2680,21 +2767,15 @@ const make = Effect.gen(function* () {
               createdAt: event.createdAt,
             };
           }
-          if (turnId) {
+          if (turnId && completed !== undefined) {
             yield* forgetAssistantMessageId(thread.id, turnId, assistantMessageId);
-          }
-        }
-
-        if (turnId) {
-          const state = yield* getAssistantSegmentStateForEvent(thread.id, turnId, event);
-          if (
-            Option.isSome(state) &&
-            state.value.baseKey === assistantSegmentBaseKeyFromEvent(event)
-          ) {
-            yield* setAssistantSegmentStateForEvent(thread.id, turnId, event, {
-              ...state.value,
-              activeMessageId: null,
-            });
+            const state = yield* getAssistantSegmentStateForEvent(thread.id, turnId, event);
+            if (Option.isSome(state) && state.value.activeMessageId === assistantMessageId) {
+              yield* setAssistantSegmentStateForEvent(thread.id, turnId, event, {
+                ...state.value,
+                activeMessageId: null,
+              });
+            }
           }
         }
       }
