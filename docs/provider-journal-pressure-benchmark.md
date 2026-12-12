@@ -57,3 +57,11 @@ Replay from cursor 1 jumped silently to 70,001, skipping 69,999 events. Within t
 The contended write succeeded in 84.69 ms. Timer overshoot p95 was 1.20 ms, loopback HTTP p95 was 6.63 ms, and all heartbeat requests succeeded. Peak sampled process RSS was 245.1 MiB. These responsiveness samples span the run, including startup, replay, contention, and the native index probe.
 
 The oversized-row lookup selected the owner/cursor index and took 38.502 ms at p95. Adding the partial index took 37.39 ms. SQLite then selected it for the same bound query and the literal-threshold variant, at p95 values of 0.040 ms and 0.014 ms respectively. These are single-run samples from a synthetic retained journal.
+
+## Retention candidate measurement
+
+The `cd548f01` journal candidate ran on the same Windows host under Deno 2.9.9. It admitted all 120,000 events at 263.4 events per second, with a sampled write p95 of 5.39 ms. It reached the 50,000-row cap twice, at 53,334 and 106,667 admitted events. Each episode kept all 50,000 protected records eligible for replay while waiting for the durable checkpoint.
+
+The fixture recovered 113,333 records in 5.178 seconds of aggregate replay time, with a page p95 of 7.56 ms. Replay reached cursor 120,000 and verified the early delta, assistant item completion and genuine turn completion. The 6,666 skipped cursors matched the count of disposable records pruned. The fixture's persisted acknowledgment reached 120,000.
+
+The contended write succeeded in 83.70 ms. Timer overshoot p95 was 2.29 ms, loopback HTTP p95 was 2.73 ms, and all heartbeat requests succeeded. Peak sampled process RSS was 216.3 MiB. The production metadata query used the partial index at 0.0144 ms p95, compared with 6.328 ms for the same metadata query with its indexes disabled. The benchmark printed these results before Deno's worker shutdown error.
