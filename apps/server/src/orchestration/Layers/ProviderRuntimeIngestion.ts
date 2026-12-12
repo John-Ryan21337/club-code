@@ -124,7 +124,6 @@ interface AssistantTurnSegmentState {
 }
 
 const TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY = 10_000;
-const TURN_MESSAGE_IDS_BY_TURN_TTL = Duration.minutes(120);
 const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY = 20_000;
 const BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY = 10_000;
 const PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY = 100_000;
@@ -138,9 +137,7 @@ const MAX_PENDING_ACCOUNTING_OBSERVATIONS = 128;
 const USAGE_ACCOUNTING_GAP_PROJECTOR = "provider-usage-accounting-gap";
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const STREAMED_MESSAGE_IDS_CACHE_CAPACITY = 20_000;
-const STREAMED_MESSAGE_IDS_TTL = Duration.minutes(120);
 const ASSISTANT_STREAM_COMMITMENT_CACHE_CAPACITY = 20_000;
-const ASSISTANT_STREAM_COMMITMENT_TTL = Duration.minutes(120);
 // When the user enables assistant streaming, keep the durable projection close
 // to the provider's live stream. We still coalesce a small amount to avoid
 // rewriting SQLite rows for every tiny token, but this threshold must stay low
@@ -1351,9 +1348,11 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  // Approval waits can span hours. The segment identity, accumulated digest
+  // and unpublished bytes must all survive together until lifecycle cleanup.
+  // Capacity bounds still apply independently of elapsed wall time.
   const turnMessageIdsByTurnKey = yield* Cache.make<string, Set<MessageId>>({
     capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
-    timeToLive: TURN_MESSAGE_IDS_BY_TURN_TTL,
     lookup: () => Effect.succeed(new Set<MessageId>()),
   });
 
@@ -1364,7 +1363,6 @@ const make = Effect.gen(function* () {
   });
   const streamedAssistantMessageIds = yield* Cache.make<MessageId, true>({
     capacity: STREAMED_MESSAGE_IDS_CACHE_CAPACITY,
-    timeToLive: STREAMED_MESSAGE_IDS_TTL,
     lookup: () => Effect.succeed(true),
   });
   const assistantStreamCommitmentsByMessageId = yield* Cache.make<
@@ -1372,13 +1370,11 @@ const make = Effect.gen(function* () {
     AssistantStreamTextCommitment
   >({
     capacity: ASSISTANT_STREAM_COMMITMENT_CACHE_CAPACITY,
-    timeToLive: ASSISTANT_STREAM_COMMITMENT_TTL,
     lookup: () => Effect.succeed(new AssistantStreamTextCommitment()),
   });
 
   const assistantSegmentStateByTurnKey = yield* Cache.make<string, AssistantTurnSegmentState>({
     capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
-    timeToLive: TURN_MESSAGE_IDS_BY_TURN_TTL,
     lookup: () =>
       Effect.die(
         new Error("assistant segment state should be read through getOption before initialization"),
@@ -1658,7 +1654,6 @@ const make = Effect.gen(function* () {
           }
 
           // Safety valve: flush full buffered text as an assistant delta to cap memory.
-          yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
           return nextText;
         }),
       ),
@@ -1667,6 +1662,11 @@ const make = Effect.gen(function* () {
   const appendStreamingAssistantText = (messageId: MessageId, delta: string) =>
     Effect.gen(function* () {
       const alreadyStreamed = yield* Cache.getOption(streamedAssistantMessageIds, messageId);
+      const existingText = yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId);
+      const nextText = Option.match(existingText, {
+        onNone: () => delta,
+        onSome: (text) => `${text}${delta}`,
+      });
       if (Option.isNone(alreadyStreamed)) {
         // Match the Codex CLI's perceived responsiveness by projecting the
         // first assistant bytes immediately, then coalesce following deltas
@@ -1675,21 +1675,15 @@ const make = Effect.gen(function* () {
         // terminal stream; persisting each one rewrites the accumulated
         // message row repeatedly and turns long answers into quadratic I/O.
         yield* Cache.set(streamedAssistantMessageIds, messageId, true);
-        return delta;
+        // Streaming may have just been enabled with older bytes still pending.
+        return nextText;
       }
-
-      const existingText = yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId);
-      const nextText = Option.match(existingText, {
-        onNone: () => delta,
-        onSome: (text) => `${text}${delta}`,
-      });
       if (
         nextText.length >= STREAMING_ASSISTANT_DELTA_FLUSH_CHARS ||
         nextText.length > MAX_BUFFERED_ASSISTANT_CHARS ||
         delta.includes("\n") ||
         STREAMING_ASSISTANT_PUNCTUATION_FLUSH_REGEX.test(delta)
       ) {
-        yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
         return nextText;
       }
 
@@ -2530,6 +2524,27 @@ const make = Effect.gen(function* () {
           (thread.session?.lastError ?? null) !== null ||
           providerRuntimeOwnsConflictingTurn);
 
+      if (event.type === "turn.aborted" || event.type === "session.exited") {
+        const interruptedTurn = eventTurnId ?? activeTurnId;
+        if (interruptedTurn) {
+          const ids = yield* getAssistantMessageIdsForTurn(thread.id, interruptedTurn);
+          for (const messageId of ids) {
+            const detailed = yield* getLoadedThreadDetail();
+            yield* finalizeAssistantMessage({
+              event,
+              threadId: thread.id,
+              messageId,
+              turnId: interruptedTurn,
+              createdAt: now,
+              commandTag: "assistant-complete-on-interruption",
+              finalDeltaCommandTag: "assistant-delta-on-interruption",
+              hasProjectedMessage:
+                detailed !== null && findMessageById(detailed.messages, messageId) !== undefined,
+            });
+          }
+        }
+      }
+
       if (
         event.type === "session.started" ||
         event.type === "session.state.changed" ||
@@ -2759,6 +2774,7 @@ const make = Effect.gen(function* () {
               ...(turnId ? { turnId } : {}),
               createdAt: now,
             });
+            yield* clearBufferedAssistantText(bufferKey);
           }
         } else {
           const streamingChunk = yield* appendStreamingAssistantText(bufferKey, assistantDelta);
@@ -2773,6 +2789,7 @@ const make = Effect.gen(function* () {
               ...(turnId ? { turnId } : {}),
               createdAt: now,
             });
+            yield* clearBufferedAssistantText(bufferKey);
           }
         }
         const cursor = readProviderDaemonRuntimeEventCursor(event);
@@ -3378,6 +3395,8 @@ const make = Effect.gen(function* () {
                       cursor,
                       eventType: event.type,
                     });
+                    yield* preserveFailedProjection(sql, cursor, event);
+                    replayGap = true;
                     // An earlier read or flush can fail before we reach the normal activity append.
                     // Retry only the idempotent display command, never a provider callback.
                     if (
@@ -3401,8 +3420,6 @@ const make = Effect.gen(function* () {
                         if (isRequestProjection(command)) yield* requestActivities.append(command);
                       }
                     }
-                    yield* preserveFailedProjection(sql, cursor, event);
-                    replayGap = true;
                     yield* Cache.set(
                       processedRuntimeEventIds,
                       providerRuntimeEventKey(event),

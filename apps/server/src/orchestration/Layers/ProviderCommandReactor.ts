@@ -63,10 +63,7 @@ import {
 import { resolveCodexContextWindow } from "../../provider/CodexContextWindow.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
-import {
-  ProviderSessionDirectory,
-  type ProviderRuntimeBinding,
-} from "../../provider/Services/ProviderSessionDirectory.ts";
+import { ProviderSessionDirectory } from "../../provider/Services/ProviderSessionDirectory.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -2647,7 +2644,11 @@ const make = Effect.gen(function* () {
             yield* appendProviderFailureActivity({
               threadId: event.payload.threadId,
               kind: "provider.turn.interrupt.failed",
-              summary: "Provider turn interrupt failed",
+              // Keep the failed-acknowledgment kind. The renderer uses it to
+              // prevent an interrupt-and-send from releasing the next input.
+              summary: formatFailureDetail(cause).includes("Stop confirmation pending")
+                ? "Stop confirmation pending"
+                : "Provider did not confirm Stop",
               detail: formatFailureDetail(cause),
               turnId: activeTurnId ?? null,
               createdAt: failedAt,

@@ -31,7 +31,16 @@ export function pendingRequestActivities(
         yield* sql`SELECT 1 FROM provider_pending_activities WHERE thread_id=${command.threadId} LIMIT 1`;
       if (!prior.length) {
         const exit = yield* Effect.exit(engine.dispatch(command));
-        if (exit._tag === "Success") return;
+        if (exit._tag === "Success") {
+          // A direct resolution may release a terminal that a previous
+          // recovery pass correctly skipped while the request was open.
+          if (
+            command.activity.kind === "approval.resolved" ||
+            command.activity.kind === "user-input.resolved"
+          )
+            onDelivered();
+          return;
+        }
         if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
         yield* Effect.logWarning("provider request display deferred", {
           kind: command.activity.kind,

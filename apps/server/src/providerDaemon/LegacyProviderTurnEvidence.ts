@@ -190,6 +190,14 @@ const readOversizedAssistant = Effect.fnUntraced(function* (
     const event = compactProviderRuntimeEvent(
       attachOversizedJournalProof(decoded.value, projection),
     ).event;
+    // Compaction may keep only a lifecycle edge for an over-budget answer.
+    // It cannot establish an exact historical body in that case.
+    if (
+      !isProviderAssistantCompletion(event) ||
+      !event.payload.detail ||
+      event.payload.detail !== decoded.value.payload.detail
+    )
+      return;
     const encoded = encodeEvent(event);
     if (utf8ByteLength(encoded) <= ASSISTANT_COMPLETION_MAX_BYTES) return encoded;
   } catch {

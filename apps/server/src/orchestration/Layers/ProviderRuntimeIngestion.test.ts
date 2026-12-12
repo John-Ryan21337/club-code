@@ -6092,6 +6092,94 @@ describe("ProviderRuntimeIngestion", () => {
     ).toEqual([]);
   });
 
+  it.each(["idle", "switch", "abort"] as const)(
+    "keeps pending tokens in order across %s",
+    async (mode) => {
+      const harness = await createHarness({
+        serverSettings: { enableAssistantStreaming: mode !== "switch" },
+      });
+      const base = {
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("held-open"),
+        createdAt: "2026-01-01T00:00:01.000Z",
+      };
+      const emit = (text: string, cursor: number) =>
+        harness.emit(
+          attachProviderDaemonRuntimeEventCursor(
+            {
+              ...base,
+              type: "content.delta",
+              itemId: RuntimeItemId.make("stable-item"),
+              eventId: asEventId("held-" + cursor),
+              payload: { streamKind: "assistant_text", delta: text },
+            },
+            cursor,
+          ),
+        );
+      harness.emit({
+        ...base,
+        type: "turn.started",
+        eventId: asEventId("held-start"),
+        payload: {},
+      });
+      emit("A", 2001);
+      emit("B", 2002);
+      await vi.waitFor(async () =>
+        expect(await harness.run(readAccountingCursor)).toBe(mode === "switch" ? 2000 : 2001),
+      );
+      await harness.drain();
+      if (mode === "switch") {
+        await harness.run(
+          Effect.flatMap(Effect.service(ServerSettingsService), (s) =>
+            s.updateSettings({ enableAssistantStreaming: true }),
+          ),
+        );
+      }
+      const now = Date.now;
+      const time = vi.spyOn(Date, "now").mockImplementation(() => now() + 3 * 3600_000);
+      try {
+        if (mode === "abort") {
+          harness.emit(
+            attachProviderDaemonRuntimeEventCursor(
+              {
+                ...base,
+                type: "turn.aborted",
+                eventId: asEventId("held-abort"),
+                payload: { reason: "cancelled" },
+              },
+              2003,
+            ),
+          );
+        } else {
+          emit("C", 2003);
+          harness.emit(
+            attachProviderDaemonRuntimeEventCursor(
+              {
+                ...base,
+                type: "turn.completed",
+                eventId: asEventId("held-end"),
+                payload: { state: "completed" },
+              },
+              2004,
+            ),
+          );
+        }
+        await waitForThread(
+          harness.readModel,
+          (t) => t.session?.status === (mode === "abort" ? "interrupted" : "ready"),
+        );
+        await harness.drain();
+        const thread = (await harness.readModel()).threads.find((t) => t.id === base.threadId);
+        expect(thread?.messages.map((m) => [m.text, m.streaming])).toEqual([
+          [mode === "abort" ? "AB" : "ABC", false],
+        ]);
+      } finally {
+        time.mockRestore();
+      }
+    },
+  );
+
   it.each([false, true])(
     "does not append committed B twice after a crash (exact final %s)",
     async (exact) => {
@@ -6152,12 +6240,20 @@ describe("ProviderRuntimeIngestion", () => {
             2004,
           )
         : delta(2004, "C\n");
-      first.emit(boundary);
-      await waitForThread(
-        first.readModel,
-        (t) =>
-          t.messages[0]?.text === (exact ? "AB" : "ABC\n") && t.messages[0]?.streaming === !exact,
-      );
+      await waitForThread(first.readModel, (t) => t.messages[0]?.text === "A");
+      await first.drain();
+      const originalNow = Date.now;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => originalNow() + 3 * 3600_000);
+      try {
+        first.emit(boundary);
+        await waitForThread(
+          first.readModel,
+          (t) =>
+            t.messages[0]?.text === (exact ? "AB" : "ABC\n") && t.messages[0]?.streaming === !exact,
+        );
+      } finally {
+        clock.mockRestore();
+      }
       await stopHarness();
       const next = await createHarness(options);
       expect(await next.run(readAccountingCursor)).toBe(2001);
