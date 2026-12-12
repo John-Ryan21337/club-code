@@ -151,7 +151,7 @@ const HANDLED_TURN_START_KEY_MAX = 10_000;
 const HANDLED_TURN_START_KEY_TTL = Duration.minutes(30);
 // Startup repairs retry while the daemon is busy at boot: four attempts spaced
 // 15 s apart cover a journal replay or a large thread resume without leaving a
-// genuinely lost turn projected as running until the next restart.
+// provably settled turn projected as running until the next restart.
 const STARTUP_REPAIR_RETRY_DELAY = Duration.seconds(15);
 const STARTUP_REPAIR_RETRY_LIMIT = 4;
 const REJECTED_PAID_TURN_RETRY_DELAYS = [
@@ -163,12 +163,9 @@ const REJECTED_PAID_TURN_RETRY_DELAYS = [
 ];
 const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 const DEFAULT_THREAD_TITLE = "New thread";
-const RESTART_RECOVERY_COMMAND_PREFIX = "server:restart-recovery:";
-const STALE_STEER_RECOVERY_COMMAND_PREFIX = "server:startup-post-terminal-stale-steer:";
+const LEGACY_RESTART_RECOVERY_COMMAND_PREFIX = "server:restart-recovery:";
+const LEGACY_STALE_STEER_RECOVERY_COMMAND_PREFIX = "server:startup-post-terminal-stale-steer:";
 const PAID_API_MANUAL_SEND_DETAIL = "Send a message manually to use the paid xAI API.";
-const RESTART_RECOVERY_PROMPT = "Club Code restarted, continue what you were doing";
-const RESTART_RECOVERY_DETAIL =
-  "Club Code restarted while this provider turn was still projected as running, but no live provider runtime remained. Club Code started one durable continuation turn.";
 const PROVIDER_CONTINUATION_BOOTSTRAP_TRANSCRIPT_MAX_CHARS = 40_000;
 const PROVIDER_CONTINUATION_BOOTSTRAP_MIN_TRANSCRIPT_CHARS = 500;
 const ORPHANED_TURN_START_RESTART_DETAIL =
@@ -966,94 +963,43 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const reconcileManualFollowUpHandoffsOnStartup = Effect.fn(
-    "reconcileManualFollowUpHandoffsOnStartup",
+  const reportUnresolvedManualFollowUpHandoffsOnStartup = Effect.fn(
+    "reportUnresolvedManualFollowUpHandoffsOnStartup",
   )(function* () {
     const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot();
     const candidateThreads = shellSnapshot.threads.filter(
       (thread) => thread.manualFollowUpCount > 0,
     );
-    if (candidateThreads.length === 0) {
-      return;
-    }
-
-    const providerSessions = yield* providerService.listSessions();
-    const providerSessionByThreadId = new Map(
-      providerSessions.map((session) => [String(session.threadId), session] as const),
-    );
-    let acceptedCount = 0;
-    let releasedCount = 0;
-
+    let unresolvedCount = 0;
     yield* Effect.forEach(
       candidateThreads,
       (shellThread) =>
         Effect.gen(function* () {
           const thread = yield* resolveThread(shellThread.id);
-          const head = thread?.manualFollowUps[0];
-          if (
-            thread === undefined ||
-            head === undefined ||
-            head.status !== "handoff" ||
-            head.activatedAt === null ||
-            head.activationCommandId === null
-          ) {
-            return;
-          }
-
-          const activatedAtMs = Date.parse(head.activatedAt);
-          const runtimeSession = providerSessionByThreadId.get(String(thread.id));
-          const runtimeUpdatedAtMs =
-            runtimeSession === undefined ? Number.NaN : Date.parse(runtimeSession.updatedAt);
-          const projectedUpdatedAtMs =
-            thread.session === null ? Number.NaN : Date.parse(thread.session.updatedAt);
-          const runtimeProvesDelivery =
-            runtimeSession !== undefined &&
-            runtimeSession.status === "running" &&
-            runtimeSession.activeTurnId !== undefined &&
-            Number.isFinite(activatedAtMs) &&
-            Number.isFinite(runtimeUpdatedAtMs) &&
-            runtimeUpdatedAtMs >= activatedAtMs;
-          const projectionProvesDelivery =
-            thread.session !== null &&
-            thread.session.status === "running" &&
-            thread.session.activeTurnId !== null &&
-            Number.isFinite(activatedAtMs) &&
-            Number.isFinite(projectedUpdatedAtMs) &&
-            projectedUpdatedAtMs >= activatedAtMs;
-          const outcome =
-            runtimeProvesDelivery || projectionProvesDelivery ? "accepted" : "released";
-
-          yield* transitionManualFollowUpHandoff({
-            outcome,
-            threadId: thread.id,
-            followUpId: head.id,
-            activationCommandId: head.activationCommandId,
-            occurredAt: DateTime.formatIso(yield* DateTime.now),
-          });
-          if (outcome === "accepted") {
-            acceptedCount += 1;
-          } else {
-            releasedCount += 1;
+          if (thread?.manualFollowUps[0]?.status === "handoff") {
+            unresolvedCount += 1;
           }
         }),
-      { concurrency: 1 },
+      { concurrency: 1, discard: true },
     );
 
-    if (acceptedCount > 0 || releasedCount > 0) {
-      yield* Effect.logWarning("provider command reactor reconciled manual follow-up handoffs", {
-        acceptedCount,
-        releasedCount,
+    // A ready session can follow a completed send, including one whose events
+    // have not reached the projection. Keep the activated head in place while
+    // its provider receipt is unknown so auto-drain cannot submit it again.
+    if (unresolvedCount > 0) {
+      yield* Effect.logWarning("provider.restart-recovery.manual-follow-up-handoffs-unresolved", {
+        threadCount: unresolvedCount,
       });
     }
   });
 
-  const recoverOrphanedRunningTurnsOnStartup = Effect.fn("recoverOrphanedRunningTurnsOnStartup")(
+  const reconcileProjectedRunningTurnsOnStartup = Effect.fn(
+    "reconcileProjectedRunningTurnsOnStartup",
+  )(
     function* () {
-      // The continuation this repair dispatches is a real provider turn against
-      // the user's thread. Never derive "the provider lost this turn" from an
-      // inventory that the daemon could not answer: a busy or restarting daemon
-      // used to return an empty list, which turned every projected-running
-      // thread into a duplicate turn racing live provider work.
+      // The ingestion worker starts in parallel with these repairs. A provider
+      // may already have finished while the projection waits for its terminal
+      // event. An absent owner cannot establish the turn's outcome.
       const inventory = yield* resolveProviderSessionInventory();
       if (!inventory.inventoryAvailable) {
         yield* Effect.logWarning("provider.restart-recovery.inventory-unavailable", {
@@ -1073,9 +1019,6 @@ const make = Effect.gen(function* () {
         (thread) =>
           thread.deletedAt === null &&
           thread.archivedAt === null &&
-          // A user Stop lands as `interrupted`/`stopped` here (and as an
-          // `interrupted` latest turn). Those threads are an explicit operator
-          // cancellation boundary and must never receive a continuation.
           thread.session?.status === "running" &&
           thread.session.activeTurnId !== null &&
           thread.latestTurn?.state === "running" &&
@@ -1093,10 +1036,9 @@ const make = Effect.gen(function* () {
       // turns: the detached provider daemon and auxiliary web/dev backends share
       // the same durable session directory. The owner lease on each binding
       // (fresh heartbeat plus a live PID) is the restart-durable proof that some
-      // process still owns the turn, so an absent local session alone is not
-      // grounds for continuing it here.
+      // process still owns the turn.
       const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-      let recoveredCount = 0;
+      let unresolvedCount = 0;
 
       yield* Effect.forEach(
         candidates,
@@ -1120,18 +1062,14 @@ const make = Effect.gen(function* () {
               ),
             );
             if (!bindingLookup.available) {
-              // Without the directory there is no way to distinguish a lost turn
-              // from one a live runtime still owns. Preserve provider work.
+              // A live runtime may own the turn while the directory is unavailable.
               return;
             }
             const binding = bindingLookup.binding;
             if (
               binding !== undefined &&
               (binding.status === "starting" || binding.status === "running") &&
-              // The lease proves a process is alive, not that it still owns THIS
-              // turn: a session whose turn completed while the backend was down
-              // keeps a fresh heartbeat with `activeTurnId: null`, and that thread
-              // must still be repaired rather than left projected as running.
+              // A fresh lease can outlast a completed turn. Check exact ownership.
               shellThread.session?.activeTurnId != null &&
               readPersistedActiveTurnId(binding.runtimePayload) ===
                 String(shellThread.session.activeTurnId) &&
@@ -1149,140 +1087,45 @@ const make = Effect.gen(function* () {
               thread.goal?.status === "active" ||
               thread.session === null ||
               thread.session.status !== "running" ||
-              thread.session.activeTurnId !== shellThread.latestTurn?.turnId
+              thread.latestTurn?.state !== "running" ||
+              thread.session.activeTurnId !== thread.latestTurn.turnId ||
+              thread.latestTurn.turnId !== shellThread.latestTurn?.turnId
             ) {
               return;
             }
-            const interruptedTurnId = thread.session.activeTurnId;
-            const recoveredAt = DateTime.formatIso(yield* DateTime.now);
-            // A checkpoint can reach durable storage through the independent
-            // checkpoint consumer even when chat lifecycle delivery was lost.
-            // That is evidence of completed work, not an orphan to continue.
-            // Only reconcile the exact projected turn after live-owner checks;
-            // never use an older checkpoint to close newer provider work.
+            const activeTurnId = thread.latestTurn.turnId;
+            // The independent checkpoint consumer can persist completion ahead
+            // of the chat lifecycle consumer. An older checkpoint cannot settle
+            // the active turn.
             if (
-              thread.checkpoints.some(
-                (checkpoint) =>
-                  checkpoint.turnId === interruptedTurnId && checkpoint.status === "ready",
+              !thread.checkpoints.some(
+                (checkpoint) => checkpoint.turnId === activeTurnId && checkpoint.status === "ready",
               )
             ) {
-              yield* setThreadSession({
-                threadId: thread.id,
-                session: {
-                  ...thread.session,
-                  status: "ready",
-                  activeTurnId: null,
-                  lastError: null,
-                  updatedAt: recoveredAt,
-                },
-                createdAt: recoveredAt,
-              });
+              unresolvedCount += 1;
               return;
             }
-            // A lost session may have reached xAI before Club Code recorded the result.
-            // Resolve the saved selection as well because it can differ from that session.
-            const recordedDriver = thread.session.providerName ?? binding?.provider;
-            const recordedInstanceId =
-              thread.session.providerInstanceId ?? binding?.providerInstanceId;
-            const target = yield* resolveConfiguredDriver(thread.modelSelection.instanceId);
-            const currentRecordedDriver =
-              recordedInstanceId === undefined
-                ? Option.fromNullishOr(recordedDriver)
-                : recordedInstanceId === thread.modelSelection.instanceId
-                  ? target
-                  : yield* resolveConfiguredDriver(recordedInstanceId);
-            const recordedGrok =
-              recordedDriver === GROK_API_DRIVER_KIND ||
-              binding?.provider === GROK_API_DRIVER_KIND ||
-              Option.contains(currentRecordedDriver, GROK_API_DRIVER_KIND);
-            const recordedRouteUnverified =
-              recordedDriver === undefined ||
-              !Option.contains(currentRecordedDriver, recordedDriver);
-            if (
-              recordedGrok ||
-              recordedRouteUnverified ||
-              Option.isNone(target) ||
-              target.value === GROK_API_DRIVER_KIND
-            ) {
-              const detail = recordedGrok
-                ? "The paid xAI request outcome is unknown after restart. Review the chat before sending a new message."
-                : "Club Code ended the interrupted turn. Review the chat before sending a new message.";
-              yield* setThreadSession({
-                threadId: thread.id,
-                session: {
-                  ...thread.session,
-                  status: "interrupted",
-                  activeTurnId: null,
-                  lastError: detail,
-                  updatedAt: recoveredAt,
-                },
-                createdAt: recoveredAt,
-              });
-              yield* appendProviderDiagnosticActivity({
-                threadId: thread.id,
-                kind: "runtime.restart-recovery",
-                summary: "Turn interrupted by restart",
-                detail,
-                turnId: interruptedTurnId,
-                createdAt: recoveredAt,
-                payload: { interruptedTurnId },
-              });
-              return;
-            }
-            const recoveryKey = `${thread.id}:${interruptedTurnId}`;
 
-            // Clear only the stale runtime marker. The deterministic command id
-            // below makes the continuation idempotent if startup is retried after
-            // dispatch but before the new provider turn becomes visible.
+            const recoveredAt = DateTime.formatIso(yield* DateTime.now);
             yield* setThreadSession({
               threadId: thread.id,
               session: {
                 ...thread.session,
                 status: "ready",
                 activeTurnId: null,
-                lastError: RESTART_RECOVERY_DETAIL,
+                lastError: null,
                 updatedAt: recoveredAt,
               },
               createdAt: recoveredAt,
             });
-            yield* appendProviderDiagnosticActivity({
-              threadId: thread.id,
-              kind: "runtime.restart-recovery",
-              summary: "Continuing after Club Code restart",
-              detail: RESTART_RECOVERY_DETAIL,
-              turnId: interruptedTurnId,
-              createdAt: recoveredAt,
-              payload: { interruptedTurnId },
-            });
-            yield* orchestrationEngine.dispatch({
-              type: "thread.turn.start",
-              commandId: CommandId.make(`${RESTART_RECOVERY_COMMAND_PREFIX}${recoveryKey}`),
-              threadId: thread.id,
-              message: {
-                messageId: MessageId.make(`restart-recovery:${recoveryKey}`),
-                role: "user",
-                text: RESTART_RECOVERY_PROMPT,
-                attachments: [],
-              },
-              modelSelection: thread.modelSelection,
-              runtimeMode: thread.runtimeMode,
-              interactionMode: thread.interactionMode,
-              dispatchSource: "user",
-              automaticRecovery: true,
-              createdAt: recoveredAt,
-            });
-            recoveredCount += 1;
           }),
         { concurrency: 1, discard: true },
       );
 
-      if (recoveredCount > 0) {
-        yield* Effect.logWarning(
-          "provider command reactor continued orphaned turns after restart",
-          {
-            threadCount: recoveredCount,
-          },
-        );
+      if (unresolvedCount > 0) {
+        yield* Effect.logWarning("provider.restart-recovery.turns-unresolved", {
+          threadCount: unresolvedCount,
+        });
       }
     },
   );
@@ -2054,175 +1897,17 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const recoverPostTerminalStaleSteerMessagesOnStartup = Effect.fn(
-    "recoverPostTerminalStaleSteerMessagesOnStartup",
+  const reportPostTerminalSteerCandidatesOnStartup = Effect.fn(
+    "reportPostTerminalSteerCandidatesOnStartup",
   )(function* () {
-    // Match Codex CLI/TUI stale-steer recovery without bootstrapping every
-    // historical message and work-log row. A terminal Codex thread is not by
-    // itself a recovery candidate: mature workspaces can have dozens of those,
-    // including multi-gigabyte transcripts. SQL first proves that the latest
-    // turn contains a user message recorded after completion; only those exact
-    // thread ids may cross the bounded thread-detail boundary below.
-    const staleSteerCandidateThreadIds = new Set(
-      yield* projectionSnapshotQuery.getPostTerminalStaleSteerCandidateThreadIds(),
-    );
-    if (staleSteerCandidateThreadIds.size === 0) {
-      return;
-    }
-
-    const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot();
-    const activeProviderSessions = yield* providerService.listSessions();
-    const runningProviderThreadIds = new Set(
-      activeProviderSessions
-        .filter((session) => session.status === "running")
-        .map((session) => String(session.threadId)),
-    );
-    const terminalStates = new Set(["completed", "error", "interrupted"]);
-    const recoveredAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
-    let recoveredCount = 0;
-
-    const candidateThreads = shellSnapshot.threads.filter((thread) => {
-      const latestTurn = thread.latestTurn;
-      return (
-        staleSteerCandidateThreadIds.has(thread.id) &&
-        latestTurn !== null &&
-        latestTurn.completedAt !== null &&
-        terminalStates.has(latestTurn.state) &&
-        thread.session?.providerName === "codex" &&
-        !runningProviderThreadIds.has(thread.id)
-      );
-    });
-
-    yield* Effect.forEach(
-      candidateThreads,
-      (threadShell) =>
-        Effect.gen(function* () {
-          const thread = yield* projectionSnapshotQuery
-            .getThreadDetailById(threadShell.id)
-            .pipe(Effect.map(Option.getOrUndefined));
-          if (thread === undefined) {
-            return;
-          }
-
-          const latestTurn = thread.latestTurn;
-          if (
-            latestTurn === null ||
-            latestTurn.completedAt === null ||
-            !terminalStates.has(latestTurn.state) ||
-            thread.session?.providerName !== "codex" ||
-            runningProviderThreadIds.has(thread.id)
-          ) {
-            return;
-          }
-
-          const staleSteerMessage = thread.messages
-            .filter(
-              (message) =>
-                message.role === "user" &&
-                message.turnId === latestTurn.turnId &&
-                message.createdAt > latestTurn.completedAt!,
-            )
-            .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt))[0];
-          if (staleSteerMessage === undefined) {
-            return;
-          }
-          const target = yield* resolveConfiguredDriver(thread.modelSelection.instanceId);
-          if (Option.isNone(target) || target.value === GROK_API_DRIVER_KIND) {
-            return;
-          }
-
-          const hasStaleSteerRecoveryDiagnostic = thread.activities.some(
-            (activity) =>
-              activity.kind === "runtime.warning" &&
-              activity.summary === "Steer submitted as next turn" &&
-              readRecord(activity.payload)?.messageId === staleSteerMessage.id,
-          );
-          if (!hasStaleSteerRecoveryDiagnostic) {
-            return;
-          }
-
-          const recoveryKey = [
-            "startup-post-terminal-stale-steer",
-            thread.id,
-            staleSteerMessage.id,
-            latestTurn.turnId,
-          ].join(":");
-          if (yield* hasHandledStaleSteerRecoveryRecently(recoveryKey)) {
-            return;
-          }
-
-          yield* appendProviderDiagnosticActivity({
-            threadId: thread.id,
-            kind: "runtime.warning",
-            summary: "Stranded steer recovered as next turn",
-            detail:
-              "Club Code found a user steer that was recorded after the previous provider turn had already become terminal. It is submitting that message as the next turn on startup, matching upstream Codex CLI/TUI stale-active-turn recovery.",
-            turnId: latestTurn.turnId,
-            createdAt: recoveredAt,
-            payload: {
-              method: "startup/reconcile-stale-steer",
-              recovery: "turn-start-after-post-terminal-steer",
-              messageId: staleSteerMessage.id,
-              staleTurnId: latestTurn.turnId,
-              previousTurnState: latestTurn.state,
-              previousTurnCompletedAt: latestTurn.completedAt,
-            },
-          });
-
-          yield* setThreadSession({
-            threadId: thread.id,
-            session: {
-              threadId: thread.id,
-              status: "ready",
-              providerName: thread.session?.providerName ?? null,
-              ...(thread.session?.providerInstanceId !== undefined
-                ? { providerInstanceId: thread.session.providerInstanceId }
-                : {}),
-              runtimeMode: thread.session?.runtimeMode ?? thread.runtimeMode,
-              activeTurnId: null,
-              lastError: null,
-              updatedAt: recoveredAt,
-            },
-            createdAt: recoveredAt,
-          });
-
-          yield* orchestrationEngine.dispatch({
-            type: "thread.turn.start",
-            commandId: CommandId.make(
-              `${STALE_STEER_RECOVERY_COMMAND_PREFIX}${thread.id}:${staleSteerMessage.id}:${latestTurn.turnId}`,
-            ),
-            threadId: thread.id,
-            message: {
-              messageId: staleSteerMessage.id,
-              role: "user",
-              text: staleSteerMessage.text,
-              attachments: staleSteerMessage.attachments ?? [],
-            },
-            modelSelection: thread.modelSelection,
-            runtimeMode: thread.runtimeMode,
-            interactionMode: thread.interactionMode,
-            automaticRecovery: true,
-            createdAt: recoveredAt,
-          });
-          recoveredCount += 1;
-        }).pipe(
-          Effect.catchCause((cause) =>
-            appendProviderFailureActivity({
-              threadId: threadShell.id,
-              kind: "provider.turn.start.failed",
-              summary: "Provider turn start failed",
-              detail: `Automatic post-terminal steer recovery failed: ${Cause.pretty(cause)}`,
-              turnId: threadShell.latestTurn?.turnId ?? null,
-              createdAt: recoveredAt,
-            }),
-          ),
-        ),
-      { concurrency: 1 },
-    );
-
-    if (recoveredCount > 0) {
-      yield* Effect.logWarning("provider command reactor recovered post-terminal stale steers", {
-        threadCount: recoveredCount,
+    // Older builds wrote the stale-steer diagnostic before calling sendTurn.
+    // A retained diagnostic cannot distinguish a stranded command from a
+    // delivered command whose provider events have not reached the projection.
+    const candidateThreadIds =
+      yield* projectionSnapshotQuery.getPostTerminalStaleSteerCandidateThreadIds();
+    if (candidateThreadIds.length > 0) {
+      yield* Effect.logWarning("provider.restart-recovery.post-terminal-steer-candidates", {
+        threadCount: candidateThreadIds.length,
       });
     }
   });
@@ -2438,8 +2123,8 @@ const make = Effect.gen(function* () {
     const paidApiManualSendInstanceId =
       event.payload.manualSend === true &&
       event.payload.dispatchSource !== "auto-nudge" &&
-      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) !== true &&
-      event.commandId?.startsWith(STALE_STEER_RECOVERY_COMMAND_PREFIX) !== true
+      event.commandId?.startsWith(LEGACY_RESTART_RECOVERY_COMMAND_PREFIX) !== true &&
+      event.commandId?.startsWith(LEGACY_STALE_STEER_RECOVERY_COMMAND_PREFIX) !== true
         ? event.payload.modelSelection?.instanceId
         : undefined;
     const desiredInstanceId = desiredModelSelection.instanceId;
@@ -3841,18 +3526,18 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-    yield* reconcileManualFollowUpHandoffsOnStartup().pipe(
+    yield* reportUnresolvedManualFollowUpHandoffsOnStartup().pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
-          "provider command reactor failed to reconcile manual follow-up handoffs after restart",
+          "provider command reactor failed to inspect manual follow-up handoffs after restart",
           { cause: Cause.pretty(cause) },
         ),
       ),
     );
-    yield* recoverPostTerminalStaleSteerMessagesOnStartup().pipe(
+    yield* reportPostTerminalSteerCandidatesOnStartup().pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning(
-          "provider command reactor failed to recover post-terminal stale steers after restart",
+          "provider command reactor failed to inspect post-terminal steers after restart",
           { cause: Cause.pretty(cause) },
         ),
       ),
@@ -3865,9 +3550,9 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    yield* recoverOrphanedRunningTurnsOnStartup().pipe(
+    yield* reconcileProjectedRunningTurnsOnStartup().pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("provider command reactor failed to continue orphaned turns", {
+        Effect.logWarning("provider command reactor failed to reconcile projected running turns", {
           cause: Cause.pretty(cause),
         }),
       ),
@@ -3893,10 +3578,10 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-          yield* recoverOrphanedRunningTurnsOnStartup().pipe(
+          yield* reconcileProjectedRunningTurnsOnStartup().pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning(
-                "provider command reactor failed to continue orphaned turns on retry",
+                "provider command reactor failed to reconcile projected running turns on retry",
                 {
                   attempt,
                   cause: Cause.pretty(cause),
