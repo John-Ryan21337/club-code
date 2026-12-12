@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/unstable/process";
-import { createModelSelection } from "@cafecode/shared/model";
+import { createModelCapabilities, createModelSelection } from "@cafecode/shared/model";
 import { expect } from "vitest";
 
 import { CodexSettings, ProviderInstanceId, TextGenerationError } from "@cafecode/contracts";
@@ -292,6 +292,7 @@ function withFakeCodexSpawner<A, E, R>(
     stdinMustNotContain?: string;
     allowPaidUsage?: boolean;
     nativeFast?: boolean;
+    nativePersistent?: "supported" | "custom";
   },
   effectFn: (textGeneration: TextGenerationShape) => Effect.Effect<A, E, R>,
 ) {
@@ -378,21 +379,42 @@ function withFakeCodexSpawner<A, E, R>(
       input.expectedOssBaseUrl === undefined
         ? undefined
         : { CODEX_OSS_BASE_URL: input.expectedOssBaseUrl },
-      Effect.succeed({
-        modelCatalogSource: "native",
-        models: [
-          {
-            slug: "gpt-5.4",
-            isCustom: false,
-            name: "GPT-5.4",
-            capabilities: {
-              optionDescriptors: input.nativeFast
-                ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
-                : [],
+      {
+        loadNativeModelCatalog: Effect.succeed({
+          modelCatalogSource: "native",
+          models: [
+            {
+              slug: "gpt-5.4",
+              isCustom: false,
+              name: "GPT-5.4",
+              capabilities: {
+                optionDescriptors: input.nativeFast
+                  ? [{ id: "fastMode", type: "boolean", label: "Fast Mode" }]
+                  : [],
+              },
             },
-          },
-        ],
-      }),
+            ...(input.nativePersistent
+              ? [
+                  {
+                    slug: "gpt-6.3-astra",
+                    isCustom: input.nativePersistent === "custom",
+                    name: "GPT-6.3 Astra",
+                    capabilities: createModelCapabilities({
+                      optionDescriptors: [
+                        {
+                          id: "reasoningEffort",
+                          type: "select",
+                          label: "Reasoning",
+                          options: [{ id: "persistent", label: "Persistent" }],
+                        },
+                      ],
+                    }),
+                  },
+                ]
+              : []),
+          ],
+        }),
+      },
     ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     return yield* effectFn(textGeneration);
   }).pipe(Effect.scoped);
@@ -549,6 +571,55 @@ it.layer(CodexTextGenerationTestLayer)("CodexTextGeneration", (it) => {
               modelProvider === "gcp" ? "gpt-6.3-astra" : "openai.gpt-6.3-astra",
               [{ id: "reasoningEffort", value: "persistent" }],
             ),
+          }),
+      ),
+  );
+
+  it.effect.each([
+    {
+      model: "gpt-6.3-astra",
+      instance: "codex",
+      native: "supported",
+      ossMode: false,
+      effort: "persistent",
+    },
+    { model: "gpt-5.4", instance: "codex", native: "supported", ossMode: false, effort: "low" },
+    {
+      model: "gpt-6.3-astra",
+      instance: "codex-other",
+      native: "supported",
+      ossMode: false,
+      effort: "low",
+    },
+    { model: "gpt-6.3-astra", instance: "codex", native: "custom", ossMode: false, effort: "low" },
+    {
+      model: "gpt-6.3-astra",
+      instance: "codex",
+      native: "supported",
+      ossMode: true,
+      effort: "low",
+    },
+  ] as const)(
+    "uses $effort for $model on $instance with $native catalog support and OSS=$ossMode",
+    ({ model, instance, native, ossMode, effort }) =>
+      withFakeCodexSpawner(
+        {
+          output: JSON.stringify({ subject: "Generate commit message", body: "" }),
+          nativePersistent: native,
+          ossMode,
+          forbidFastServiceTier: true,
+          requireReasoningEffort: effort,
+        },
+        (textGeneration) =>
+          textGeneration.generateCommitMessage({
+            cwd: process.cwd(),
+            branch: "feature/persistent-effort",
+            stagedSummary: "M README.md",
+            stagedPatch: "diff --git a/README.md b/README.md",
+            modelSelection: createModelSelection(ProviderInstanceId.make(instance), model, [
+              { id: "reasoningEffort", value: "persistent" },
+              { id: "fastMode", value: true },
+            ]),
           }),
       ),
   );

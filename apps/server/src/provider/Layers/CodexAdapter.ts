@@ -60,7 +60,6 @@ import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
 import {
   getModelSelectionBooleanOptionValue,
-  getModelSelectionStringOptionValue,
   resolveCodexSubagentThreadLimit,
 } from "@cafecode/shared/model";
 import { resolveCodexAutoCompactTokenLimit } from "@cafecode/shared/codexCompaction";
@@ -80,7 +79,9 @@ import { ServerConfig } from "../../config.ts";
 import { readSystemPromptFileForInjection } from "../../systemPromptFile.ts";
 import { codexHostedModelSlug, resolveCodexContextWindow } from "../CodexContextWindow.ts";
 import {
+  codexRequestedReasoningEffort,
   codexRequestedServiceTier,
+  resolveCodexReasoningEffort,
   resolveCodexServiceTier,
   type CodexModelCatalog,
   type CodexServiceTier,
@@ -172,13 +173,17 @@ function logCodexBlockedPaidServiceTier(input: {
 function codexEffortOverride(
   modelSelection: ProviderSendTurnInput["modelSelection"],
   instanceId: ProviderInstanceId,
-  config: Pick<CodexSettings, "ossMode" | "modelProvider">,
+  config: Pick<CodexSettings, "ossMode">,
+  catalog: CodexModelCatalog | undefined,
 ): CodexSessionRuntimeOptions["effort"] {
   const selection = modelSelection?.instanceId === instanceId ? modelSelection : undefined;
-  const explicit = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-  const unsupportedPersistent =
-    explicit === "persistent" && !config.ossMode && config.modelProvider !== "openai";
-  if (explicit && !unsupportedPersistent && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
+  const explicit = resolveCodexReasoningEffort(
+    codexRequestedReasoningEffort(modelSelection, instanceId),
+    selection?.model,
+    config,
+    catalog,
+  );
+  if (explicit && !/^(?:cli[\s_-]*)?default$/i.test(explicit)) {
     return explicit;
   }
   // Native/local custom models may not support reasoning effort.
@@ -202,6 +207,7 @@ export interface CodexAdapterLiveOptions {
   readonly prepareRuntimeHome?: Effect.Effect<void, CodexShadowHomeError>;
   readonly getModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly loadNativeModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
+  readonly getPersistentEffortFallbackCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
   readonly makeRuntime?: (
     options: CodexSessionRuntimeOptions,
   ) => Effect.Effect<
@@ -2665,6 +2671,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("codex");
   const getModelCatalog = options?.getModelCatalog ?? Effect.succeed(undefined);
   const loadNativeModelCatalog = options?.loadNativeModelCatalog ?? getModelCatalog;
+  const getPersistentEffortFallbackCatalog =
+    options?.getPersistentEffortFallbackCatalog ??
+    getModelCatalog.pipe(
+      Effect.map((catalog) => (catalog?.modelCatalogSource === "native" ? undefined : catalog)),
+    );
+  const shouldReadPersistentEffortCatalog = (selection: ProviderSendTurnInput["modelSelection"]) =>
+    !codexConfig.ossMode &&
+    codexRequestedReasoningEffort(selection, boundInstanceId) === "persistent";
   const shouldReadPaidCatalog = (requested: CodexServiceTier) =>
     requested !== "default" && codexConfig.allowPaidUsage && !codexConfig.ossMode;
   const resolveServiceTier = (
@@ -3015,11 +3029,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ),
         );
         const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
+        const needsPersistentCatalog = shouldReadPersistentEffortCatalog(input.modelSelection);
         const nativeCatalog =
           !codexConfig.ossMode &&
-          (input.modelSelection === undefined || shouldReadPaidCatalog(requestedTier))
+          (input.modelSelection === undefined ||
+            shouldReadPaidCatalog(requestedTier) ||
+            needsPersistentCatalog)
             ? yield* loadNativeModelCatalog
             : undefined;
+        const effortCatalog =
+          nativeCatalog ??
+          (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
         const statusCatalog = yield* getModelCatalog;
         const modelCatalog =
           nativeCatalog ??
@@ -3090,7 +3110,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           agentBrowserMcp,
           ...(contextModelSelection !== undefined ? { model: contextModelSelection.model } : {}),
           serviceTier: resolveServiceTier(input.modelSelection, requestedTier, nativeCatalog),
-          effort: codexEffortOverride(contextModelSelection, boundInstanceId, codexConfig),
+          effort: codexEffortOverride(
+            contextModelSelection,
+            boundInstanceId,
+            codexConfig,
+            effortCatalog,
+          ),
           ...(currentTransportPolicy !== undefined
             ? { transportPolicy: currentTransportPolicy }
             : {}),
@@ -3357,10 +3382,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     );
 
     const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
-    const nativeCatalog = shouldReadPaidCatalog(requestedTier)
-      ? yield* loadNativeModelCatalog
-      : undefined;
-    const reasoningEffort = codexEffortOverride(input.modelSelection, boundInstanceId, codexConfig);
+    const needsPersistentCatalog = shouldReadPersistentEffortCatalog(input.modelSelection);
+    const nativeCatalog =
+      shouldReadPaidCatalog(requestedTier) || needsPersistentCatalog
+        ? yield* loadNativeModelCatalog
+        : undefined;
+    const effortCatalog =
+      nativeCatalog ??
+      (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
+    const reasoningEffort = codexEffortOverride(
+      input.modelSelection,
+      boundInstanceId,
+      codexConfig,
+      effortCatalog,
+    );
     yield* logCodexBlockedPaidServiceTier({
       phase: "turn/start",
       threadId: input.threadId,

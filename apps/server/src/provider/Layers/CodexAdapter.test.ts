@@ -24,6 +24,7 @@ import {
 import { CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT } from "@cafecode/shared/codexCompaction";
 import { createModelCapabilities, createModelSelection } from "@cafecode/shared/model";
 import { withCodexDelegationRequest } from "../CodexDelegation.ts";
+import type { CodexModelCatalog } from "../CodexModelCatalog.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
@@ -55,6 +56,7 @@ import {
   type CodexThreadSnapshot,
 } from "./CodexSessionRuntime.ts";
 import { makeCodexAdapter } from "./CodexAdapter.ts";
+import { fallbackCodexModelsFromSettings } from "./CodexProvider.ts";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 // Test-local service tag so the rest of the file can keep using `yield* CodexAdapter`.
@@ -497,6 +499,21 @@ validationLayer("CodexAdapterLive validation", (it) => {
 });
 
 const sessionRuntimeFactory = makeRuntimeFactory();
+const persistentAstraModel = {
+  slug: "gpt-6.3-astra",
+  name: "GPT-6.3 Astra",
+  isCustom: false,
+  capabilities: createModelCapabilities({
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: [{ id: "persistent", label: "Persistent" }],
+      },
+    ],
+  }),
+};
 const sessionErrorLayer = it.layer(
   Layer.effect(
     CodexAdapter,
@@ -534,6 +551,7 @@ const sessionErrorLayer = it.layer(
                 optionDescriptors: [{ id: "fastMode", type: "boolean", label: "Fast Mode" }],
               }),
             },
+            persistentAstraModel,
           ],
         }),
       });
@@ -547,6 +565,80 @@ const sessionErrorLayer = it.layer(
 );
 
 sessionErrorLayer("CodexAdapterLive session errors", (it) => {
+  it.effect("checks Persistent for the exact model and instance independently of paid usage", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex-primary");
+      const config = decodeCodexSettings({});
+      const runtimeFactory = makeRuntimeFactory();
+      const fallback = {
+        models: fallbackCodexModelsFromSettings(config, "0.177.3"),
+      };
+      let nativeCatalog: CodexModelCatalog | undefined;
+      const loadCatalog = vi.fn(() => nativeCatalog);
+      const adapter = yield* makeCodexAdapter(config, {
+        instanceId,
+        makeRuntime: runtimeFactory.factory,
+        getModelCatalog: Effect.succeed(fallback),
+        loadNativeModelCatalog: Effect.sync(loadCatalog),
+      });
+      const persistent = createModelSelection(instanceId, persistentAstraModel.slug, [
+        { id: "reasoningEffort", value: "persistent" },
+        { id: "fastMode", value: true },
+      ]);
+      const threadId = asThreadId("persistent-admission");
+      yield* adapter.startSession({
+        threadId,
+        runtimeMode: "approval-required",
+        modelSelection: persistent,
+      });
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].effort, "persistent");
+      assert.equal(runtimeFactory.factory.mock.lastCall?.[0].serviceTier, "default");
+      const runtime = runtimeFactory.lastRuntime;
+      assert.ok(runtime);
+
+      // A successful native list takes precedence over the cold-start fallback.
+      nativeCatalog = {
+        modelCatalogSource: "native",
+        models: [{ ...persistentAstraModel, capabilities: null }],
+      };
+      yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+
+      nativeCatalog = { modelCatalogSource: "native", models: [persistentAstraModel] };
+      yield* adapter.sendTurn({ threadId, input: "hello", modelSelection: persistent });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "persistent");
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].serviceTier, "default");
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(instanceId, "gpt-6.2-sol", persistent.options),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+
+      const readsBeforeOtherInstance = loadCatalog.mock.calls.length;
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("codex-secondary"),
+          persistentAstraModel.slug,
+          persistent.options,
+        ),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "high");
+      yield* adapter.sendTurn({
+        threadId,
+        input: "hello",
+        modelSelection: createModelSelection(instanceId, persistentAstraModel.slug, [
+          { id: "reasoningEffort", value: "xhigh" },
+        ]),
+      });
+      assert.equal(runtime.sendTurnImpl.mock.lastCall?.[0].effort, "xhigh");
+      assert.equal(loadCatalog.mock.calls.length, readsBeforeOtherInstance);
+    }),
+  );
+
   it.effect("uses the cold default when the native status catalog cannot be revalidated", () =>
     Effect.gen(function* () {
       const runtimeFactory = makeRuntimeFactory();

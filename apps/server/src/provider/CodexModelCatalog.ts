@@ -19,6 +19,34 @@ export type CodexNativeCatalog = Pick<ServerProvider, "models"> & {
   readonly version: string;
 };
 
+export function codexRequestedReasoningEffort(
+  selection: ModelSelection | undefined,
+  instanceId: ProviderInstanceId,
+): string | undefined {
+  return selection?.instanceId === instanceId
+    ? getModelSelectionStringOptionValue(selection, "reasoningEffort")
+    : undefined;
+}
+
+export function resolveCodexReasoningEffort(
+  requested: string | undefined,
+  model: string | undefined,
+  settings: Pick<CodexSettings, "ossMode">,
+  catalog: CodexModelCatalog | undefined,
+): string | undefined {
+  if (requested !== "persistent") return requested;
+  if (settings.ossMode || !model) return undefined;
+
+  const entry = catalog?.models.find(({ slug, isCustom }) => slug === model && !isCustom);
+  const supportsPersistent = entry?.capabilities?.optionDescriptors?.some(
+    (option) =>
+      option.id === "reasoningEffort" &&
+      option.type === "select" &&
+      option.options.some(({ id }) => id === "persistent"),
+  );
+  return supportsPersistent ? requested : undefined;
+}
+
 export function codexRequestedServiceTier(
   selection: ModelSelection | undefined,
   instanceId: ProviderInstanceId | undefined = selection?.instanceId,
