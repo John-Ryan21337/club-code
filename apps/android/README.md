@@ -45,6 +45,7 @@ On Windows, use `gradlew.bat` with the same tasks. The debug APK is at `app/buil
 4. Pair again and select Disconnect. Select Forget server. Restart the app. Confirm it asks for a pairing link.
 5. Try a pairing link with an invalid certificate or a server that redirects the authentication API. Confirm pairing stops.
 6. On a build with the WebRTC pilot, open **Remote pilot** and verify the offer and answer on both devices. Confirm **Disconnect** closes the pilot view.
+7. On Android 9 or 10, open the app. Confirm the system bars leave the main controls accessible.
 
 The unit tests cover link validation, exact-origin request construction, TLS/redirect failures, client session validation, and stale activity callbacks. The device check covers Android WebView, cookie persistence, and WebRTC behavior.
 
