@@ -17,6 +17,7 @@ import type {
 import {
   ApprovalRequestId,
   ClaudeSettings,
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderItemId,
   ProviderRuntimeEvent,
@@ -653,7 +654,12 @@ it.effect("backpressures protected Claude output through the stalled daemon jour
         }
       })).pipe(Effect.forkChild);
 
-      yield* provider.startSession(THREAD_ID, { provider: claude, runtimeMode: "full-access" });
+      yield* provider.startSession(THREAD_ID, {
+        threadId: THREAD_ID,
+        provider: claude,
+        providerInstanceId: defaultInstanceIdForDriver(claude),
+        runtimeMode: "full-access",
+      });
       yield* provider.sendTurn({ threadId: THREAD_ID, input: "Test journal backpressure", attachments: [] });
       yield* Deferred.await(journalStalled);
       for (const [index, text] of deltas.entries()) {
