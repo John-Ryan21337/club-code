@@ -18,7 +18,7 @@ The app accepts the standard `/pair#token=…` link and the `/pair?token=…` fo
 
 ## Use the remote controls
 
-Use the mobile WebUI to view Club Code and use the controls your session permits. Select **Remote pilot** to open the WebRTC pilot on a Club Code build that includes it. Follow the WebUI instructions to exchange and verify the offer and answer. The pilot requires a network path between the two clients and uses direct peer connectivity.
+Use the mobile WebUI to view Club Code and use the controls your session permits. Select **Remote pilot** to open the WebRTC pilot on a Club Code build that includes it. Follow the WebUI instructions to exchange and verify the offer and answer. The pilot connects directly by default. If the devices cannot reach each other, select TURN over TLS on both devices and supply temporary credentials for a trusted relay. See [Remote pilot](../../docs/runtime-usage-and-remote-pilot.md#connect-a-phone-or-a-second-browser) for the verification steps and limits of sharing.
 
 - Select **Disconnect** to close the active WebUI and keep the saved session.
 - Select **Reconnect** to check the saved session with the host and reopen the WebUI.
