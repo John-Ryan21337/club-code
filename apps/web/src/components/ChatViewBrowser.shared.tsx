@@ -41,7 +41,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { render } from "vitest-browser-react";
 
 import { useCommandPaletteStore } from "../commandPaletteStore";
-import { useComposerDraftStore, DraftId } from "../composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { __resetEnvironmentApiOverridesForTests } from "../environmentApi";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { isMacPlatform } from "../lib/utils";
@@ -2776,6 +2776,177 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
               model: "gpt-5.6-sol",
               options: expect.arrayContaining([{ id: "reasoningEffort", value: "ultra" }]),
             });
+          },
+          { timeout: 8_000, interval: 16 },
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("sends Persistent reasoning from the primary composer on the selected Codex instance", async () => {
+      setDraftThreadWithoutWorktree();
+      const defaultCodexInstanceId = ProviderInstanceId.make("codex");
+      const astraInstanceId = ProviderInstanceId.make("codex_work");
+      const astraModel = {
+        slug: "gpt-6.3-astra",
+        name: "GPT-6.3-Astra",
+        isCustom: false,
+        capabilities: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Reasoning",
+              type: "select",
+              currentValue: "low",
+              options: [
+                { id: "low", label: "Low", isDefault: true },
+                { id: "high", label: "High" },
+                { id: "persistent", label: "Persistent" },
+              ],
+            },
+          ],
+        }),
+      };
+      const defaultSelection = createModelSelection(defaultCodexInstanceId, "gpt-5", [
+        { id: "reasoningEffort", value: "low" },
+      ]);
+      const persistentSelection = createModelSelection(astraInstanceId, astraModel.slug, [
+        { id: "reasoningEffort", value: "persistent" },
+      ]);
+      const drafts = useComposerDraftStore.getState();
+      drafts.setModelSelection(THREAD_REF, defaultSelection);
+      drafts.setModelSelection(THREAD_REF, createModelSelection(astraInstanceId, astraModel.slug));
+
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createDraftOnlySnapshot(),
+        configureFixture: (nextFixture) => {
+          nextFixture.serverConfig = {
+            ...nextFixture.serverConfig,
+            providers: [
+              ...nextFixture.serverConfig.providers,
+              {
+                driver: ProviderDriverKind.make("codex"),
+                instanceId: astraInstanceId,
+                displayName: "Codex Work",
+                enabled: true,
+                installed: true,
+                version: "0.177.3",
+                status: "ready",
+                auth: { status: "authenticated" },
+                paidUsagePolicy: "blocked",
+                checkedAt: NOW_ISO,
+                models: [astraModel],
+                slashCommands: [],
+                skills: [],
+              },
+            ],
+            settings: {
+              ...nextFixture.serverConfig.settings,
+              providerInstances: {
+                ...nextFixture.serverConfig.settings.providerInstances,
+                [astraInstanceId]: {
+                  driver: ProviderDriverKind.make("codex"),
+                  displayName: "Codex Work",
+                },
+              },
+            },
+          };
+        },
+        resolveRpc: (body) => {
+          if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+            return { sequence: fixture.snapshot.snapshotSequence + 1 };
+          }
+          return undefined;
+        },
+      });
+
+      try {
+        const prompt = "Continue the long-running task";
+        const composerForm = await waitForElement(
+          () => document.querySelector('[data-chat-composer-form="true"]'),
+          "Missing primary composer",
+        );
+        const composer = page.elementLocator(composerForm);
+        const editor = composer.getByTestId("composer-editor");
+        const traits = page.elementLocator(
+          await waitForElement(
+            () => composerForm.querySelector('[data-chat-provider-traits="true"]'),
+            "Missing reasoning traits",
+          ),
+        );
+        const persistent = composer.getByRole("button", {
+          name: "Persistent reasoning",
+          exact: true,
+        });
+        const standard = page.elementLocator(
+          await waitForElement(
+            () => composerForm.querySelector('[data-composer-fast-mode="blocked"]'),
+            "Missing paid usage indicator",
+          ),
+        );
+        await editor.fill(prompt);
+        await waitForComposerText(prompt);
+        await expect.element(standard).toHaveTextContent("Standard");
+        await expect.element(traits).toHaveTextContent("High");
+        await expect
+          .element(persistent, { timeout: 5_000 })
+          .toHaveAttribute("data-composer-persistent-mode");
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+
+        await persistent.click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+        await expect.element(traits).toHaveTextContent("Persistent");
+        await expect.element(editor).toHaveTextContent(prompt);
+        await expect.element(standard).toHaveTextContent("Standard");
+
+        await persistent.click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+        await expect.element(traits).toHaveTextContent("High");
+
+        await traits.click();
+        await page.getByRole("menuitemradio", { name: "Persistent", exact: true }).click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+        await traits.click();
+        await page.getByRole("menuitemradio", { name: "High (default)", exact: true }).click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+        await persistent.click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+        await waitForComposerText(prompt);
+
+        await vi.waitFor(() => {
+          const persisted = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "null");
+          expect(persisted).toMatchObject({
+            state: {
+              draftsByThreadKey: {
+                [THREAD_KEY]: {
+                  prompt,
+                  modelSelectionByProvider: {
+                    [defaultCodexInstanceId]: defaultSelection,
+                    [astraInstanceId]: persistentSelection,
+                  },
+                },
+              },
+            },
+          });
+        });
+
+        await composer.getByRole("button", { name: "Send message", exact: true }).click();
+
+        await vi.waitFor(
+          () => {
+            const turnStartRequest = wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.turn.start",
+            );
+            expect(turnStartRequest).toMatchObject({
+              threadId: THREAD_ID,
+              message: { role: "user", text: prompt },
+              bootstrap: { createThread: { modelSelection: persistentSelection } },
+            });
+            expect(turnStartRequest?.modelSelection).toEqual(persistentSelection);
           },
           { timeout: 8_000, interval: 16 },
         );
