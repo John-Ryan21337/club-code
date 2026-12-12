@@ -260,6 +260,35 @@ describe("historical retained provider recovery", () => {
     );
   });
 
+  it("keeps a deferred request open, then restores from isolated projection evidence alone", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const deferred = yield* harness.seed("deferred", { fragment: FRAGMENT });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO provider_projection_failures(cursor,owner_key,event_json)
+        SELECT cursor, 'provider-projection-failure',event_json FROM provider_daemon_events WHERE owner_key='provider-supervisor'`;
+        yield* sql`DELETE FROM provider_daemon_events`;
+        yield* sql`INSERT INTO provider_pending_activities(command_id,thread_id,command_json)
+        VALUES ('waiting',${deferred.threadId},'{}')`;
+        yield* harness.sweep;
+        expect((yield* deferred.read).session?.status).toBe("running");
+        yield* sql`DELETE FROM provider_pending_activities WHERE command_id='waiting'`;
+        yield* harness.sweep;
+        const restored = yield* deferred.read;
+        expect(restored.session?.status).toBe("ready");
+        expect(restored.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual([
+          EXACT,
+        ]);
+        const settled = yield* harness.diagnostics;
+        yield* harness.sweep;
+        expect((yield* harness.diagnostics).commandReadModelSequence).toBe(
+          settled.commandReadModelSequence,
+        );
+      }).pipe(Effect.provide(testLayer())),
+    );
+  });
+
   it("preserves a pending approval and vetoes a live successor even with exact evidence", async () => {
     const sessions: ProviderSession[] = [];
     await Effect.runPromise(

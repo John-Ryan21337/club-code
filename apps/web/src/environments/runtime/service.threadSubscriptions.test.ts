@@ -827,6 +827,42 @@ describe("retainThreadDetailSubscription", () => {
     const release = retainThreadDetailSubscription(environmentId, threadId);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
 
+    const { useStore } = await import("../../store");
+    const messageId = MessageId.make("recovered-answer");
+    const publishSnapshot = (index: number, sequence: number, text: string, streaming: boolean) => {
+      const receive = mockSubscribeThread.mock.calls[index]?.[1] as
+        | ((item: OrchestrationThreadStreamItem) => void)
+        | undefined;
+      if (!receive) throw new Error("Missing retained subscription");
+      receive({
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: sequence,
+          thread: {
+            ...makeThreadDetail({ threadId, sessionStatus: streaming ? "running" : "ready" }),
+            messages: [
+              {
+                id: messageId,
+                role: "assistant",
+                text,
+                turnId: TurnId.make("turn-1"),
+                streaming,
+                createdAt: "2026-04-13T00:00:00.000Z",
+                updatedAt: "2026-04-13T00:00:00.000Z",
+              },
+            ],
+          },
+        },
+      });
+      return receive;
+    };
+    publishSnapshot(0, 20, "prefixsuffix", true);
+    expect(
+      useStore.getState().environmentStateById[environmentId]?.messageByThreadId[threadId]?.[
+        messageId
+      ]?.text,
+    ).toBe("prefixsuffix");
+
     await disconnectSavedEnvironment(environmentId);
     expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
     expect(
@@ -837,6 +873,21 @@ describe("retainThreadDetailSubscription", () => {
     await reconnectPromise;
     expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(3);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(2);
+    const current = publishSnapshot(1, 100034, "prefix middle suffix", false);
+    current({
+      kind: "event",
+      event: makeThreadSessionSetEvent({ threadId, sequence: 100033, sessionStatus: "running" }),
+    });
+    publishSnapshot(1, 100034, "prefix middle suffix", false);
+    await vi.runOnlyPendingTimersAsync();
+    const state = useStore.getState().environmentStateById[environmentId];
+    expect(state?.messageIdsByThreadId[threadId]).toEqual([messageId]);
+    expect(state?.messageByThreadId[threadId]?.[messageId]).toMatchObject({
+      text: "prefix middle suffix",
+      streaming: false,
+    });
+    expect(state?.threadSessionById[threadId]?.status).toBe("ready");
+    expect(state?.threadTurnStateById[threadId]?.latestTurn?.state).toBe("completed");
 
     release();
     stop();

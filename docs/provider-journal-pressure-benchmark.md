@@ -68,6 +68,12 @@ Release replay jumped from cursor 1 to 70,001. None of the three records at 2, 5
 
 The release's oversized search measured 36.894 ms at p95. An experimental partial index in that disposable database brought it to 0.040 ms. The candidate's indexed metadata lookup measured 0.0177 ms versus 4.594 ms with its metadata indexes disabled. Normal replay inspects only the next bounded page.
 
+### Repeat measurement
+
+The same harness and Node version ran again on `820c24b6`. It admitted 120,000 events at 243.72 writes per second with a write p95 of 10.36 ms. The two pauses occurred at the same points. Replay read 113,333 retained events in 7.057 seconds, verified all three watched records, accounted for 6,666 disposable skips, and durably acknowledged 120,000 with zero remaining lag. Replay page p95 was 14.63 ms. The contended write succeeded in 81.75 ms. The indexed metadata lookup took 0.0193 ms at p95. HTTP heartbeat p95 was 3.37 ms with no failures, timer drift p95 was 1.09 ms, and peak RSS reached 364.08 MiB.
+
+The two candidate runs bracketed the release's write rate. Both used more memory than the release and kept the HTTP heartbeat responsive. These runs do not establish a sustained write throughput improvement or a memory saving.
+
 ## Application recovery
 
 From `apps/server`, set `CAFE_CODE_RUN_PROVIDER_FLOOD_E2E=1` for the test process and run the following command with an isolated temporary directory.
@@ -77,6 +83,8 @@ node ../../node_modules/vitest/vitest.mjs run --config vitest.e2e.config.ts --ma
 ```
 
 At `72d3cd4a`, the fixture disconnected the authenticated event stream, interleaved 100,000 command deltas with lifecycle events from five conversations and a child agent, and delayed SQLite during reconnect. The reader fell 100,014 cursors behind with 49,838 retained rows. It bypassed 47,484 retained disposable output fragments while replaying protected events. The projected model recovered in 2.305 seconds. Peak sampled snapshot time was 201 ms and sampled RSS grew by 294 MiB. This fixture groups 100 writes per transaction, so its 3,739 output records per second cannot be compared with the single-write journal rate.
+
+A repeat on `5ac65157` again fell 100,014 cursors behind and recovered in 2.621 seconds. The fixture admitted 3,738 command fragments per second, retained 49,838 records and bypassed 47,484 disposable fragments during replay. The slowest sampled snapshot took 202 ms and RSS grew by 277 MiB.
 
 The test checks exact main, interrupted and child text, a single final projection per answer, the child detail view, still-running work, queued instructions, an approval and a user-input request. It rejects any outbound provider action. This is a synthetic service integration test. It uses neither production data nor an actual provider account.
 
