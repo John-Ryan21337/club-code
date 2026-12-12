@@ -4,7 +4,7 @@ import {
   PROVIDER_DAEMON_HEALTH_PATH,
   PROVIDER_DAEMON_RPC_PATH,
   ProviderDaemonAdapterCapabilities,
-  ProviderDaemonEventRecord,
+  type ProviderDaemonEventRecord,
   ProviderDaemonHealth,
   ProviderDaemonInstanceRoutingInfo,
   ProviderDaemonRpcEnvelope,
@@ -20,6 +20,7 @@ import {
 } from "@cafecode/shared/providerDaemonHttp";
 import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import { addProviderBackendBridgeDiagnostics } from "@cafecode/shared/providerPipelineDiagnostics";
+import { ASSISTANT_COMPLETION_MAX_BYTES } from "@cafecode/shared/providerRuntimeEventCompaction";
 import * as crypto from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -51,6 +52,11 @@ import {
   PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
   rewindProviderDaemonCursorForReplay,
 } from "./ProviderDaemonRuntimeCursor.ts";
+import {
+  makeProviderDaemonRecordReader,
+  PROVIDER_EVENT_FRAMING_QUERY,
+  PROVIDER_EVENT_FRAMING_VERSION,
+} from "./ProviderDaemonRecordFraming.ts";
 
 const decodeRpcEnvelopeJson = Schema.decodeUnknownSync(
   Schema.fromJsonString(ProviderDaemonRpcEnvelope),
@@ -58,9 +64,6 @@ const decodeRpcEnvelopeJson = Schema.decodeUnknownSync(
 const decodeHealthJson = Schema.decodeUnknownSync(Schema.fromJsonString(ProviderDaemonHealth));
 const decodeHealthCursorJson = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ eventCursor: ProviderDaemonHealth.fields.eventCursor })),
-);
-const decodeEventRecordJson = Schema.decodeUnknownSync(
-  Schema.fromJsonString(ProviderDaemonEventRecord),
 );
 const decodeAdapterCapabilities = Schema.decodeUnknownSync(ProviderDaemonAdapterCapabilities);
 const decodeInstanceRoutingInfo = Schema.decodeUnknownSync(ProviderDaemonInstanceRoutingInfo);
@@ -276,16 +279,24 @@ export async function readEventStream(
   daemonConfig: ProviderDaemonClientConfig,
   options: {
     readonly readAcceptedCursor: () => number;
-    readonly onRecord: (record: typeof ProviderDaemonEventRecord.Type) => Promise<void>;
+    readonly onRecord: (record: ProviderDaemonEventRecord) => Promise<void>;
     readonly signal: AbortSignal;
     readonly idleIntervalMs?: number;
   },
 ): Promise<void> {
   const url = providerDaemonUrl(daemonConfig, PROVIDER_DAEMON_EVENTS_PATH);
-  url.searchParams.set("after", String(Math.max(0, Math.trunc(options.readAcceptedCursor()))));
+  const afterCursor = Math.max(0, Math.trunc(options.readAcceptedCursor()));
+  const reader = makeProviderDaemonRecordReader(afterCursor);
+  url.searchParams.set("after", String(afterCursor));
+  url.searchParams.set(PROVIDER_EVENT_FRAMING_QUERY, PROVIDER_EVENT_FRAMING_VERSION);
   await streamProviderDaemonNdjson(daemonConfig, `${url.pathname}${url.search}`, {
     signal: options.signal,
-    onLine: async (line) => options.onRecord(decodeEventRecordJson(line)),
+    onLine: async (line, terminated) => {
+      const record = reader.read(line, terminated);
+      if (record === undefined) return false;
+      await options.onRecord(record);
+    },
+    onEnd: reader.finish,
     ...(options.idleIntervalMs === undefined
       ? {}
       : {
@@ -381,17 +392,13 @@ const makeRemoteProviderService = Effect.gen(function* () {
   }
   const remoteCursorProjector = remoteProviderCursorProjectorForConfig(config);
 
-  // Canonical events are bounded to 256 KiB before this bridge. Capping by the
-  // stricter of count and byte-derived capacity gives the daemon HTTP reader a
-  // real backpressure point without relying on average event size.
+  // Budget the maximum authoritative completion size for every queued slot so
+  // a burst of large finals cannot exceed the bridge's existing byte budget.
   const bridgeQueueCapacity = Math.max(
     1,
     Math.min(
       PROVIDER_PIPELINE_POLICY.bridgeQueueMaxRecords,
-      Math.floor(
-        PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes /
-          PROVIDER_PIPELINE_POLICY.canonicalEventMaxBytes,
-      ),
+      Math.floor(PROVIDER_PIPELINE_POLICY.bridgeQueueMaxBytes / ASSISTANT_COMPLETION_MAX_BYTES),
     ),
   );
   const bridge = yield* makeRemoteProviderEventBridge(bridgeQueueCapacity);

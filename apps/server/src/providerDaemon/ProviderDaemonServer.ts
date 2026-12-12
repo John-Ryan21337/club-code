@@ -10,7 +10,7 @@ import {
   PROVIDER_DAEMON_LEASES_PATH,
   PROVIDER_DAEMON_LIVENESS_PATH,
   PROVIDER_DAEMON_RPC_PATH,
-  ProviderDaemonEventRecord,
+  type ProviderDaemonEventRecord,
   ProviderDaemonLeaseRequest,
   type ProviderDaemonProcessDiagnostic,
   ProviderDaemonRpcRequest,
@@ -24,7 +24,7 @@ import {
   type ProviderRuntimeEvent as ProviderRuntimeEventValue,
   type ProviderRuntimeProcessMode,
 } from "@cafecode/contracts";
-import { PROVIDER_PIPELINE_POLICY, utf8ByteLength } from "@cafecode/shared/providerPipelinePolicy";
+import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import {
   addProviderDaemonStreamDiagnostics,
   setProviderDaemonStreamDiagnostics,
@@ -63,6 +63,12 @@ import {
   summarizeProviderDaemonError,
 } from "./ErrorDiagnostics.ts";
 import { ProviderRuntimeInventory } from "./ProviderRuntimeInventory.ts";
+import {
+  allowsProviderDaemonCompletionChunks,
+  encodeProviderDaemonRecord,
+  providerDaemonRecordLines,
+  type EncodedProviderDaemonRecord,
+} from "./ProviderDaemonRecordFraming.ts";
 
 const MAX_RPC_BODY_BYTES = 5 * 1024 * 1024;
 const PROVIDER_DAEMON_EVENT_JOURNAL_CAPACITY = 50_000;
@@ -75,7 +81,6 @@ const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_PERSIST_INTERVAL = 100;
 
 const decodeRpcRequest = Schema.decodeUnknownEffect(ProviderDaemonRpcRequest);
 const decodeLeaseRequest = Schema.decodeUnknownEffect(ProviderDaemonLeaseRequest);
-const encodeEventRecordJson = Schema.encodeSync(Schema.fromJsonString(ProviderDaemonEventRecord));
 
 class ProviderDaemonListenError extends Data.TaggedError("ProviderDaemonListenError")<{
   readonly cause: unknown;
@@ -884,6 +889,61 @@ function yieldProviderStreamTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+const REPLAY_WARNING_INTERVAL_MS = 30_000;
+const REPLAY_LAG_WARNING_CURSORS = 8_192;
+const replayWarningTimes = new WeakMap<
+  ProviderDaemonPersistentEventJournal,
+  { lagAt: number; retentionProbeAt: number }
+>();
+
+function reportReplayPosition(
+  journal: ProviderDaemonPersistentEventJournal & {
+    readonly retentionSnapshot?: Effect.Effect<{
+      readonly acknowledgedPrunedThrough: number;
+      readonly disposablePrunedThrough: number;
+    }>;
+  },
+  afterCursor: number,
+  replayBoundaryCursor: number,
+) {
+  return Effect.gen(function* () {
+    const now = performance.now();
+    let times = replayWarningTimes.get(journal);
+    if (!times) {
+      times = { lagAt: -Infinity, retentionProbeAt: -Infinity };
+      replayWarningTimes.set(journal, times);
+    }
+    // Cursors can interleave across journals. Their distance is a pressure
+    // signal, and says nothing about how many records are missing.
+    const cursorDistance = replayBoundaryCursor - afterCursor;
+    if (
+      cursorDistance >= REPLAY_LAG_WARNING_CURSORS &&
+      now - times.lagAt >= REPLAY_WARNING_INTERVAL_MS
+    ) {
+      times.lagAt = now;
+      yield* Effect.logWarning("provider daemon replay has a large cursor backlog", {
+        afterCursor,
+        replayBoundaryCursor,
+        cursorDistance,
+      });
+    }
+    if (journal.retentionSnapshot && now - times.retentionProbeAt >= REPLAY_WARNING_INTERVAL_MS) {
+      times.retentionProbeAt = now;
+      const retention = yield* journal.retentionSnapshot;
+      if (
+        afterCursor <
+        Math.max(retention.acknowledgedPrunedThrough, retention.disposablePrunedThrough)
+      ) {
+        yield* Effect.logWarning("provider daemon replay starts before journal retention", {
+          afterCursor,
+          acknowledgedPrunedThrough: retention.acknowledgedPrunedThrough,
+          disposablePrunedThrough: retention.disposablePrunedThrough,
+        });
+      }
+    }
+  });
+}
+
 export async function handleProviderDaemonEventStream(
   request: http.IncomingMessage,
   response: http.ServerResponse,
@@ -892,12 +952,10 @@ export async function handleProviderDaemonEventStream(
   runJournalEffect: <A>(effect: Effect.Effect<A>) => Promise<A>,
   onCleanup: () => void,
 ): Promise<void> {
-  type QueuedRecord = {
-    readonly record: ProviderDaemonEventRecord;
-    readonly line: string;
-    readonly bytes: number;
-  };
-  const liveQueue: QueuedRecord[] = [];
+  const allowChunks = allowsProviderDaemonCompletionChunks(
+    new URL(request.url ?? "/", "http://localhost"),
+  );
+  const liveQueue: EncodedProviderDaemonRecord[] = [];
   let liveQueueBytes = 0;
   let active = true;
   let cleaned = false;
@@ -935,17 +993,6 @@ export async function handleProviderDaemonEventStream(
     }
   };
 
-  const encodeRecord = (record: ProviderDaemonEventRecord): QueuedRecord => {
-    const line = `${encodeEventRecordJson(record)}\n`;
-    const bytes = utf8ByteLength(line);
-    if (bytes > PROVIDER_PIPELINE_POLICY.ndjsonMaxLineBytes) {
-      throw new RangeError(
-        `provider daemon event record exceeds ${PROVIDER_PIPELINE_POLICY.ndjsonMaxLineBytes} bytes`,
-      );
-    }
-    return { record, line, bytes };
-  };
-
   const enqueueLive = (record: ProviderDaemonEventRecord): void => {
     if (!active) return;
     // Once the durable high-water cursor is known, records at or below it are
@@ -965,7 +1012,7 @@ export async function handleProviderDaemonEventStream(
       return;
     }
     try {
-      const queued = encodeRecord(record);
+      const queued = encodeProviderDaemonRecord(record);
       // While the boundary snapshot is still being read, most of what arrives
       // here is replay responsibility that will be purged once the cursor is
       // known. Counting it toward the finite live limit turned a slow boundary
@@ -1003,8 +1050,17 @@ export async function handleProviderDaemonEventStream(
     }
   };
 
-  const writeQueued = async (queued: QueuedRecord): Promise<void> => {
-    await writeProviderDaemonStreamLine(response, queued.line);
+  const writeQueued = async (
+    queued: EncodedProviderDaemonRecord,
+    accountWork: (bytes: number) => Promise<void>,
+  ): Promise<number> => {
+    let bytes = 0;
+    for (const frame of providerDaemonRecordLines(queued, allowChunks)) {
+      await writeProviderDaemonStreamLine(response, frame.line);
+      bytes += frame.bytes;
+      await accountWork(frame.bytes);
+    }
+    return bytes;
   };
 
   const waitForLive = (): Promise<void> => {
@@ -1059,6 +1115,10 @@ export async function handleProviderDaemonEventStream(
       return;
     }
     replayBoundaryCursor = replaySubscription.replayBoundaryCursor;
+    const requestedCursor = Math.max(0, Math.trunc(afterCursor));
+    void runJournalEffect(reportReplayPosition(journal, requestedCursor, replayBoundaryCursor)).catch(
+      () => {},
+    );
 
     // Listener callbacks can race boundary capture and temporarily enter the
     // queue before `replayBoundaryCursor` is assigned. Remove only records that
@@ -1066,7 +1126,7 @@ export async function handleProviderDaemonEventStream(
     // record in original cursor order.
     if (liveQueue.length > 0) {
       const newerRecords = liveQueue.filter(
-        (queued) => queued.record.cursor > replaySubscription.replayBoundaryCursor,
+        (queued) => queued.cursor > replaySubscription.replayBoundaryCursor,
       );
       liveQueue.splice(0, liveQueue.length, ...newerRecords);
       liveQueueBytes = newerRecords.reduce((total, queued) => total + queued.bytes, 0);
@@ -1076,7 +1136,7 @@ export async function handleProviderDaemonEventStream(
       });
     }
 
-    let cursor = Math.max(0, Math.trunc(afterCursor));
+    let cursor = requestedCursor;
     let turnRecords = 0;
     let turnBytes = 0;
     let turnStartedAt = performance.now();
@@ -1116,11 +1176,10 @@ export async function handleProviderDaemonEventStream(
         for (const record of page) {
           if (!active) return cursor;
           if (record.cursor <= cursor) continue;
-          const queued = encodeRecord(record);
-          addProviderDaemonStreamDiagnostics({ replayRecordCount: 1, replayBytes: queued.bytes });
-          await writeQueued(queued);
+          const queued = encodeProviderDaemonRecord(record);
+          const bytes = await writeQueued(queued, accountWork);
+          addProviderDaemonStreamDiagnostics({ replayRecordCount: 1, replayBytes: bytes });
           cursor = record.cursor;
-          await accountWork(queued.bytes);
         }
       }
     };
@@ -1154,10 +1213,9 @@ export async function handleProviderDaemonEventStream(
           queuedLiveRecords: liveQueue.length,
           queuedLiveBytes: liveQueueBytes,
         });
-        if (queued.record.cursor <= cursor) continue;
-        await writeQueued(queued);
-        cursor = queued.record.cursor;
-        await accountWork(queued.bytes);
+        if (queued.cursor <= cursor) continue;
+        await writeQueued(queued, accountWork);
+        cursor = queued.cursor;
       }
       await waitForLive();
     }
