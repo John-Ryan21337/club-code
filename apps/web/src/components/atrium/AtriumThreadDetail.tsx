@@ -33,15 +33,19 @@ export function AtriumThreadDetail({
   const activityById = useStore(
     (state) => selectEnvironmentState(state, thread.environmentId).activityByThreadId[thread.id],
   );
-  const loadRecentWork = useCallback(async () => {
-    if (!turnId) return EMPTY_ACTIVITIES;
-    const scope = { threadId: thread.id, turnId };
-    const readPage = connection.client.orchestration.getThreadTurnActivityPage;
-    const first = await readPage({ ...scope, offset: 0, limit: 1 });
-    if (first.totalCount <= 1) return first.activities;
-    const offset = Math.max(0, first.totalCount - WORK_PAGE_SIZE);
-    return (await readPage({ ...scope, offset, limit: WORK_PAGE_SIZE })).activities;
-  }, [connection, thread.id, turnId]);
+  const loadRecentWork = useCallback(
+    async (signal: AbortSignal) => {
+      if (!turnId) return EMPTY_ACTIVITIES;
+      const scope = { threadId: thread.id, turnId };
+      const readPage = connection.client.orchestration.getThreadTurnActivityPage;
+      const first = await readPage({ ...scope, offset: 0, limit: 1 });
+      if (first.totalCount <= 1) return first.activities;
+      signal.throwIfAborted();
+      const offset = Math.max(0, first.totalCount - WORK_PAGE_SIZE);
+      return (await readPage({ ...scope, offset, limit: WORK_PAGE_SIZE })).activities;
+    },
+    [connection, thread.id, turnId],
+  );
   const recentWork = useAtriumResource(loadRecentWork, 15_000);
   const { workflow, currentWork, context } = useMemo(() => {
     const loaded = activityIds?.flatMap((id) => activityById?.[id] ?? []) ?? EMPTY_ACTIVITIES;
@@ -113,7 +117,7 @@ export function AtriumThreadDetail({
           </p>
         )}
       </div>
-      <div className="mt-4 border-t border-border/70 pt-3">
+      <section className="mt-4 border-t border-border/70 pt-3" aria-label="Recent work">
         <h4 className="text-sm font-medium">Recent work</h4>
         {currentWork.length > 0 ? (
           <ul className="mt-2 grid gap-1.5 text-xs text-muted-foreground">
@@ -138,7 +142,7 @@ export function AtriumThreadDetail({
                 : "No work reported for this turn."}
           </p>
         )}
-      </div>
+      </section>
     </section>
   );
 }

@@ -79,6 +79,6 @@ export function deriveAtriumWork(
         activity.kind.startsWith("plan."),
     )
     .slice(-8)
-    .reverse();
+    .toReversed();
   return { workflow, currentWork };
 }

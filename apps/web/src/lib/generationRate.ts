@@ -64,6 +64,7 @@ export function deriveGenerationRate(
 }
 
 export function formatTokensPerSecond(rate: GenerationRate): string {
+  if (rate.tokensPerSecond < 0.05) return `<${(0.1).toLocaleString()}`;
   return rate.tokensPerSecond.toLocaleString(undefined, {
     maximumFractionDigits: rate.tokensPerSecond < 10 ? 1 : 0,
   });

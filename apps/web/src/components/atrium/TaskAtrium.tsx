@@ -61,7 +61,7 @@ function AtriumBoard({
   const lastPage = Math.max(0, Math.ceil(threads.length / PAGE_SIZE) - 1);
   const page = Math.min(pageIndex, lastPage);
   const visibleThreads = threads.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-  const selected = visibleThreads.find((thread) => thread.id === threadId);
+  const selected = threads.find((thread) => thread.id === threadId);
   const running = threads.filter((thread) => {
     const status = atriumThreadStatus(thread);
     return status === "Running" || status === "Starting";
@@ -92,6 +92,7 @@ function AtriumBoard({
         <label className="col-span-2 flex min-w-0 flex-col justify-center gap-1.5 rounded-xl border border-border bg-card px-4 py-3 text-sm font-medium sm:col-span-1">
           Project
           <select
+            aria-label="Project"
             className={SELECT_CLASS}
             value={scopedProjectId ?? ""}
             onChange={(event) => {
@@ -240,6 +241,7 @@ export default function TaskAtrium({
           <label className="mt-2 flex min-w-0 flex-wrap items-center gap-2 pr-8 text-sm text-muted-foreground">
             Environment
             <select
+              aria-label="Environment"
               value={selectedId ?? ""}
               className={SELECT_CLASS}
               onChange={(event) =>

@@ -5331,18 +5331,28 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
         const dialog = page.getByRole("dialog", { name: "Task Atrium" });
         await expect.element(dialog).not.toBeInTheDocument();
         expect(wsRequests.some((body) => body._tag === WS_METHODS.usageStatsGet)).toBe(false);
-        await page.getByRole("button", { name: "Task Atrium" }).click();
+        const launcher = page.getByRole("button", { name: "Task Atrium" });
+        await expect.element(launcher).toBeVisible();
+        await launcher.click({ timeout: 5_000 });
         await expect.element(dialog.getByText("120 output tokens")).toBeVisible();
-        await dialog.getByLabelText("Project", { exact: true }).selectOptions(SECOND_PROJECT_ID);
+        await dialog
+          .getByRole("combobox", { name: "Project", exact: true })
+          .selectOptions(SECOND_PROJECT_ID);
         await expect
           .element(dialog.getByRole("button", { name: new RegExp(THREAD_TITLE) }))
           .not.toBeInTheDocument();
         await expect.element(dialog.getByText("Archived Docs Notes")).not.toBeInTheDocument();
-        await dialog.getByRole("button", { name: /Release checklist/ }).click();
+        await dialog.getByRole("button", { name: /Release checklist/ }).click({ timeout: 5_000 });
         await expect.element(dialog.getByText(/Child agent 1 · Running/)).toBeVisible();
-        await expect.element(dialog.getByText("Checking links")).toBeVisible();
+        await expect
+          .element(
+            dialog
+              .getByRole("region", { name: "Recent work" })
+              .getByText("Checking links", { exact: true }),
+          )
+          .toBeVisible();
         await page.screenshot({ path: "./__screenshots__/task-atrium.png" });
-        await dialog.getByRole("button", { name: "Open thread" }).click();
+        await dialog.getByRole("button", { name: "Open thread" }).click({ timeout: 5_000 });
         await waitForURL(
           mounted.router,
           (pathname) => pathname === `/${LOCAL_ENVIRONMENT_ID}/${threadId}`,

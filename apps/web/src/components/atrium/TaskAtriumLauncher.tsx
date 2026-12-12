@@ -56,7 +56,7 @@ export function TaskAtriumLauncher() {
         }}
       >
         <LayoutDashboardIcon className="size-3.5" />
-        <span>Task Atrium</span>
+        <span className="group-data-[collapsible=icon]:hidden">Task Atrium</span>
       </SidebarMenuButton>
     </SidebarMenuItem>
   );

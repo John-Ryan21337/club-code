@@ -2200,10 +2200,9 @@ export default function ChatView(props: ChatViewProps) {
   // Keep recovered and ordinary queued input available, but prevent the queue
   // watchdog from converting a user cancellation into a fresh provider turn.
   const manualStopBarrierByThreadKeyRef = useRef<Record<string, ManualStopBarrier>>({});
-  const [rateStoppedTurn, setRateStoppedTurn] = useState<{
-    threadKey: string;
-    turnId: TurnId;
-  } | null>(null);
+  const [rateStoppedTurns, setRateStoppedTurns] = useState<ReadonlyMap<string, TurnId>>(
+    () => new Map(),
+  );
   const desktopDebugEnabled = useDesktopDebugEnabled();
   const [desktopDebugRevision, setDesktopDebugRevision] = useState(0);
   const lastDesktopDebugSnapshotPublishedAtMsRef = useRef(0);
@@ -3105,13 +3104,13 @@ export default function ChatView(props: ChatViewProps) {
   const isComposerConnecting = isConnecting || isProviderConnecting;
   const threadActivities = activeThread?.activities ?? EMPTY_ACTIVITIES;
   const activeSession = activeThread?.session ?? null;
+  const rateStoppedTurnId = rateStoppedTurns.get(routeThreadKey);
   const generationRate = useMemo(
     () =>
-      rateStoppedTurn?.threadKey === routeThreadKey &&
-      rateStoppedTurn.turnId === activeLatestTurn?.turnId
+      rateStoppedTurnId === activeLatestTurn?.turnId
         ? null
         : deriveGenerationRate(threadActivities, activeSession, activeLatestTurn),
-    [activeLatestTurn, activeSession, rateStoppedTurn, routeThreadKey, threadActivities],
+    [activeLatestTurn, activeSession, rateStoppedTurnId, threadActivities],
   );
   const workLogEntries = useMemo(
     () =>
@@ -7516,7 +7515,9 @@ export default function ChatView(props: ChatViewProps) {
     const api = readEnvironmentApi(environmentId);
     if (!api || !activeThread) return;
     const turnId = activeThread.session?.activeTurnId ?? undefined;
-    if (turnId) setRateStoppedTurn({ threadKey: routeThreadKey, turnId });
+    if (turnId) {
+      setRateStoppedTurns((current) => new Map(current).set(routeThreadKey, turnId));
+    }
     updateManualStopBarrier(activeThread.environmentId, activeThread.id, {
       environmentId: activeThread.environmentId,
       threadId: activeThread.id,
