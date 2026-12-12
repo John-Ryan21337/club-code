@@ -1153,6 +1153,13 @@ it.each(["original", "successor", "mismatch"] as const)(
           case "thread/start":
             respond(${JSON.stringify(makeThreadOpenResponse("late-stop-native-thread"))});
             break;
+          case "turn/steer":
+            if (request.params.expectedTurnId !== turn.id) {
+              respond({ turnId: "turn-successor" });
+            } else {
+              write({ id: request.id, error: { code: -32602, message: "expected active turn id turn-original but found turn-successor" } });
+            }
+            break;
           case "turn/interrupt":
             if (request.params.turnId !== turn.id || stopRequestId !== undefined) throw new Error("wrong interrupt target");
             stopRequestId = request.id;
@@ -1217,6 +1224,15 @@ it.each(["original", "successor", "mismatch"] as const)(
         });
         const result = yield* Fiber.join(interrupt);
         assert.equal(result._tag, mode === "mismatch" ? "Failure" : "Success");
+        if (mode === "mismatch") {
+          const steer = yield* runtime
+            .steerTurn({
+              expectedTurnId: TurnId.make("turn-original"),
+              input: "Only for the original",
+            })
+            .pipe(Effect.result);
+          assert.equal(steer._tag, "Failure");
+        }
         if (result._tag === "Success") assert.equal(result.success?.(), mode === "original");
         assert.equal((yield* runtime.getGoal)?.status, mode === "original" ? "paused" : "active");
         yield* runtime.close;

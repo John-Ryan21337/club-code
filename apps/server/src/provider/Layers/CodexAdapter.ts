@@ -219,6 +219,7 @@ interface CodexAdapterSessionContext {
   readonly runtime: CodexSessionRuntimeShape;
   readonly eventFiber: Fiber.Fiber<void, never>;
   readonly transportPolicyApplied: boolean;
+  pendingStart?: Deferred.Deferred<TurnId | undefined>;
   pendingInterrupt?: {
     readonly turnId: TurnId | undefined;
     readonly deadline: number;
@@ -3343,7 +3344,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     };
   });
 
-  const sendTurn: CodexAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
+  const submitTurn = Effect.fn("CodexAdapter.submitTurn")(function* (
+    input: Parameters<CodexAdapterShape["sendTurn"]>[0],
+    session: CodexAdapterSessionContext,
+  ) {
     yield* prepareRuntimeHomeForRequest(input.threadId, "turn/start");
 
     const codexAttachments = yield* Effect.forEach(
@@ -3352,7 +3356,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       { concurrency: 1 },
     );
 
-    const session = yield* requireSession(input.threadId);
     const requestedTier = codexRequestedServiceTier(input.modelSelection, boundInstanceId);
     const nativeCatalog = shouldReadPaidCatalog(requestedTier)
       ? yield* loadNativeModelCatalog
@@ -3378,7 +3381,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             resolveCodexSubagentThreadLimit(input.modelSelection),
           )
         : input.input;
-    if (session.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
+    // Only a thread-wide Stop can cancel this start before submission.
+    // A targeted Stop must wait for proof that this is the requested turn.
+    if (session.pendingInterrupt && session.pendingInterrupt.turnId === undefined) {
+      return yield* stopConfirmationPending();
+    }
     if (session.stopped || sessions.get(input.threadId) !== session) {
       return yield* new ProviderAdapterSessionClosedError({
         provider: PROVIDER,
@@ -3398,6 +3405,32 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       })
       .pipe(Effect.mapError((cause) => mapCodexRuntimeError(input.threadId, "turn/start", cause)));
   });
+
+  // A ready session can have a start on the wire before either the native
+  // receipt or turn/started provides an ID. Bind Stop to that exact receipt.
+  const sendTurn: CodexAdapterShape["sendTurn"] = (input) =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const session = yield* requireSession(input.threadId);
+        if (session.pendingInterrupt) return yield* stopConfirmationPending();
+        if (session.pendingStart) {
+          return yield* new ProviderAdapterRequestError({
+            provider: PROVIDER,
+            method: "turn/start",
+            detail: "A turn is already starting.",
+          });
+        }
+        const start = Deferred.makeUnsafe<TurnId | undefined>();
+        session.pendingStart = start;
+        return { session, start };
+      }),
+      ({ session }) => submitTurn(input, session),
+      ({ session, start }, exit) =>
+        Effect.gen(function* () {
+          delete session.pendingStart;
+          yield* Deferred.succeed(start, Exit.isSuccess(exit) ? exit.value.turnId : undefined);
+        }),
+    );
 
   const steerTurn: CodexAdapterShape["steerTurn"] = Effect.fn("steerTurn")(function* (input) {
     yield* prepareRuntimeHomeForRequest(input.threadId, "turn/steer");
@@ -3439,15 +3472,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
   const runInterrupt = Effect.fn("CodexAdapter.runInterrupt")(function* (
     session: CodexAdapterSessionContext,
-    turnId: TurnId | undefined,
+    target: TurnId | undefined,
+    start: Deferred.Deferred<TurnId | undefined> | undefined,
   ) {
+    const turnId = start ? yield* Deferred.await(start) : target;
+    if (turnId === undefined || (target !== undefined && turnId !== target)) {
+      return yield* stopConfirmationPending();
+    }
     const { threadId } = session;
     const ownsSession = () => !session.stopped && sessions.get(threadId) === session;
     if (!ownsSession()) return yield* stopConfirmationPending();
     const canRetire = yield* session.runtime
       .interruptTurn(turnId, ownsSession)
       .pipe(Effect.mapError((cause) => mapCodexRuntimeError(threadId, "turn/interrupt", cause)));
-    if (canRetire === undefined) return;
+    if (canRetire === undefined) return yield* stopConfirmationPending();
     // Codex app-server can remain superficially healthy after an interrupt:
     // it may still ACK a later `turn/start` while never delivering the
     // provider-side item stream for that new turn. Upstream Codex persists
@@ -3471,7 +3509,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const interruptTurn: CodexAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
     function* (threadId, turnId) {
       const session = yield* requireSession(threadId);
-      const target = turnId ?? (yield* session.runtime.getSession).activeTurnId;
+      const start = session.pendingStart;
+      const target =
+        turnId ?? (start ? undefined : (yield* session.runtime.getSession).activeTurnId);
       const flight = yield* Effect.uninterruptible(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
@@ -3488,7 +3528,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           session.pendingInterrupt = flight;
           // The caller may time out while Codex's receipt still waits behind
           // stdout pressure. Keep the original goal pause and cleanup alive.
-          yield* runInterrupt(session, target).pipe(
+          yield* runInterrupt(session, target, start).pipe(
             Effect.onExit((exit) =>
               Effect.sync(() => {
                 delete session.pendingInterrupt;

@@ -3581,6 +3581,46 @@ scopedLifecycleLayer("CodexAdapterLive scoped lifecycle", (it) => {
   );
 
   it.effect.each([false, true])(
+    "binds Stop during a pending turn/start to its acknowledgment (stale target=%s)",
+    (staleTarget) =>
+      Effect.gen(function* () {
+        const adapter = yield* CodexAdapter;
+        const threadId = asThreadId("thread-interrupt-starting");
+        yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+        const original = scopedLifecycleRuntimeFactory.lastRuntime;
+        assert.ok(original);
+        const started = Promise.withResolvers<void>();
+        const ack = Promise.withResolvers<ProviderTurnStartResult>();
+        original.sendTurnImpl.mockImplementationOnce(() => {
+          started.resolve();
+          return ack.promise;
+        });
+        const sending = yield* adapter
+          .sendTurn({ threadId, input: "Original" })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => started.promise);
+        const stopping = yield* adapter
+          .interruptTurn(threadId, staleTarget ? asTurnId("prior") : undefined)
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        assert.equal(original.interruptTurnImpl.mock.calls.length, 0);
+        assert.equal(stopping.pollUnsafe(), undefined);
+        const turnId = asTurnId("accepted");
+        ack.resolve({ threadId, turnId });
+        yield* Fiber.join(sending);
+        const result = yield* Fiber.join(stopping);
+        assert.equal(Exit.isSuccess(result), !staleTarget);
+        assert.equal(original.sendTurnImpl.mock.calls.length, 1);
+        assert.equal(
+          original.interruptTurnImpl.mock.calls[0]?.[0],
+          staleTarget ? undefined : turnId,
+        );
+        assert.equal(original.closeImpl.mock.calls.length, staleTarget ? 0 : 1);
+        if (staleTarget) yield* adapter.stopSession(threadId);
+      }),
+  );
+
+  it.effect.each([false, true])(
     "processes the late Codex receipt only for the owning session (replacement=%s)",
     (replaceSession) =>
       Effect.gen(function* () {

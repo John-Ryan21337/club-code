@@ -2392,8 +2392,7 @@ export function readCodexExpectedActiveTurnMismatchActualTurnId(
 
   // Upstream Codex app-server currently formats `turn/steer` mismatches with
   // backticks and `turn/interrupt` mismatches without them. Treat both as the
-  // same active-turn reconciliation signal so Cafe can retry against the
-  // app-server-reported turn instead of surfacing a recoverable stale projection.
+  // same diagnostic signal. A reported ID does not authorize a new target.
   const unquoted = /^expected active turn id \S+ but found (\S+)$/.exec(message);
   const actualTurnId = unquoted?.[1]?.trim();
   return actualTurnId && actualTurnId.length > 0 ? TurnId.make(actualTurnId) : undefined;
@@ -2401,10 +2400,6 @@ export function readCodexExpectedActiveTurnMismatchActualTurnId(
 
 export const readCodexSteerExpectedTurnMismatchActualTurnId =
   readCodexExpectedActiveTurnMismatchActualTurnId;
-
-function isCodexSteerExpectedTurnMismatch(error: unknown): boolean {
-  return readCodexExpectedActiveTurnMismatchActualTurnId(error) !== undefined;
-}
 
 function isCodexNoActiveTurnToSteerError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -5262,6 +5257,19 @@ export const makeCodexSessionRuntime = (
       return session;
     });
 
+    // A delayed error can itself be stale. Leave active-turn ownership to
+    // native lifecycle events and never retry an action against a different ID.
+    const logTurnMismatch =
+      (method: "turn/interrupt" | "turn/steer", requestedTurnId: TurnId) => (error: unknown) =>
+        readCodexExpectedActiveTurnMismatchActualTurnId(error) === undefined
+          ? Effect.void
+          : Effect.logWarning("codex.activeTurnMismatch", {
+              threadId: options.threadId,
+              providerInstanceId: options.providerInstanceId ?? PROVIDER,
+              method,
+              requestedTurnId,
+            });
+
     const readProviderThreadId = Effect.gen(function* () {
       const providerThreadId = currentProviderThreadId(yield* Ref.get(sessionRef));
       if (!providerThreadId) {
@@ -5523,41 +5531,7 @@ export const makeCodexSessionRuntime = (
                 return yield* error;
               }),
             ),
-            Effect.catchIf(isCodexSteerExpectedTurnMismatch, (error) =>
-              Effect.gen(function* () {
-                const actualTurnId = readCodexSteerExpectedTurnMismatchActualTurnId(error);
-                if (actualTurnId === undefined || actualTurnId === input.expectedTurnId) {
-                  return yield* error;
-                }
-
-                const observedAt = yield* nowIso;
-                const diagnostics = {
-                  providerThreadId,
-                  requestedExpectedTurnId: input.expectedTurnId,
-                  actualTurnId,
-                  observedAt,
-                  promptByteLength: Buffer.byteLength(input.input ?? "", "utf8"),
-                  attachmentCount: input.attachments?.length ?? 0,
-                  semantics:
-                    "Codex app-server reported that Cafe's cached active turn id was stale. Upstream Codex TUI retries turn/steer once with the server-reported active turn id; Cafe mirrors that behavior before surfacing a failure.",
-                };
-                yield* Effect.logWarning("codex.turnSteer.retryAfterActiveTurnMismatch", {
-                  threadId: options.threadId,
-                  providerInstanceId: options.providerInstanceId ?? PROVIDER,
-                  ...diagnostics,
-                });
-                yield* emitEvent({
-                  kind: "notification",
-                  threadId: options.threadId,
-                  method: "codex.turnSteer/retryAfterActiveTurnMismatch",
-                  turnId: actualTurnId,
-                  message:
-                    "Codex app-server reported a newer active turn; Club Code retried turn/steer with that turn id.",
-                  payload: diagnostics,
-                });
-                return yield* requestSteer(actualTurnId);
-              }),
-            ),
+            Effect.tapError(logTurnMismatch("turn/steer", input.expectedTurnId)),
           );
           const steerAcknowledgedAt = yield* nowIso;
           const steerAcknowledgedAtMs = yield* Clock.currentTimeMillis;
@@ -5659,6 +5633,7 @@ export const makeCodexSessionRuntime = (
               turnId: effectiveTurnId,
             })
             .pipe(
+              Effect.tapError(logTurnMismatch("turn/interrupt", effectiveTurnId)),
               Effect.catchIf(isCodexNoActiveTurnToInterruptError, () =>
                 Effect.gen(function* () {
                   const observedAt = yield* nowIso;
