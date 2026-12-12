@@ -128,6 +128,7 @@ function isLegacyTurnCompletedEvent(
 
 function createProviderServiceHarness(
   observeRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<void>,
+  observeSessionInventoryRead?: Effect.Effect<void>,
 ) {
   const runtimeEventPubSub = Effect.runSync(PubSub.unbounded<ProviderRuntimeEvent>());
   const runtimeSessions: ProviderSession[] = [];
@@ -149,7 +150,10 @@ function createProviderServiceHarness(
     restartProviderRuntime: () => unsupported(),
     listSessions: () => readSessions,
     listSessionsInventory: () =>
-      readSessions.pipe(Effect.map((sessions) => ({ available: true, sessions }))),
+      readSessions.pipe(
+        Effect.tap(() => observeSessionInventoryRead ?? Effect.void),
+        Effect.map((sessions) => ({ available: true, sessions })),
+      ),
     getCapabilities: () =>
       Effect.succeed({ sessionModelSwitch: "in-session", liveSteer: "unsupported" }),
     getInstanceInfo: (instanceId) => {
@@ -279,6 +283,7 @@ describe("ProviderRuntimeIngestion", () => {
     serverSettings?: Partial<ServerSettings>;
     persistence?: typeof SqlitePersistenceMemory;
     observeRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<void>;
+    observeSessionInventoryRead?: Effect.Effect<void>;
     wrapThreadShellRead?: (read: ThreadShellRead) => ThreadShellRead;
     /**
      * Fail specific orchestration commands so a test can prove that derived,
@@ -288,7 +293,10 @@ describe("ProviderRuntimeIngestion", () => {
   }) {
     const workspaceRoot = makeTempDir("t3-provider-project-");
     fs.mkdirSync(path.join(workspaceRoot, ".git"));
-    const provider = createProviderServiceHarness(options?.observeRuntimeEvent);
+    const provider = createProviderServiceHarness(
+      options?.observeRuntimeEvent,
+      options?.observeSessionInventoryRead,
+    );
     const persistence = options?.persistence ?? SqlitePersistenceMemory;
     const baseOrchestrationLayer = OrchestrationEngineLive.pipe(
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
@@ -1378,6 +1386,222 @@ describe("ProviderRuntimeIngestion", () => {
     );
     expect(thread.session?.status).toBe("interrupted");
     expect(thread.session?.activeTurnId).toBeNull();
+  });
+
+  it.each(["ready", "closed"] as const)(
+    "checks a bare provider exit against a %s live session after a completed turn",
+    async (liveStatus) => {
+      const harness = await createHarness();
+      const threadId = asThreadId("thread-1");
+      const turnId = asTurnId("turn-before-bare-exit");
+      const provider = ProviderDriverKind.make("codex");
+      const createdAt = "2026-01-01T00:00:01.000Z";
+      const exitAt = "2026-01-01T00:00:03.000Z";
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("evt-start-before-bare-exit"),
+        provider,
+        threadId,
+        turnId,
+        createdAt,
+      });
+      harness.emit({
+        type: "turn.completed",
+        eventId: asEventId("evt-complete-before-bare-exit"),
+        provider,
+        threadId,
+        turnId,
+        createdAt: "2026-01-01T00:00:02.000Z",
+        payload: { state: "completed" },
+      });
+      await waitForThread(
+        harness.readModel,
+        (thread) => thread.latestTurn?.state === "completed" && thread.session?.status === "ready",
+      );
+      harness.setProviderSession({
+        provider,
+        threadId,
+        status: liveStatus,
+        runtimeMode: "approval-required",
+        createdAt: liveStatus === "ready" ? "2026-01-01T00:00:04.000Z" : createdAt,
+        updatedAt: exitAt,
+      });
+      harness.emit({
+        type: "session.exited",
+        eventId: asEventId("evt-bare-exit-after-completion"),
+        provider,
+        threadId,
+        createdAt: exitAt,
+        payload: {},
+      });
+      await vi.waitFor(() => expect(harness.countSessionInventoryReads()).toBe(1));
+      await harness.drain();
+      const [thread] = (await harness.readModel()).threads;
+      expect(thread?.session?.status).toBe(liveStatus === "ready" ? "ready" : "stopped");
+      expect(thread?.latestTurn).toMatchObject({ turnId, state: "completed" });
+    },
+  );
+
+  it("discards a bare exit when the projected session changes during inventory lookup", async () => {
+    const inventoryStarted = Effect.runSync(Deferred.make<void>());
+    const inventoryRelease = Effect.runSync(Deferred.make<void>());
+    const harness = await createHarness({
+      observeSessionInventoryRead: Deferred.succeed(inventoryStarted, undefined).pipe(
+        Effect.andThen(Deferred.await(inventoryRelease)),
+      ),
+    });
+    const threadId = asThreadId("thread-1");
+    const provider = ProviderDriverKind.make("codex");
+    const exitingTurnId = asTurnId("turn-being-replaced-during-inventory");
+    const successorTurnId = asTurnId("turn-replacing-exit-during-inventory");
+    const createdAt = "2026-01-01T00:00:01.000Z";
+    const exitAt = "2026-01-01T00:00:02.000Z";
+    const successorAt = "2026-01-01T00:00:03.000Z";
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-start-before-delayed-exit-inventory"),
+      provider,
+      threadId,
+      turnId: exitingTurnId,
+      createdAt,
+    });
+    await waitForThread(
+      harness.readModel,
+      (thread) => thread.session?.activeTurnId === exitingTurnId,
+    );
+    harness.setProviderSession({
+      provider,
+      threadId,
+      status: "closed",
+      runtimeMode: "approval-required",
+      createdAt,
+      updatedAt: exitAt,
+    });
+    harness.emit({
+      type: "session.exited",
+      eventId: asEventId("evt-exit-during-inventory"),
+      provider,
+      threadId,
+      createdAt: exitAt,
+      payload: {},
+    });
+    await Effect.runPromise(Deferred.await(inventoryStarted));
+    try {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-replace-exiting-session-during-inventory"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: provider,
+            activeTurnId: successorTurnId,
+            runtimeMode: "approval-required",
+            lastError: null,
+            updatedAt: successorAt,
+          },
+          createdAt: successorAt,
+        }),
+      );
+    } finally {
+      await Effect.runPromise(Deferred.succeed(inventoryRelease, undefined));
+    }
+    await harness.drain();
+    const [thread] = (await harness.readModel()).threads;
+    expect(thread?.session).toMatchObject({ status: "running", activeTurnId: successorTurnId });
+  });
+
+  it.each(["aborted", "interrupted", "cancelled"] as const)(
+    "keeps a successor turn running through idle after an older %s turn",
+    async (state) => {
+      const harness = await createHarness();
+      const threadId = asThreadId("thread-1");
+      const provider = ProviderDriverKind.make("codex");
+      const turnId = asTurnId("turn-after-superseded-abort");
+      const idleAt = "2026-01-01T00:00:03.000Z";
+      harness.emit({
+        type: "turn.started",
+        eventId: asEventId("evt-start-before-superseded-abort"),
+        provider,
+        threadId,
+        turnId,
+        createdAt: "2026-01-01T00:00:01.000Z",
+      });
+      await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === turnId);
+      const earlier = {
+        eventId: asEventId("evt-superseded-abort"),
+        provider,
+        threadId,
+        turnId: asTurnId("turn-superseded-abort"),
+        createdAt: "2026-01-01T00:00:02.000Z",
+      };
+      harness.emit(
+        state === "aborted"
+          ? { ...earlier, type: "turn.aborted", payload: { reason: "Earlier turn aborted" } }
+          : { ...earlier, type: "turn.completed", payload: { state } },
+      );
+      harness.emit({
+        type: "thread.state.changed",
+        eventId: asEventId("evt-idle-after-superseded-abort"),
+        provider,
+        threadId,
+        turnId,
+        createdAt: idleAt,
+        payload: { state: "idle" },
+      });
+      const thread = await waitForThread(
+        harness.readModel,
+        (thread) => thread.session?.updatedAt === idleAt,
+      );
+      expect(thread.session).toMatchObject({ status: "running", activeTurnId: turnId });
+    },
+  );
+
+  it("ignores foreign completion of the current turn and accepts a legacy owner completion", async () => {
+    const harness = await createHarness();
+    const provider = ProviderDriverKind.make("codex");
+    const providerInstanceId = ProviderInstanceId.make("owning-codex-instance");
+    const threadId = asThreadId("thread-1");
+    const turnId = asTurnId("turn-with-instance-owner");
+    const eventScope = { provider, threadId, turnId };
+    harness.emit({
+      ...eventScope,
+      providerInstanceId,
+      type: "turn.started",
+      eventId: asEventId("evt-owned-turn-started"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    await waitForThread(harness.readModel, (thread) => thread.session?.activeTurnId === turnId);
+    harness.emit({
+      ...eventScope,
+      providerInstanceId: ProviderInstanceId.make("foreign-codex-instance"),
+      type: "turn.completed",
+      eventId: asEventId("evt-foreign-instance-completion"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { state: "interrupted" },
+    });
+    const idleAt = "2026-01-01T00:00:03.000Z";
+    harness.emit({
+      ...eventScope,
+      providerInstanceId,
+      type: "thread.state.changed",
+      eventId: asEventId("evt-idle-after-foreign-instance-completion"),
+      createdAt: idleAt,
+      payload: { state: "idle" },
+    });
+    const current = await waitForThread(harness.readModel, (t) => t.session?.updatedAt === idleAt);
+    expect(current.session).toMatchObject({ status: "running", activeTurnId: turnId });
+
+    harness.emit({
+      ...eventScope,
+      type: "turn.completed",
+      eventId: asEventId("evt-legacy-owner-completion"),
+      createdAt: "2026-01-01T00:00:04.000Z",
+      payload: { state: "completed" },
+    });
+    const settled = await waitForThread(harness.readModel, (t) => t.session?.status === "ready");
+    expect(settled.session?.providerInstanceId).toBe(providerInstanceId);
   });
 
   it("applies provider session.state.changed transitions directly", async () => {

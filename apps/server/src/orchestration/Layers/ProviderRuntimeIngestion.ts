@@ -2341,16 +2341,26 @@ const make = Effect.gen(function* () {
       const now = event.createdAt;
       const eventTurnId = toTurnId(event.turnId);
       const activeTurnId = thread.session?.activeTurnId ?? null;
+      const currentTurnId = activeTurnId ?? thread.latestTurn?.turnId;
+      const supersededTurn =
+        eventTurnId !== undefined && currentTurnId != null && !sameId(eventTurnId, currentTurnId);
 
-      if (event.type === "session.exited" || event.type === "turn.aborted") {
-        const session = thread.session;
+      const session = thread.session;
+      if (
+        session &&
+        (event.type === "session.exited" ||
+          event.type === "turn.aborted" ||
+          event.type === "turn.completed")
+      ) {
         const defaultId = defaultInstanceIdForDriver(event.provider);
-        if (
-          session &&
-          (session.providerName !== event.provider ||
-            (event.providerInstanceId ?? defaultId) !== (session.providerInstanceId ?? defaultId))
-        )
+        const expectedInstanceId = session.providerInstanceId ?? defaultId;
+        const eventInstanceId =
+          event.providerInstanceId ??
+          (event.type === "turn.completed" ? expectedInstanceId : defaultId);
+        if (session.providerName !== event.provider || eventInstanceId !== expectedInstanceId)
           return;
+      }
+      if (event.type === "session.exited" || event.type === "turn.aborted") {
         if (
           event.type === "session.exited" &&
           activeTurnId &&
@@ -2358,9 +2368,9 @@ const make = Effect.gen(function* () {
           eventTurnId !== activeTurnId
         )
           return;
-        if (activeTurnId && !eventTurnId) {
-          // An unscoped exit can arrive from the previous process after a new
-          // one has taken ownership. Never finalize on an unavailable inventory.
+        if (!eventTurnId || (event.type === "session.exited" && activeTurnId === null)) {
+          // A bare exit can arrive from a retired process after its successor
+          // becomes ready. Only an absent or terminal live session corroborates it.
           const inventory = yield* providerService.listSessionsInventory();
           if (
             !inventory.available ||
@@ -2369,8 +2379,28 @@ const make = Effect.gen(function* () {
                 live.threadId === thread.id &&
                 (live.activeTurnId != null ||
                   live.status === "running" ||
-                  live.status === "connecting"),
+                  live.status === "connecting" ||
+                  (live.status === "ready" &&
+                    (event.type === "session.exited" ||
+                      Date.parse(live.createdAt) > Date.parse(now)))),
             )
+          ) {
+            replayGap = true;
+            return;
+          }
+
+          // Inventory does not freeze projection writes from the command reactor.
+          const currentThread = yield* resolveThreadShell(thread.id);
+          const currentSession = currentThread?.session;
+          if (
+            !currentThread ||
+            currentSession?.updatedAt !== session?.updatedAt ||
+            currentSession?.providerName !== session?.providerName ||
+            currentSession?.providerInstanceId !== session?.providerInstanceId ||
+            currentSession?.status !== session?.status ||
+            currentSession?.activeTurnId !== session?.activeTurnId ||
+            currentThread.latestTurn?.turnId !== thread.latestTurn?.turnId ||
+            currentThread.latestTurn?.state !== thread.latestTurn?.state
           ) {
             replayGap = true;
             return;
@@ -2423,10 +2453,12 @@ const make = Effect.gen(function* () {
 
       const completedTurnState =
         event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
+      const interruptedCompletion =
+        completedTurnState === "interrupted" || completedTurnState === "cancelled";
       if (
-        event.type === "turn.aborted" ||
-        completedTurnState === "interrupted" ||
-        completedTurnState === "cancelled"
+        !supersededTurn &&
+        (event.type === "turn.aborted" ||
+          (interruptedCompletion && (eventTurnId !== undefined || activeTurnId === null)))
       ) {
         interruptedGoalThreadIds.add(thread.id);
       }
@@ -2468,6 +2500,9 @@ const make = Effect.gen(function* () {
         : false;
 
       const shouldApplyThreadLifecycle = (() => {
+        if (supersededTurn && (event.type === "turn.aborted" || interruptedCompletion)) {
+          return false;
+        }
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
           return true;
         }
@@ -2491,12 +2526,6 @@ const make = Effect.gen(function* () {
             // ACKs are not provider lifecycle truth.
             return !conflictsWithActiveTurn || providerRuntimeOwnsConflictingTurn;
           case "turn.aborted":
-            if (conflictsWithActiveTurn) {
-              return false;
-            }
-            if (activeTurnId !== null && eventTurnId !== undefined) {
-              return sameId(activeTurnId, eventTurnId);
-            }
             return true;
           case "turn.completed":
             if (conflictsWithActiveTurn || missingTurnForActiveTurn) {
@@ -2720,6 +2749,9 @@ const make = Effect.gen(function* () {
             );
           }
 
+          const providerInstanceId =
+            event.providerInstanceId ??
+            (event.type === "turn.completed" ? thread.session?.providerInstanceId : undefined);
           const sessionSetCommand = {
             type: "thread.session.set",
             commandId: providerCommandId(event, "thread-session-set"),
@@ -2728,9 +2760,7 @@ const make = Effect.gen(function* () {
               threadId: thread.id,
               status,
               providerName: event.provider,
-              ...(event.providerInstanceId !== undefined
-                ? { providerInstanceId: event.providerInstanceId }
-                : {}),
+              ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
               runtimeMode: thread.session?.runtimeMode ?? "full-access",
               activeTurnId: nextActiveTurnId,
               lastError,
