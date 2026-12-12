@@ -8,10 +8,10 @@ import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
 } from "@cafecode/shared/model";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
-import * as Semaphore from "effect/Semaphore";
 
 export type CodexServiceTier = "default" | "priority" | "ultrafast";
 export type CodexModelCatalog = Pick<ServerProvider, "models" | "modelCatalogSource">;

@@ -447,6 +447,7 @@ export const ProviderRegistryLive = Layer.effect(
       ),
     );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(cachedProviders);
+    const providerMutationSemaphore = yield* Semaphore.make(1);
     const maintenanceActionStatesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstanceId, { readonly update?: ServerProviderUpdateState | undefined }>
     >(new Map());
@@ -502,7 +503,7 @@ export const ProviderRegistryLive = Layer.effect(
       };
     });
 
-    const upsertProviders = Effect.fn("upsertProviders")(function* (
+    const upsertProvidersBase = Effect.fn("upsertProviders")(function* (
       nextProviders: ReadonlyArray<ServerProvider>,
       options?: {
         readonly publish?: boolean;
@@ -558,6 +559,10 @@ export const ProviderRegistryLive = Layer.effect(
 
       return providers;
     });
+    // Keep each cache write and publication ordered with its snapshot merge.
+    // A delayed write from an older observation must not replace a newer one.
+    const upsertProviders = (...args: Parameters<typeof upsertProvidersBase>) =>
+      providerMutationSemaphore.withPermits(1)(upsertProvidersBase(...args));
 
     const syncProvider = Effect.fn("syncProvider")(function* (
       provider: ServerProvider,
@@ -568,7 +573,7 @@ export const ProviderRegistryLive = Layer.effect(
       return yield* upsertProviders([provider], options);
     });
 
-    const updateProviderAccountRateLimits = Effect.fn("updateProviderAccountRateLimits")(
+    const updateProviderAccountRateLimitsBase = Effect.fn("updateProviderAccountRateLimits")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly limitId?: string;
@@ -608,8 +613,11 @@ export const ProviderRegistryLive = Layer.effect(
         }
       },
     );
+    const updateProviderAccountRateLimits = (
+      input: Parameters<typeof updateProviderAccountRateLimitsBase>[0],
+    ) => providerMutationSemaphore.withPermits(1)(updateProviderAccountRateLimitsBase(input));
 
-    const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
+    const setProviderMaintenanceActionStateBase = Effect.fn("setProviderMaintenanceActionState")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly action: "update";
@@ -642,11 +650,14 @@ export const ProviderRegistryLive = Layer.effect(
         }
 
         const nextProvider = yield* applyProviderUpdateState(matchingProvider);
-        return yield* upsertProviders([nextProvider], {
+        return yield* upsertProvidersBase([nextProvider], {
           persist: false,
         });
       },
     );
+    const setProviderMaintenanceActionState = (
+      input: Parameters<typeof setProviderMaintenanceActionStateBase>[0],
+    ) => providerMutationSemaphore.withPermits(1)(setProviderMaintenanceActionStateBase(input));
 
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (
       providerSource: ProviderSnapshotSource,
@@ -865,20 +876,24 @@ export const ProviderRegistryLive = Layer.effect(
 
         // Drop aggregator state for instances that have disappeared —
         // otherwise the UI would keep rendering ghosts.
-        const [previousProviders, providers] = yield* Ref.modify(
-          providersRef,
-          (previousProviders) => {
-            const providers = orderProviderSnapshots(
-              previousProviders.filter((provider) =>
-                knownInstanceIds.has(snapshotInstanceKey(provider)),
-              ),
+        yield* providerMutationSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            const [previousProviders, providers] = yield* Ref.modify(
+              providersRef,
+              (previousProviders) => {
+                const providers = orderProviderSnapshots(
+                  previousProviders.filter((provider) =>
+                    knownInstanceIds.has(snapshotInstanceKey(provider)),
+                  ),
+                );
+                return [[previousProviders, providers] as const, providers];
+              },
             );
-            return [[previousProviders, providers] as const, providers];
-          },
+            if (haveProvidersChanged(previousProviders, providers)) {
+              yield* PubSub.publish(changesPubSub, providers);
+            }
+          }),
         );
-        if (haveProvidersChanged(previousProviders, providers)) {
-          yield* PubSub.publish(changesPubSub, providers);
-        }
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
           for (const instanceId of previous.keys()) {
