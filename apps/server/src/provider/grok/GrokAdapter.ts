@@ -171,10 +171,14 @@ export const makeGrokAdapter = (config: AdapterConfig) =>
           );
         if (Queue.sizeUnsafe(queue) >= MAX_QUEUED_EVENTS)
           return yield* waitForQueue("startSession");
-        if (slots.has(input.threadId) || starting.has(input.threadId)) {
+        const previous = slots.get(input.threadId);
+        if (
+          starting.has(input.threadId) ||
+          (previous && (previous.preparing || previous.turn || previous.session.cwd === input.cwd))
+        ) {
           return yield* validation("startSession", "This thread already has a Grok API session.");
         }
-        if (slots.size + starting.size >= MAX_SESSIONS) {
+        if (!previous && slots.size + starting.size >= MAX_SESSIONS) {
           return yield* validation("startSession", "Close a Grok API chat before opening another.");
         }
         const reservation = {};
@@ -183,12 +187,22 @@ export const makeGrokAdapter = (config: AdapterConfig) =>
           const key = yield* resolveKey("startSession");
           if (disposed || starting.get(input.threadId) !== reservation)
             return yield* sessionMissing(input.threadId);
+          const keyFingerprint = fingerprint(key);
+          if (previous && previous.keyFingerprint !== keyFingerprint) {
+            release(input.threadId);
+            return yield* validation(
+              "startSession",
+              "The xAI API key changed. Start a new Grok API chat.",
+            );
+          }
+          if (previous) previous.history.length = 0;
           const now = nowIso();
           const session: ProviderSession = {
             threadId: input.threadId,
             provider,
             providerInstanceId: config.instanceId,
             model: config.model,
+            ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
             runtimeMode: input.runtimeMode,
             status: "ready",
             createdAt: now,
@@ -196,7 +210,7 @@ export const makeGrokAdapter = (config: AdapterConfig) =>
           };
           slots.set(input.threadId, {
             session,
-            keyFingerprint: fingerprint(key),
+            keyFingerprint,
             history: [],
             preparing: false,
           });
@@ -216,7 +230,7 @@ export const makeGrokAdapter = (config: AdapterConfig) =>
         const { threadId } = input;
         const slot = slots.get(threadId);
         if (!slot || disposed) return yield* sessionMissing(threadId);
-        if (slot.preparing || slot.turn)
+        if (starting.has(threadId) || slot.preparing || slot.turn)
           return yield* validation("sendTurn", "Wait for the active Grok API turn to finish.");
         if (Queue.sizeUnsafe(queue) >= MAX_QUEUED_EVENTS) return yield* waitForQueue("sendTurn");
         if (

@@ -1,10 +1,14 @@
+import { join } from "node:path";
+
 import {
+  ModelSelection,
   ProviderInstanceId,
   ThreadId,
   TurnId,
   type ProviderRuntimeEvent,
 } from "@cafecode/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { describe, expect, it, vi } from "vitest";
 
@@ -15,11 +19,14 @@ const instanceId = ProviderInstanceId.make("paid-grok-fixture");
 const threadId = ThreadId.make("grok-text-thread");
 const secondThread = ThreadId.make("grok-text-other-thread");
 const key = "xai-synthetic-not-a-credential";
+const cwd = join(process.cwd(), "grok-project-fixture");
+const changedCwd = join(process.cwd(), "grok-other-project-fixture");
 const start = {
   threadId,
   providerInstanceId: instanceId,
   runtimeMode: "approval-required",
 } as const;
+const modelSelection = Schema.decodeUnknownSync(ModelSelection)({ provider: instanceId, model });
 
 function frame(sequence_number: number, type: string, fields: Record<string, unknown>): string {
   return `event: ${type}\r\ndata: ${JSON.stringify({ sequence_number, type, ...fields })}\r\n\r\n`;
@@ -122,18 +129,29 @@ describe("Grok API text adapter", () => {
           );
           const resolveKey = vi.fn(async () => key);
           const { adapter, events } = yield* fixture(fetch, { resolveKey });
-          const session = yield* adapter.startSession(start);
+          const session = yield* adapter.startSession({ ...start, cwd, modelSelection });
+          const sessionMetadata = { threadId, cwd, model, providerInstanceId: instanceId };
+          expect(session).toMatchObject(sessionMetadata);
           expect(session.resumeCursor).toBeUndefined();
           expect(fetch).not.toHaveBeenCalled();
-          const first = yield* adapter.sendTurn({ threadId, input: "first" });
+          const first = yield* adapter.sendTurn({ threadId, modelSelection, input: "first" });
           expect((yield* awaitTerminal(events, first.turnId))?.payload).toMatchObject({
             state: "completed",
           });
           expect(
             events.filter((ev) => ev.type === "content.delta").map((ev) => ev.payload.delta),
           ).toEqual(["Hello ", "世界"]);
-          const second = yield* adapter.sendTurn({ threadId, input: "second" });
-          yield* awaitTerminal(events, second.turnId);
+          expect(yield* adapter.listSessions()).toMatchObject([sessionMetadata]);
+          const second = yield* adapter.sendTurn({ threadId, modelSelection, input: "second" });
+          expect((yield* awaitTerminal(events, second.turnId))?.payload).toMatchObject({
+            state: "completed",
+          });
+          expect(yield* adapter.listSessions()).toMatchObject([sessionMetadata]);
+          expect(
+            events.filter(
+              (event) => event.type === "session.started" && event.threadId === threadId,
+            ),
+          ).toHaveLength(1);
           yield* adapter.startSession({ ...start, threadId: secondThread });
           const isolated = yield* adapter.sendTurn({ threadId: secondThread, input: "other" });
           yield* awaitTerminal(events, isolated.turnId);
@@ -164,7 +182,43 @@ describe("Grok API text adapter", () => {
           expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body)).input).toEqual([
             { role: "user", content: "other" },
           ]);
+          expect(String(fetch.mock.calls[0]?.[1]?.body)).not.toContain(JSON.stringify(cwd));
           expect(JSON.stringify(events)).not.toContain(key);
+        }),
+      ),
+    ));
+
+  it("starts a fresh text history when the reactor changes an idle session's cwd", () =>
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fetch = vi
+            .fn<typeof globalThis.fetch>()
+            .mockImplementation(async () => stream(created + complete("reply")));
+          const { adapter, events } = yield* fixture(fetch);
+          yield* adapter.startSession({ ...start, cwd });
+          const before = yield* adapter.sendTurn({ threadId, input: "old project message" });
+          expect((yield* awaitTerminal(events, before.turnId))?.payload).toMatchObject({
+            state: "completed",
+          });
+
+          expect(yield* Effect.flip(adapter.startSession({ ...start, cwd }))).toMatchObject({
+            issue: expect.stringContaining("already has a Grok API session"),
+          });
+          expect(yield* adapter.startSession({ ...start, cwd: changedCwd })).toMatchObject({
+            cwd: changedCwd,
+            providerInstanceId: instanceId,
+          });
+          const after = yield* adapter.sendTurn({ threadId, input: "new project message" });
+          expect((yield* awaitTerminal(events, after.turnId))?.payload).toMatchObject({
+            state: "completed",
+          });
+          expect(yield* adapter.listSessions()).toMatchObject([{ threadId, cwd: changedCwd }]);
+          expect(fetch).toHaveBeenCalledTimes(2);
+          expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body)).input).toEqual([
+            { role: "user", content: "new project message" },
+          ]);
+          expect(String(fetch.mock.calls[1]?.[1]?.body)).not.toContain(JSON.stringify(changedCwd));
         }),
       ),
     ));
@@ -291,6 +345,9 @@ describe("Grok API text adapter", () => {
           const { adapter, events } = yield* fixture(fetch);
           yield* adapter.startSession(start);
           const active = yield* adapter.sendTurn({ threadId, input: "cancel test" });
+          expect(
+            yield* Effect.flip(adapter.startSession({ ...start, cwd: changedCwd })),
+          ).toMatchObject({ issue: expect.stringContaining("already has a Grok API session") });
           yield* adapter.interruptTurn(threadId, TurnId.make("stale-turn"));
           yield* adapter.interruptTurn(threadId);
           expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
