@@ -1018,6 +1018,7 @@ export const ThreadTurnStartCommand = Schema.Struct({
   bootstrap: Schema.optional(ThreadTurnStartBootstrap),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   dispatchSource: Schema.optional(TurnDispatchSource),
+  automaticRecovery: Schema.optional(Schema.Literal(true)),
   createdAt: IsoDateTime,
 });
 
@@ -1213,6 +1214,7 @@ const ThreadSessionSetCommand = Schema.Struct({
   threadId: ThreadId,
   session: OrchestrationSession,
   terminalTurnRecovery: Schema.optional(TerminalTurnRecoveryReason),
+  expectedPendingMessageId: Schema.optional(MessageId),
   createdAt: IsoDateTime,
 });
 
@@ -1608,6 +1610,8 @@ export const ThreadTurnStartRequestedPayload = Schema.Struct({
   ),
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   dispatchSource: Schema.optional(TurnDispatchSource),
+  // Set by the decider when a command requests a new manual send.
+  manualSend: Schema.optional(Schema.Literal(true)),
   manualFollowUpId: Schema.optional(ManualFollowUpId),
   manualFollowUpActivationCommandId: Schema.optional(CommandId),
   createdAt: IsoDateTime,

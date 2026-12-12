@@ -99,6 +99,7 @@ export const ProviderSendTurnInput = Schema.Struct({
   ),
   modelSelection: Schema.optional(ModelSelection),
   interactionMode: Schema.optional(ProviderInteractionMode),
+  paidApiManualSendInstanceId: Schema.optional(ProviderInstanceId),
 });
 export type ProviderSendTurnInput = typeof ProviderSendTurnInput.Type;
 

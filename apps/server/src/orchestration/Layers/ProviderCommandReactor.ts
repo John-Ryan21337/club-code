@@ -12,6 +12,7 @@ import {
   type OrchestrationProjectShell,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ProviderDriverKind,
+  type ProviderInstanceId,
   type ProjectId,
   type OrchestrationSession,
   type OrchestrationThread,
@@ -749,12 +750,16 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly session: OrchestrationSession;
     readonly createdAt: string;
+    readonly expectedPendingMessageId?: MessageId;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       session: input.session,
+      ...(input.expectedPendingMessageId !== undefined
+        ? { expectedPendingMessageId: input.expectedPendingMessageId }
+        : {}),
       createdAt: input.createdAt,
     });
 
@@ -798,6 +803,13 @@ const make = Effect.gen(function* () {
       Effect.map((instance) => instance.driverKind),
       Effect.option,
     );
+
+  const paidApiManualSendRequired = () =>
+    new ProviderAdapterRequestError({
+      provider: GROK_API_DRIVER_KIND,
+      method: "thread.turn.start",
+      detail: PAID_API_MANUAL_SEND_DETAIL,
+    });
 
   // A backend that restarts while the daemon is briefly busy (journal replay,
   // a large resume) must not lose its one chance to repair stale projections.
@@ -1215,6 +1227,7 @@ const make = Effect.gen(function* () {
               runtimeMode: thread.runtimeMode,
               interactionMode: thread.interactionMode,
               dispatchSource: "user",
+              automaticRecovery: true,
               createdAt: recoveredAt,
             });
             recoveredCount += 1;
@@ -1286,6 +1299,7 @@ const make = Effect.gen(function* () {
       readonly activeSession?: ProviderSession | undefined;
       readonly activeSessionResolved?: boolean;
       readonly interactionMode?: ProviderInteractionMode;
+      readonly paidApiSend?: { readonly manualInstanceId: ProviderInstanceId | undefined };
     },
   ) {
     const thread = options?.thread ?? (yield* resolveThread(threadId));
@@ -1347,6 +1361,13 @@ const make = Effect.gen(function* () {
       ),
     );
     const desiredDriverKind = desiredInfo.driverKind;
+    if (
+      desiredDriverKind === GROK_API_DRIVER_KIND &&
+      options?.paidApiSend !== undefined &&
+      options.paidApiSend.manualInstanceId !== desiredInstanceId
+    ) {
+      return yield* paidApiManualSendRequired();
+    }
     if (!isProviderDriverKind(desiredDriverKind)) {
       return yield* new ProviderAdapterRequestError({
         provider: providerErrorLabel(String(desiredDriverKind)),
@@ -1743,7 +1764,7 @@ const make = Effect.gen(function* () {
     readonly thread?: OrchestrationThread;
     readonly project?: OrchestrationProjectShell;
     readonly providerSessionResolution?: ProviderSessionResolution;
-    readonly automatic?: boolean;
+    readonly paidApiManualSendInstanceId?: ProviderInstanceId;
   }) {
     const thread = input.thread ?? (yield* resolveThread(input.threadId));
     if (!thread) {
@@ -1756,6 +1777,17 @@ const make = Effect.gen(function* () {
     const activeSession = providerSessionResolution.session;
     const requestedModelSelection =
       input.modelSelection ?? threadModelSelections.get(input.threadId) ?? thread.modelSelection;
+    const requestedInstanceId = requestedModelSelection.instanceId;
+    if (
+      input.paidApiManualSendInstanceId !== requestedInstanceId &&
+      (Option.contains(yield* resolveConfiguredDriver(requestedInstanceId), GROK_API_DRIVER_KIND) ||
+        (activeSession?.provider === GROK_API_DRIVER_KIND &&
+          activeSession.providerInstanceId === requestedInstanceId) ||
+        (thread.session?.providerName === GROK_API_DRIVER_KIND &&
+          thread.session.providerInstanceId === requestedInstanceId))
+    ) {
+      return yield* paidApiManualSendRequired();
+    }
     const projectedSessionMatchesRequestedBinding =
       activeSession === undefined &&
       thread.session !== null &&
@@ -1827,16 +1859,17 @@ const make = Effect.gen(function* () {
           ...(input.project !== undefined ? { project: input.project } : {}),
           activeSession,
           activeSessionResolved: true,
+          paidApiSend: { manualInstanceId: input.paidApiManualSendInstanceId },
           ...(input.interactionMode !== undefined
             ? { interactionMode: input.interactionMode }
             : {}),
         });
-    if (input.automatic && ensuredSession.provider === GROK_API_DRIVER_KIND) {
-      return yield* new ProviderAdapterRequestError({
-        provider: GROK_API_DRIVER_KIND,
-        method: "thread.turn.start",
-        detail: PAID_API_MANUAL_SEND_DETAIL,
-      });
+    if (
+      ensuredSession.provider === GROK_API_DRIVER_KIND &&
+      (input.paidApiManualSendInstanceId !== requestedInstanceId ||
+        input.paidApiManualSendInstanceId !== ensuredSession.providerInstanceId)
+    ) {
+      return yield* paidApiManualSendRequired();
     }
     if (input.modelSelection !== undefined) {
       threadModelSelections.set(input.threadId, input.modelSelection);
@@ -1884,20 +1917,26 @@ const make = Effect.gen(function* () {
         : (yield* providerService.getCapabilities(ensuredSession.providerInstanceId))
             .sessionModelSwitch;
     const modelForTurn =
-      sessionModelSwitch === "unsupported" && input.modelSelection === undefined
-        ? ensuredSession.model !== undefined
-          ? {
-              ...requestedModelSelection,
-              model: ensuredSession.model,
-            }
-          : requestedModelSelection
-        : input.modelSelection;
+      ensuredSession.provider === GROK_API_DRIVER_KIND
+        ? requestedModelSelection
+        : sessionModelSwitch === "unsupported" && input.modelSelection === undefined
+          ? ensuredSession.model !== undefined
+            ? {
+                ...requestedModelSelection,
+                model: ensuredSession.model,
+              }
+            : requestedModelSelection
+          : input.modelSelection;
 
     return {
       threadId: input.threadId,
       ...(providerInput ? { input: providerInput } : {}),
       ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
       ...(modelForTurn !== undefined ? { modelSelection: modelForTurn } : {}),
+      ...(ensuredSession.provider === GROK_API_DRIVER_KIND &&
+      input.paidApiManualSendInstanceId !== undefined
+        ? { paidApiManualSendInstanceId: input.paidApiManualSendInstanceId }
+        : {}),
       ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
     };
   });
@@ -2121,6 +2160,7 @@ const make = Effect.gen(function* () {
             modelSelection: thread.modelSelection,
             runtimeMode: thread.runtimeMode,
             interactionMode: thread.interactionMode,
+            automaticRecovery: true,
             createdAt: recoveredAt,
           });
           recoveredCount += 1;
@@ -2354,19 +2394,39 @@ const make = Effect.gen(function* () {
     // selection as a provider switch and stopped the running turn.
     const desiredModelSelection =
       event.payload.modelSelection ?? threadModelSelections.get(thread.id) ?? thread.modelSelection;
-    const automatic =
-      event.payload.dispatchSource === "auto-nudge" ||
-      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) === true ||
-      event.commandId?.startsWith(STALE_STEER_RECOVERY_COMMAND_PREFIX) === true;
-    const automaticTarget = automatic
-      ? yield* resolveConfiguredDriver(desiredModelSelection.instanceId)
-      : Option.none();
+    const paidApiManualSendInstanceId =
+      event.payload.manualSend === true &&
+      event.payload.dispatchSource !== "auto-nudge" &&
+      event.commandId?.startsWith(RESTART_RECOVERY_COMMAND_PREFIX) !== true &&
+      event.commandId?.startsWith(STALE_STEER_RECOVERY_COMMAND_PREFIX) !== true
+        ? event.payload.modelSelection?.instanceId
+        : undefined;
+    const desiredInstanceId = desiredModelSelection.instanceId;
     if (
-      automatic &&
-      (Option.contains(automaticTarget, GROK_API_DRIVER_KIND) ||
+      paidApiManualSendInstanceId !== desiredInstanceId &&
+      (Option.contains(yield* resolveConfiguredDriver(desiredInstanceId), GROK_API_DRIVER_KIND) ||
         (runtimeActiveSession?.provider === GROK_API_DRIVER_KIND &&
-          runtimeActiveSession.providerInstanceId === desiredModelSelection.instanceId))
+          runtimeActiveSession.providerInstanceId === desiredInstanceId))
     ) {
+      const pendingSession = (yield* resolveThread(event.payload.threadId))?.session;
+      if (
+        providerSessionResolution.inventoryAvailable &&
+        runtimeActiveSession?.status !== "running" &&
+        runtimeActiveSession?.status !== "connecting" &&
+        pendingSession?.status === "starting" &&
+        pendingSession.activeTurnId === null
+      ) {
+        yield* setThreadSession({
+          threadId: event.payload.threadId,
+          expectedPendingMessageId: event.payload.messageId,
+          session: {
+            ...pendingSession,
+            status: "ready",
+            lastError: PAID_API_MANUAL_SEND_DETAIL,
+          },
+          createdAt: event.payload.createdAt,
+        }).pipe(Effect.catchTag("OrchestrationCommandInvariantError", () => Effect.void));
+      }
       yield* appendProviderFailureActivity({
         threadId: event.payload.threadId,
         kind: "provider.turn.start.failed",
@@ -2720,7 +2780,7 @@ const make = Effect.gen(function* () {
       thread,
       ...(project !== undefined ? { project } : {}),
       providerSessionResolution,
-      automatic,
+      ...(paidApiManualSendInstanceId !== undefined ? { paidApiManualSendInstanceId } : {}),
     }).pipe(
       Effect.map(Option.some),
       Effect.catchCause((cause) => handleTurnStartFailure(cause).pipe(Effect.as(Option.none()))),

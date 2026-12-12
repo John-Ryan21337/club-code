@@ -1502,9 +1502,37 @@ describe("ProviderCommandReactor", () => {
     });
     expect(harness.startSession).not.toHaveBeenCalled();
     expect(harness.sendTurn).not.toHaveBeenCalled();
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.session).toMatchObject({ status: "ready", activeTurnId: null });
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("paid-manual-after-rejected-nudge"),
+        threadId,
+        message: {
+          messageId: asMessageId("paid-manual-after-rejected-nudge"),
+          role: "user",
+          text: "Send manually",
+          attachments: [],
+        },
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId,
+        input: "Send manually",
+        paidApiManualSendInstanceId: instanceId,
+      }),
+    );
   });
 
-  it.each(["restart-recovery", "startup-post-terminal-stale-steer"])(
+  it.each(["restart-recovery", "startup-post-terminal-stale-steer", "manual without selection"])(
     "blocks an admitted %s command before opening a Grok session",
     async (source) => {
       const instanceId = ProviderInstanceId.make("paid_workspace");
@@ -1517,7 +1545,11 @@ describe("ProviderCommandReactor", () => {
       await Effect.runPromise(
         harness.engine.dispatch({
           type: "thread.turn.start",
-          commandId: CommandId.make(`server:${source}:thread-1:stale-turn`),
+          commandId: CommandId.make(
+            source === "manual without selection"
+              ? "manual-without-explicit-model"
+              : `server:${source}:thread-1:stale-turn`,
+          ),
           threadId,
           message: {
             messageId: asMessageId("paid-recovery-message"),
@@ -1527,7 +1559,7 @@ describe("ProviderCommandReactor", () => {
           },
           runtimeMode: "approval-required",
           interactionMode: "default",
-          modelSelection,
+          ...(source === "manual without selection" ? {} : { modelSelection }),
           createdAt: "2026-01-01T00:00:01.000Z",
         }),
       );
@@ -4546,6 +4578,98 @@ describe("ProviderCommandReactor", () => {
       );
     });
   });
+
+  it.each(["running", "ready", "disappeared"] as const)(
+    "keeps a steer for a %s Codex session from starting a selected Grok turn",
+    async (status) => {
+      const instanceId = ProviderInstanceId.make("paid_workspace");
+      const harness = await createHarness({
+        providerByInstance: { [instanceId]: GROK_API_DRIVER_KIND },
+        threadModelSelection: { instanceId, model: "grok-fixture" },
+        liveSteer: "supported",
+      });
+      const threadId = ThreadId.make("thread-1");
+      const createdAt = "2026-01-01T00:00:01.000Z";
+      harness.steerTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterRequestError({
+            provider: "provider-daemon",
+            method: "steerTurn",
+            detail:
+              "Provider adapter request failed (codex) for turn/steer: no active turn to steer",
+          }),
+        ),
+      );
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("codex-session-before-paid-steer"),
+          threadId,
+          session: {
+            threadId,
+            status: status === "ready" ? "ready" : "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: status === "ready" ? null : asTurnId("stale-codex-turn"),
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+      if (status === "disappeared") {
+        const getThreadDetail = harness.snapshotQuery.getThreadDetailById;
+        vi.spyOn(harness.snapshotQuery, "getThreadDetailById").mockImplementationOnce((id) =>
+          getThreadDetail(id).pipe(
+            Effect.map(
+              Option.map((thread) => ({
+                ...thread,
+                session: thread.session && {
+                  ...thread.session,
+                  status: "ready" as const,
+                  activeTurnId: null,
+                },
+              })),
+            ),
+          ),
+        );
+      }
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.turn.steer",
+          commandId: CommandId.make("steer-codex-after-paid-selection"),
+          threadId,
+          message: {
+            messageId: asMessageId("stale-codex-steer"),
+            role: "user",
+            text: "Continue the Codex turn",
+            attachments: [],
+          },
+          createdAt,
+        }),
+      );
+      await waitFor(async () => {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        return (
+          thread?.activities.some((activity) => activity.kind === "provider.turn.start.failed") ===
+          true
+        );
+      });
+      expect(harness.steerTurn).toHaveBeenCalledTimes(status === "running" ? 1 : 0);
+      expect(harness.startSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).not.toHaveBeenCalled();
+      if (status === "disappeared") {
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        expect(thread?.activities).toContainEqual(
+          expect.objectContaining({
+            summary: "Steer submitted as next turn",
+            payload: expect.objectContaining({ recovery: "turn-start-after-no-local-active-turn" }),
+          }),
+        );
+      }
+    },
+  );
 
   it("treats stale steer commands on inactive sessions as the next turn", async () => {
     const harness = await createHarness({ liveSteer: "supported" });

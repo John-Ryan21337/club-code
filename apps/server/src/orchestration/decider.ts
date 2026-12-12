@@ -1423,6 +1423,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 interactionMode: head.dispatch.interactionMode,
                 ...(sourceProposedPlan !== undefined ? { sourceProposedPlan } : {}),
                 dispatchSource: "user",
+                manualSend: true,
                 manualFollowUpId: head.id,
                 manualFollowUpActivationCommandId: command.commandId,
                 createdAt: command.createdAt,
@@ -1677,6 +1678,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.dispatchSource !== undefined
             ? { dispatchSource: command.dispatchSource }
             : {}),
+          ...(command.automaticRecovery === true ? {} : { manualSend: true as const }),
           createdAt: command.createdAt,
         },
       };
@@ -2005,11 +2007,23 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.session.set": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      if (
+        command.expectedPendingMessageId !== undefined &&
+        (thread.session?.status !== "starting" ||
+          thread.session.activeTurnId !== null ||
+          thread.messages.findLast((message) => message.role === "user")?.id !==
+            command.expectedPendingMessageId)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The pending turn start has changed.",
+        });
+      }
       return {
         ...withEventBase({
           aggregateKind: "thread",

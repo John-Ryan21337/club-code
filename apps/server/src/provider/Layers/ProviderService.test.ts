@@ -17,6 +17,7 @@ import type {
 import {
   ApprovalRequestId,
   EventId,
+  GROK_API_DRIVER_KIND,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionStartInput,
@@ -690,6 +691,68 @@ it.effect(
       assert.equal(session.providerInstanceId, instanceId);
       assert.equal(codex.startSession.mock.calls.length, 1);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("requires exact manual send authority for the bound Grok adapter", () =>
+  Effect.gen(function* () {
+    const instanceId = ProviderInstanceId.make("paid_workspace");
+    const otherInstanceId = ProviderInstanceId.make("another_paid_workspace");
+    const modelSelection = { instanceId, model: "grok-fixture" };
+    const grok = makeFakeCodexAdapter(GROK_API_DRIVER_KIND);
+    const base = makeAdapterRegistryMock({ [GROK_API_DRIVER_KIND]: grok.adapter });
+    const registry: ProviderAdapterRegistryShape = {
+      ...base,
+      getByInstance: () => Effect.succeed(grok.adapter),
+      listInstances: () => Effect.succeed([instanceId]),
+      getInstanceInfo: () =>
+        Effect.succeed({
+          instanceId,
+          driverKind: GROK_API_DRIVER_KIND,
+          displayName: undefined,
+          enabled: true,
+          continuationIdentity: {
+            driverKind: GROK_API_DRIVER_KIND,
+            continuationKey: "fixture",
+          },
+        }),
+    };
+    const directoryLayer = ProviderSessionDirectoryLive.pipe(
+      Layer.provide(ProviderSessionRuntimeRepositoryLive),
+      Layer.provide(SqlitePersistenceMemory),
+    );
+    const providerLayer = makeProviderServiceLive().pipe(
+      Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+      Layer.provide(directoryLayer),
+      Layer.provide(defaultServerSettingsLayer),
+      Layer.provide(Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers)),
+    );
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-paid-workspace");
+      yield* provider.startSession(threadId, {
+        provider: GROK_API_DRIVER_KIND,
+        providerInstanceId: instanceId,
+        threadId,
+        runtimeMode: "approval-required",
+        modelSelection,
+      });
+      const input = { threadId, input: "Only send with exact authority", modelSelection };
+      const unauthorized = yield* provider.sendTurn(input).pipe(Effect.flip);
+      assert.instanceOf(unauthorized, ProviderAdapterRequestError);
+      const mismatched = yield* provider
+        .sendTurn({
+          ...input,
+          paidApiManualSendInstanceId: otherInstanceId,
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(mismatched, ProviderAdapterRequestError);
+      assert.equal(grok.sendTurn.mock.calls.length, 0);
+
+      yield* provider.sendTurn({ ...input, paidApiManualSendInstanceId: instanceId });
+      assert.equal(grok.sendTurn.mock.calls.length, 1);
+      assert.include(grok.sendTurn.mock.calls[0]?.[0]?.input, input.input);
+    }).pipe(Effect.provide(providerLayer));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("ProviderServiceLive rejects new sessions for disabled custom instances", () =>

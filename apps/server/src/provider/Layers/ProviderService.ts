@@ -13,6 +13,7 @@ import {
   CodexExperimentalInput,
   CodexThreadAttachmentsInput,
   EventId,
+  GROK_API_DRIVER_KIND,
   ModelSelection,
   NonNegativeInt,
   ThreadId,
@@ -63,6 +64,7 @@ import {
 } from "../../observability/Metrics.ts";
 import {
   ProviderAdapterProcessError,
+  ProviderAdapterRequestError,
   type ProviderAdapterError,
   ProviderValidationError,
 } from "../Errors.ts";
@@ -1105,8 +1107,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       payload: rawInput,
     });
 
+    const { paidApiManualSendInstanceId, ...turn } = parsed;
     const input = {
-      ...parsed,
+      ...turn,
       attachments: parsed.attachments ?? [],
     };
     if (!input.input && input.attachments.length === 0) {
@@ -1132,6 +1135,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       });
       metricProvider = routed.adapter.provider;
       metricModel = input.modelSelection?.model;
+      if (
+        routed.adapter.provider === GROK_API_DRIVER_KIND &&
+        (paidApiManualSendInstanceId !== routed.instanceId ||
+          input.modelSelection?.instanceId !== routed.instanceId)
+      ) {
+        return yield* new ProviderAdapterRequestError({
+          provider: GROK_API_DRIVER_KIND,
+          method: "sendTurn",
+          detail: "Send a message manually to use the paid xAI API.",
+        });
+      }
       yield* Effect.annotateCurrentSpan({
         "provider.kind": routed.adapter.provider,
         ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
