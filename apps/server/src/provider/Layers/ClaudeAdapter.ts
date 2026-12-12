@@ -395,6 +395,12 @@ interface ToolInFlight {
 
 type RuntimeFork = <A, E>(effect: Effect.Effect<A, E, never>) => Fiber.Fiber<A, E>;
 
+interface ClaudePendingInterrupt {
+  readonly turnState: ClaudeTurnState | undefined;
+  readonly deadline: number;
+  readonly result: Deferred.Deferred<void, ProviderAdapterError>;
+}
+
 interface ClaudeSessionContext {
   session: ProviderSession;
   readonly startupInput: ProviderSessionStartInput;
@@ -428,6 +434,7 @@ interface ClaudeSessionContext {
   readonly capabilities: Set<string>;
   readonly fastModeRequested: boolean;
   turnState: ClaudeTurnState | undefined;
+  pendingInterrupt?: ClaudePendingInterrupt;
   deferredTurnResult: ClaudeDeferredTurnResult | undefined;
   /**
    * A context-recovery `/compact` whose turn was already settled from its
@@ -6228,8 +6235,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
+  const stopConfirmationPending = () =>
+    new ProviderAdapterRequestError({
+      provider: PROVIDER,
+      method: "turn/interrupt",
+      detail: "Stop confirmation pending",
+    });
+
   const startTurn = Effect.fn("sendTurn")(function* (input: ProviderSendTurnInput) {
     let context = yield* requireSession(input.threadId);
+    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
@@ -6451,31 +6466,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       );
     });
 
-  const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
-    function* (threadId, turnId) {
-      const pending = pendingTurnStarts.get(threadId);
-      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
-      if (
-        turnId !== undefined &&
-        turnId !== activeTurnId &&
-        (activeTurnId !== undefined || pending !== undefined)
-      ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "turn/interrupt",
-          detail: "Claude no longer owns the requested turn.",
-        });
-      }
-      if (pending !== undefined) {
-        pending.stopped = true;
-        if (
-          activeTurnId === undefined ||
-          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
-        ) {
-          return;
-        }
-      }
-      const context = yield* requireSession(threadId);
+  const runInterrupt: (
+    context: ClaudeSessionContext,
+    interrupt: ClaudePendingInterrupt,
+  ) => Effect.Effect<void, ProviderAdapterError> = Effect.fn("runInterrupt")(
+    function* (context, interrupt) {
+      const threadId = context.session.threadId;
+      const isCurrentQuery = () => !context.stopped && sessions.get(threadId) === context;
+      const ownsTurn = () => isCurrentQuery() && context.turnState === interrupt.turnState;
+      if (!ownsTurn()) return yield* stopConfirmationPending();
+      const submittedUuids = new Set(context.promptLifecycleByUuid.keys());
 
       // An explicit Stop always ends context-window recovery. Mark it cancelled
       // before awaiting the interrupt so a compact result racing this call can
@@ -6484,7 +6484,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // Claude has nothing running to report a result for, so Cafe settles the
       // canonical turn as interrupted itself below. A command that already
       // started reports its own interrupted result instead.
-      const recoveryTurnState = context.turnState;
+      const recoveryTurnState = interrupt.turnState;
       const recovery = recoveryTurnState?.contextRecovery;
       const pendingRecoveryUuid =
         recovery === undefined || recovery.cancelled
@@ -6501,9 +6501,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           if (
             pendingRecoveryUuid === undefined ||
             !confirmedCancelledUuids.has(pendingRecoveryUuid) ||
-            context.turnState === undefined ||
-            context.turnState !== recoveryTurnState ||
-            context.turnState.contextRecovery !== recovery
+            !ownsTurn() ||
+            recoveryTurnState?.contextRecovery !== recovery
           ) {
             return;
           }
@@ -6512,7 +6511,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             providerInstanceId: boundInstanceId,
             stage: recovery?.stage ?? "unknown",
           });
+          if (!ownsTurn()) return;
           yield* finalizeTurnSegment(context, "interrupted");
+          if (!ownsTurn()) return;
           yield* completeTurn(context, "interrupted", undefined, undefined, {
             segmentAlreadyFinalized: true,
           });
@@ -6526,6 +6527,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         try: () => context.query.interrupt(),
         catch: (cause) => toRequestError(threadId, "turn/interrupt", cause),
       });
+      if (!isCurrentQuery()) return yield* stopConfirmationPending();
 
       // Claude Code 2.1.239+ can also report queued UUIDs atomically cancelled
       // by an interrupt. The public SDK Query API still uses the wrapper-style
@@ -6534,7 +6536,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // local delivery ledger stale.
       let cancelledByInterruptCount = 0;
       for (const messageUuid of receipt?.cancelled ?? []) {
-        if (context.promptLifecycleByUuid.delete(messageUuid)) {
+        if (submittedUuids.has(messageUuid) && context.promptLifecycleByUuid.delete(messageUuid)) {
           cancelledByInterruptCount += 1;
           confirmedCancelledUuids.add(messageUuid);
         }
@@ -6548,12 +6550,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // not yet made them visible to the worker's receipt snapshot.
       const cancellationCandidates = new Set<string>();
       for (const [messageUuid, state] of context.promptLifecycleByUuid) {
-        if (state === "submitted" || state === "queued") {
+        if (submittedUuids.has(messageUuid) && (state === "submitted" || state === "queued")) {
           cancellationCandidates.add(messageUuid);
         }
       }
       for (const messageUuid of receipt?.still_queued ?? []) {
-        if (context.promptLifecycleByUuid.has(messageUuid)) {
+        if (submittedUuids.has(messageUuid) && context.promptLifecycleByUuid.has(messageUuid)) {
           cancellationCandidates.add(messageUuid);
         }
       }
@@ -6577,10 +6579,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const cancelAsyncMessage = context.query.cancelAsyncMessage;
       if (cancelAsyncMessage) {
         for (const messageUuid of cancellationCandidates) {
+          if (!isCurrentQuery()) return yield* stopConfirmationPending();
+          if (!context.promptLifecycleByUuid.has(messageUuid)) continue;
           const cancellation = yield* Effect.tryPromise({
             try: () => cancelAsyncMessage.call(context.query, messageUuid),
             catch: (cause) => toRequestError(threadId, "turn/cancelAsyncMessage", cause),
           }).pipe(Effect.exit);
+          if (!isCurrentQuery()) return yield* stopConfirmationPending();
           if (Exit.isSuccess(cancellation) && cancellation.value === true) {
             confirmedCancellationCount += 1;
             context.promptLifecycleByUuid.delete(messageUuid);
@@ -6605,6 +6610,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return;
       }
 
+      if (!ownsTurn() || (yield* Clock.currentTimeMillis) >= interrupt.deadline) {
+        return yield* stopConfirmationPending();
+      }
       // A false cancel result is ambiguous once Claude has dequeued a coalesced
       // batch. Retire the process instead of allowing an unconfirmed duplicate
       // to run after Cafe replays durable input through a fresh session.
@@ -6627,6 +6635,68 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         emitExitEvent: true,
         ...(boundedHandoff ? { publishBeforeExit: publishWarning } : {}),
       });
+    },
+  );
+
+  const interruptTurn: ClaudeAdapterShape["interruptTurn"] = Effect.fn("interruptTurn")(
+    function* (threadId, turnId) {
+      const pending = pendingTurnStarts.get(threadId);
+      const activeTurnId = sessions.get(threadId)?.turnState?.turnId;
+      if (turnId !== undefined && turnId !== activeTurnId) {
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "turn/interrupt",
+          detail: "Claude no longer owns the requested turn.",
+        });
+      }
+      if (pending !== undefined) {
+        pending.stopped = true;
+        if (
+          activeTurnId === undefined ||
+          !sessions.get(threadId)?.promptLifecycleByUuid.has(activeTurnId)
+        ) {
+          return;
+        }
+      }
+      const context = yield* requireSession(threadId);
+
+      const beginInterrupt = Effect.uninterruptible(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          if (context.pendingInterrupt !== undefined) return context.pendingInterrupt;
+          if (context.stopped || (turnId !== undefined && context.turnState?.turnId !== turnId)) {
+            return yield* stopConfirmationPending();
+          }
+          const interrupt: ClaudePendingInterrupt = {
+            turnState: context.turnState,
+            deadline: now + 20_000,
+            result: Deferred.makeUnsafe(),
+          };
+          context.pendingInterrupt = interrupt;
+          // Abort only the caller's wait. The original native receipt, and
+          // cancellation of its exact submitted UUIDs, can still arrive later.
+          yield* runInterrupt(context, interrupt).pipe(
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                delete context.pendingInterrupt;
+              }).pipe(Effect.andThen(Deferred.done(interrupt.result, exit))),
+            ),
+            Effect.ignore,
+            Effect.interruptible,
+            Effect.forkIn(adapterScope),
+          );
+          return interrupt;
+        }),
+      );
+      const interrupt = yield* beginInterrupt;
+      const remaining = interrupt.deadline - (yield* Clock.currentTimeMillis);
+      if (remaining <= 0) return yield* stopConfirmationPending();
+      yield* Deferred.await(interrupt.result).pipe(
+        Effect.timeoutOrElse({
+          duration: remaining,
+          orElse: () => Effect.fail(stopConfirmationPending()),
+        }),
+      );
     },
   );
 
@@ -6718,6 +6788,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const pendingStart = pendingTurnStarts.get(input.threadId);
     if (pendingStart !== undefined) yield* Deferred.await(pendingStart.submitted);
     const context = yield* requireSession(input.threadId);
+    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
     const turnState = context.turnState;
     const activeTurnId = context.session.activeTurnId ?? turnState?.turnId;
 
@@ -6755,6 +6826,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         detail: `Claude session '${input.threadId}' has no active turn to steer.`,
       });
     }
+    if (context.pendingInterrupt !== undefined) return yield* stopConfirmationPending();
     if (
       (input.runtimeMode !== undefined && input.runtimeMode !== context.session.runtimeMode) ||
       (input.interactionMode !== undefined &&

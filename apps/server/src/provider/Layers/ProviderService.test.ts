@@ -31,6 +31,7 @@ import { beforeEach } from "vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
@@ -1262,6 +1263,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(startPayload.threadId, session.threadId);
       }
       assert.equal(routing.codex.sendTurn.mock.calls.length, 1);
+    }),
+  );
+
+  it.effect("bounds an unconfirmed native turn interrupt before the HTTP timeout", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("stop-pending");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const turn = yield* provider.sendTurn({ threadId, input: "First prompt" });
+      const started = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      routing.codex.interruptTurn.mockImplementation(() =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+        ),
+      );
+
+      const request = yield* provider
+        .interruptTurn({ threadId, turnId: turn.turnId })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("25 seconds");
+      const error = yield* Fiber.join(request);
+      assert.instanceOf(error, ProviderAdapterRequestError);
+      assert.equal(error.detail, "Stop confirmation pending");
+      yield* Deferred.await(interrupted);
+      assert.deepEqual(routing.codex.interruptTurn.mock.calls, [[threadId, turn.turnId]]);
+      assert.deepEqual(routing.codex.stopSession.mock.calls, []);
     }),
   );
 

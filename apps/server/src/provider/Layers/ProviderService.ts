@@ -99,6 +99,7 @@ import { ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { closeAgentBrowserBridge, getAgentBrowserBridge } from "../AgentBrowserBridge.ts";
 import { withTaskContinuityGuidance } from "../TaskContinuity.ts";
 const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
+const PROVIDER_INTERRUPT_DEADLINE = "25 seconds";
 // Codex historically rejected missing native threads with "no rollout found".
 // As of rust-v0.149.1, thread-store can instead reject the same stale cursor
 // while resolving its persisted JSONL path. Both errors prove that this known
@@ -1356,6 +1357,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
         yield* routed.adapter.interruptTurn(routed.threadId, input.turnId);
       }).pipe(
+        Effect.timeoutOrElse({
+          duration: PROVIDER_INTERRUPT_DEADLINE,
+          orElse: () =>
+            Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: metricProvider,
+                method: "turn/interrupt",
+                detail: "Stop confirmation pending",
+              }),
+            ),
+        }),
         withMetrics({
           counter: providerTurnsTotal,
           outcomeAttributes: () =>

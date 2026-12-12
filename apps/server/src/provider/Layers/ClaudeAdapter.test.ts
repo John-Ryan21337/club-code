@@ -44,7 +44,7 @@ import { ServerConfig } from "../../config.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
 import { ProviderService } from "../Services/ProviderService.ts";
 import {
@@ -88,7 +88,10 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
     mode: PermissionMode,
   ) => { mode?: PermissionMode } | undefined | Promise<undefined> = (mode) => ({ mode });
   public readonly setMaxThinkingTokensCalls: Array<number | null> = [];
-  public interruptResponse: SDKControlInterruptResponse | undefined;
+  public interruptResponse:
+    | SDKControlInterruptResponse
+    | undefined
+    | Promise<SDKControlInterruptResponse | undefined>;
   public cancelAsyncMessageResult = true;
   public closeCalls = 0;
   public receivedMessages = 0;
@@ -1939,6 +1942,64 @@ describe("ClaudeAdapterLive", () => {
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
     );
+  });
+
+  it.effect("bounds Claude Stop while preserving its exact late receipt", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+      });
+      const turn = yield* adapter.sendTurn({ threadId: session.threadId, input: "First prompt" });
+      const steer = {
+        threadId: session.threadId,
+        expectedTurnId: turn.turnId,
+        input: "Queued follow-up",
+      };
+      yield* adapter.steerTurn(steer);
+      const prompts = yield* Effect.promise(() =>
+        readPromptMessages(harness.getLastCreateQueryInput(), 2),
+      );
+      const steerUuid = prompts[1]?.uuid;
+      assert.isDefined(steerUuid);
+      harness.query.emit({
+        type: "command_lifecycle",
+        command_uuid: turn.turnId,
+        state: "started",
+        session_id: "claude-stop-late",
+        uuid: "first-prompt-started",
+      } as unknown as SDKMessage);
+      const receipt = Promise.withResolvers<SDKControlInterruptResponse>();
+      harness.query.interruptResponse = receipt.promise;
+      const stop = () => adapter.interruptTurn(session.threadId, turn.turnId).pipe(Effect.flip);
+      const first = yield* stop().pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      assert.equal(harness.query.interruptCalls.length, 1);
+      const duplicate = yield* stop().pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+
+      for (const error of [yield* Fiber.join(first), yield* Fiber.join(duplicate), yield* stop()]) {
+        assert.instanceOf(error, ProviderAdapterRequestError);
+        assert.equal(error.detail, "Stop confirmation pending");
+      }
+      const newSteer = yield* adapter
+        .steerTurn({ ...steer, input: "New instructions" })
+        .pipe(Effect.flip);
+      assert.instanceOf(newSteer, ProviderAdapterRequestError);
+      assert.equal(newSteer.detail, "Stop confirmation pending");
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+
+      // A late failed cancellation also leaves the native session running.
+      harness.query.cancelAsyncMessageResult = false;
+      receipt.resolve({ still_queued: [String(steerUuid), "unowned-command"] });
+      yield* TestClock.adjust(1);
+      assert.equal(harness.query.interruptCalls.length, 1);
+      assert.deepEqual(harness.query.cancelAsyncMessageCalls, [steerUuid]);
+      assert.equal(harness.query.closeCalls, 0);
+      assert.equal((yield* adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect(
