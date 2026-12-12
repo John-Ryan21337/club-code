@@ -89,7 +89,8 @@ import { CODEX_USAGE_ACCOUNTING_METHOD } from "../codexChildUsageAccounting.ts";
 import { makeResponseGenerationSample } from "../responseGenerationClock.ts";
 import {
   makeProviderCommandOutputSampler,
-  ProviderJournalCommandOutputSampling,
+  PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY,
+  ProviderJournalBackpressure,
 } from "../providerRuntimeOutputSampling.ts";
 import {
   CodexResumeCursorSchema,
@@ -2715,9 +2716,20 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       : undefined);
   const managedNativeEventLogger =
     options?.nativeEventLogger === undefined ? nativeEventLogger : undefined;
-  const runtimeEventQueue = yield* Queue.unbounded<ProviderRuntimeEvent>();
-  const samplingEnabled = yield* ProviderJournalCommandOutputSampling;
-  const sampleCommandOutput = samplingEnabled ? makeProviderCommandOutputSampler() : undefined;
+  const boundedHandoff = yield* ProviderJournalBackpressure;
+  const adapterScope = yield* Scope.Scope;
+  const runtimeEventQueue = boundedHandoff
+    ? yield* Queue.bounded<ProviderRuntimeEvent>(PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY)
+    : yield* Queue.unbounded<ProviderRuntimeEvent>();
+  const sampleCommandOutput = boundedHandoff ? makeProviderCommandOutputSampler() : undefined;
+  const drainingSessions = new Map<ThreadId, Fiber.Fiber<void, never>>();
+  const trackDrainingSession = ({ threadId, eventFiber }: CodexAdapterSessionContext) => {
+    if (!boundedHandoff || eventFiber.pollUnsafe() !== undefined) return;
+    drainingSessions.set(threadId, eventFiber);
+    eventFiber.addObserver(() => {
+      if (drainingSessions.get(threadId) === eventFiber) drainingSessions.delete(threadId);
+    });
+  };
   let sampledOutputCount = 0;
   let nextSamplingWarningAt = Number.NEGATIVE_INFINITY;
   const sessions = new Map<ThreadId, CodexAdapterSessionContext>();
@@ -2910,6 +2922,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
     session.stopped = true;
     sessions.delete(threadId);
+    trackDrainingSession(session);
     yield* Effect.logWarning(diagnosticName, {
       threadId,
       reason,
@@ -2917,9 +2930,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
     yield* session.runtime.close.pipe(Effect.ignore);
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));
-    yield* Effect.forkChild(
-      Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore))),
-    );
+    if (!boundedHandoff) {
+      yield* Effect.forkChild(
+        Effect.yieldNow.pipe(Effect.andThen(Fiber.interrupt(session.eventFiber).pipe(Effect.ignore))),
+      );
+    }
   });
 
   const retireExitedSession = (threadId: ThreadId, reason: string): Effect.Effect<void> =>
@@ -2945,6 +2960,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const existing = sessions.get(input.threadId);
         if (existing && !existing.stopped) {
           yield* Effect.suspend(() => stopSessionInternal(existing));
+        }
+        if (drainingSessions.has(input.threadId)) {
+          return yield* new ProviderAdapterProcessError({
+            provider: PROVIDER,
+            threadId: input.threadId,
+            detail: "The previous Codex session still has events waiting to be saved.",
+          });
         }
 
         yield* prepareRuntimeHomeForSession(input.threadId, "startSession");
@@ -3033,6 +3055,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ? { resumeCursor: input.resumeCursor }
             : {}),
           runtimeMode: input.runtimeMode,
+          boundedHandoff,
           ...(input.codexSubagentThreadLimit !== undefined
             ? { codexSubagentThreadLimit: input.codexSubagentThreadLimit }
             : {}),
@@ -3215,7 +3238,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           // caller scope, otherwise a session can accept `turn/start` and then
           // silently strand every later assistant/token/tool event in the
           // runtime queue.
-          Effect.forkIn(sessionScope),
+          Effect.forkIn(boundedHandoff ? adapterScope : sessionScope),
         );
 
         const started = yield* runtime.start().pipe(
@@ -3572,9 +3595,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     }
     session.stopped = true;
     sessions.delete(session.threadId);
+    trackDrainingSession(session);
     yield* session.runtime.close.pipe(Effect.ignore);
     yield* Effect.ignore(Scope.close(session.scope, Exit.void));
-    yield* Fiber.interrupt(session.eventFiber).pipe(Effect.ignore);
+    if (!boundedHandoff) yield* Fiber.interrupt(session.eventFiber).pipe(Effect.ignore);
   });
 
   const stopSession: CodexAdapterShape["stopSession"] = (threadId) =>
@@ -3638,7 +3662,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     hasSession,
     stopAll,
     get streamEvents() {
-      return Stream.fromQueue(runtimeEventQueue);
+      return boundedHandoff
+        ? Stream.fromEffectRepeat(Queue.take(runtimeEventQueue))
+        : Stream.fromQueue(runtimeEventQueue);
     },
   } satisfies CodexAdapterShape;
 });

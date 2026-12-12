@@ -44,7 +44,7 @@ import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import type { CodexAdapterShape } from "../Services/CodexAdapter.ts";
-import { ProviderJournalCommandOutputSampling } from "../providerRuntimeOutputSampling.ts";
+import { ProviderJournalBackpressure } from "../providerRuntimeOutputSampling.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 import {
   type CodexSessionRuntimeOptions,
@@ -325,7 +325,7 @@ it.effect("samples native command output before the detached journal handoff", (
     const runtimeFactory = makeRuntimeFactory();
     const adapter = yield* makeCodexAdapter(decodeCodexSettings({}), {
       makeRuntime: runtimeFactory.factory,
-    }).pipe(Effect.provideService(ProviderJournalCommandOutputSampling, true));
+    }).pipe(Effect.provideService(ProviderJournalBackpressure, true));
     const threadId = asThreadId("thread-sampled");
     const turnId = asTurnId("turn-sampled");
     const itemId = asItemId("command");

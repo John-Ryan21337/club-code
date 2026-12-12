@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { OpenCodeRuntimeLive } from "../provider/opencodeRuntime.ts";
-import { ProviderJournalCommandOutputSampling } from "../provider/providerRuntimeOutputSampling.ts";
+import { ProviderJournalBackpressure } from "../provider/providerRuntimeOutputSampling.ts";
 import { ProviderAdapterRegistryLive } from "../provider/Layers/ProviderAdapterRegistry.ts";
 import { ProviderEventLoggersLive } from "../provider/Layers/ProviderEventLoggers.ts";
 import { ProviderInstanceRegistryHydrationLive } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
@@ -28,7 +28,7 @@ const ProviderSessionDirectoryLayerLive = ProviderSessionDirectoryLive.pipe(
 
 const ProviderAdapterRegistryLayerLive = ProviderAdapterRegistryLive.pipe(
   Layer.provideMerge(ProviderInstanceRegistryHydrationLive),
-  Layer.provide(Layer.succeed(ProviderJournalCommandOutputSampling, true)),
+  Layer.provide(Layer.succeed(ProviderJournalBackpressure, true)),
 );
 
 const ProviderServiceLayerLive = makeProviderServiceLive({ boundedJournalHandoff: true }).pipe(

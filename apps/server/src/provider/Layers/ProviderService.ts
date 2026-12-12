@@ -42,6 +42,7 @@ import {
   ASSISTANT_COMPLETION_MAX_BYTES,
   compactProviderRuntimeEvent,
   isProviderAssistantCompletion,
+  isProviderAssistantTextDelta,
 } from "@cafecode/shared/providerRuntimeEventCompaction";
 import { randomUUID } from "node:crypto";
 import * as Cause from "effect/Cause";
@@ -422,7 +423,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ? Effect.asVoid(
               Queue.offer(
                 journalQueue,
-                isProviderAssistantCompletion(canonicalEvent)
+                isProviderAssistantCompletion(canonicalEvent) ||
+                  isProviderAssistantTextDelta(canonicalEvent)
                   ? canonicalEvent
                   : compactProviderRuntimeEvent(compactTurnDiffEventForJournal(canonicalEvent))
                       .event,
@@ -569,14 +571,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         provider: canonicalEvent.provider,
         eventType: canonicalEvent.type,
       });
-      const normalized = isProviderAssistantCompletion(canonicalEvent)
-        ? compactProviderRuntimeEvent(canonicalEvent).event
-        : canonicalEvent;
+      const normalized =
+        isProviderAssistantCompletion(canonicalEvent) || isProviderAssistantTextDelta(canonicalEvent)
+          ? compactProviderRuntimeEvent(canonicalEvent).event
+          : canonicalEvent;
       if (
         isProviderAssistantCompletion(normalized) &&
         normalized.payload.assistantCompletion?.textStatus === "oversized"
       ) {
         yield* Effect.logWarning("provider assistant completion exceeds canonical handoff limit", {
+          limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
+        });
+      }
+      if (isProviderAssistantTextDelta(normalized) && normalized.payload.deltaTextStatus === "oversized") {
+        yield* Effect.logWarning("provider assistant text delta exceeds canonical handoff limit", {
           limitBytes: ASSISTANT_COMPLETION_MAX_BYTES,
         });
       }

@@ -30,6 +30,8 @@ function truncateDiagnostic(input: string): string {
 
 export interface CodexAppServerClientOptions {
   readonly losslessNotifications?: boolean;
+  readonly notificationQueueCapacity?: number;
+  readonly notificationPressureTimeoutMs?: number;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   /**
@@ -281,6 +283,12 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     stdio,
     ...(options.losslessNotifications !== undefined
       ? { losslessNotifications: options.losslessNotifications }
+      : {}),
+    ...(options.notificationQueueCapacity !== undefined
+      ? { notificationQueueCapacity: options.notificationQueueCapacity }
+      : {}),
+    ...(options.notificationPressureTimeoutMs !== undefined
+      ? { notificationPressureTimeoutMs: options.notificationPressureTimeoutMs }
       : {}),
     ...(terminationError ? { terminationError } : {}),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),

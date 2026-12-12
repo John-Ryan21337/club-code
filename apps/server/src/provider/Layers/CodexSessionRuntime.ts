@@ -436,6 +436,7 @@ export function buildCodexAppServerArgs(
 }
 
 export interface CodexSessionRuntimeOptions {
+  readonly boundedHandoff?: boolean;
   readonly customInstructions?: string | undefined;
   readonly modelProvider?: CodexModelProvider;
   readonly threadId: ThreadId;
@@ -2962,7 +2963,10 @@ export const makeCodexSessionRuntime = (
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const runtimeScope = yield* Scope.Scope;
-    const events = yield* Queue.unbounded<ProviderEvent>();
+    const events = options.boundedHandoff
+      ? yield* Queue.bounded<ProviderEvent, Cause.Done>(8)
+      : yield* Queue.unbounded<ProviderEvent, Cause.Done>();
+    const closedEvent = yield* Deferred.make<ProviderEvent>();
     const completedAgentMessagesRef = yield* Ref.make<CodexCompletedAgentMessageLedger>(new Map());
     const pendingApprovalsRef = yield* Ref.make(new Map<ApprovalRequestId, PendingApproval>());
     const approvalCorrelationsRef = yield* Ref.make(new Map<string, ApprovalCorrelation>());
@@ -3054,6 +3058,9 @@ export const makeCodexSessionRuntime = (
       // This runtime continuously drains raw notifications into its scoped
       // event pipeline. A sliding queue can drop words during a provider burst.
       losslessNotifications: true,
+      ...(options.boundedHandoff
+        ? { notificationQueueCapacity: 2, notificationPressureTimeoutMs: 15_000 }
+        : {}),
       logger: (event) =>
         Effect.logWarning("codex.app-server.protocol.diagnostic", {
           threadId: options.threadId,
@@ -3067,9 +3074,12 @@ export const makeCodexSessionRuntime = (
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
     );
-    const serverNotifications = yield* Queue.unbounded<CodexServerNotification>();
-    const realtimeNotifications =
-      yield* Queue.unbounded<CodexProtocol.CodexAppServerIncomingNotification>();
+    const serverNotifications = options.boundedHandoff
+      ? yield* Queue.bounded<CodexServerNotification>(2)
+      : yield* Queue.unbounded<CodexServerNotification>();
+    const realtimeNotifications = options.boundedHandoff
+      ? yield* Queue.bounded<CodexProtocol.CodexAppServerIncomingNotification>(16)
+      : yield* Queue.unbounded<CodexProtocol.CodexAppServerIncomingNotification>();
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
     const observeNotification = (notification: CodexServerNotification) =>
       Clock.currentTimeMillis.pipe(
@@ -5012,7 +5022,10 @@ export const makeCodexSessionRuntime = (
       Effect.forkIn(runtimeScope),
     );
 
-    yield* Stream.fromQueue(serverNotifications).pipe(
+    const chatNotifications = options.boundedHandoff
+      ? Stream.fromEffectRepeat(Queue.take(serverNotifications))
+      : Stream.fromQueue(serverNotifications);
+    yield* chatNotifications.pipe(
       Stream.runForEach((notification) =>
         handleRawNotification(notification).pipe(
           Effect.catchCause((cause) =>
@@ -5259,11 +5272,26 @@ export const makeCodexSessionRuntime = (
         status: "closed",
         activeTurnId: undefined,
       });
-      yield* emitSessionEvent("session/closed", "Session stopped");
+      if (!options.boundedHandoff) yield* emitSessionEvent("session/closed", "Session stopped");
       yield* Scope.close(runtimeScope, Exit.void);
       yield* Queue.shutdown(serverNotifications);
       yield* Queue.shutdown(realtimeNotifications);
-      yield* Queue.shutdown(events);
+      if (options.boundedHandoff) {
+        const id = yield* Random.nextUUIDv4;
+        yield* Deferred.succeed(closedEvent, {
+          id: EventId.make(id),
+          provider: PROVIDER,
+          ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
+          createdAt: yield* nowIso,
+          kind: "session",
+          method: "session/closed",
+          threadId: options.threadId,
+          message: "Session stopped",
+        });
+        yield* Queue.end(events);
+      } else {
+        yield* Queue.shutdown(events);
+      }
     });
 
     return {
@@ -5832,7 +5860,11 @@ export const makeCodexSessionRuntime = (
             },
           });
         }),
-      events: Stream.fromQueue(events),
+      events: options.boundedHandoff
+        ? Stream.fromEffectRepeat(Queue.take(events)).pipe(
+            Stream.concat(Stream.fromEffect(Deferred.await(closedEvent))),
+          )
+        : Stream.fromQueue(events),
       close,
     } satisfies CodexSessionRuntimeShape;
   });

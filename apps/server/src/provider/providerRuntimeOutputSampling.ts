@@ -1,10 +1,12 @@
 import type { ProviderRuntimeEvent } from "@cafecode/contracts";
 import * as Context from "effect/Context";
 
-export const ProviderJournalCommandOutputSampling = Context.Reference<boolean>(
-  "cafecode/provider/ProviderJournalCommandOutputSampling",
+export const ProviderJournalBackpressure = Context.Reference<boolean>(
+  "cafecode/provider/ProviderJournalBackpressure",
   { defaultValue: () => false },
 );
+
+export const PROVIDER_ADAPTER_EVENT_QUEUE_CAPACITY = 16;
 
 const OUTPUT_WINDOW_MS = 250;
 const OUTPUT_CHUNKS_PER_WINDOW = 8;
