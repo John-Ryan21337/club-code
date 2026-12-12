@@ -35,6 +35,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
@@ -45,7 +46,10 @@ import {
   type ProviderServiceShape,
 } from "../../provider/Services/ProviderService.ts";
 import { RepositoryIdentityResolver } from "../../project/Services/RepositoryIdentityResolver.ts";
-import { attachProviderDaemonRuntimeEventCursor } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
+import {
+  attachProviderDaemonRuntimeEventCursor,
+  PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
+} from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
 import * as ingestionProgress from "../../providerDaemon/ProviderRuntimeIngestionProgress.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
@@ -246,7 +250,7 @@ describe("ProviderRuntimeIngestion", () => {
     return dir;
   }
 
-  afterEach(async () => {
+  async function stopHarness() {
     if (scope) {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
@@ -255,6 +259,10 @@ describe("ProviderRuntimeIngestion", () => {
       await runtime.dispose();
     }
     runtime = null;
+  }
+
+  afterEach(async () => {
+    await stopHarness();
     for (const dir of tempDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -262,6 +270,7 @@ describe("ProviderRuntimeIngestion", () => {
 
   async function createHarness(options?: {
     serverSettings?: Partial<ServerSettings>;
+    persistence?: typeof SqlitePersistenceMemory;
     observeRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<void>;
     wrapThreadShellRead?: (read: ThreadShellRead) => ThreadShellRead;
     /**
@@ -273,13 +282,14 @@ describe("ProviderRuntimeIngestion", () => {
     const workspaceRoot = makeTempDir("t3-provider-project-");
     fs.mkdirSync(path.join(workspaceRoot, ".git"));
     const provider = createProviderServiceHarness(options?.observeRuntimeEvent);
+    const persistence = options?.persistence ?? SqlitePersistenceMemory;
     const baseOrchestrationLayer = OrchestrationEngineLive.pipe(
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
       Layer.provide(OrchestrationProjectionPipelineLive),
       Layer.provide(OrchestrationEventStoreLive),
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolverTest),
-      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(persistence),
     );
     const failDispatch = options?.failDispatch;
     const rejectedCommands: Array<OrchestrationCommand> = [];
@@ -306,7 +316,7 @@ describe("ProviderRuntimeIngestion", () => {
           ).pipe(Layer.provide(baseOrchestrationLayer));
     const baseProjectionSnapshotLayer = OrchestrationProjectionSnapshotQueryLive.pipe(
       Layer.provide(RepositoryIdentityResolverTest),
-      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(persistence),
     );
     const wrapThreadShellRead = options?.wrapThreadShellRead;
     const projectionSnapshotLayer =
@@ -326,15 +336,16 @@ describe("ProviderRuntimeIngestion", () => {
     const layer = ProviderRuntimeIngestionLive.pipe(
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(projectionSnapshotLayer),
-      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(persistence),
       Layer.provideMerge(RuntimeReceiptBusLive),
       Layer.provideMerge(Layer.succeed(ProviderService, provider.service)),
       Layer.provideMerge(makeTestServerSettingsLayer(options?.serverSettings)),
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), process.cwd())),
       Layer.provideMerge(NodeServices.layer),
     );
-    runtime = ManagedRuntime.make(layer);
-    const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
+    const harnessRuntime = ManagedRuntime.make(layer);
+    runtime = harnessRuntime;
+    const engine = await harnessRuntime.runPromise(Effect.service(OrchestrationEngineService));
     const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
     const ingestion = await runtime.runPromise(Effect.service(ProviderRuntimeIngestionService));
     const receiptBus = await runtime.runPromise(Effect.service(RuntimeReceiptBus));
@@ -409,6 +420,8 @@ describe("ProviderRuntimeIngestion", () => {
       emit: provider.emit,
       setProviderSession: provider.setSession,
       receiptBus,
+      run: <A, E>(effect: Effect.Effect<A, E, SqlClient.SqlClient | ServerSettingsService>) =>
+        harnessRuntime.runPromise(effect),
       rejectedCommands,
       drain,
     };
@@ -5521,6 +5534,165 @@ describe("ProviderRuntimeIngestion", () => {
     expect(checkpoint?.status).toBe("missing");
     expect(checkpoint?.assistantMessageId).toBe("assistant:item-p1-assistant");
     expect(checkpoint?.checkpointRef).toBe("provider-diff:evt-turn-diff-updated");
+  });
+
+  function accountingObservation(revision: number, inputTokens: number, cursor: number) {
+    return attachProviderDaemonRuntimeEventCursor(
+      {
+        eventId: asEventId(`evt-accounting-${revision}-${cursor}`),
+        provider: ProviderDriverKind.make("codex"),
+        threadId: asThreadId("thread-1"),
+        createdAt: "2026-01-01T12:00:00.000Z",
+        type: "thread.usage-accounting.updated",
+        payload: {
+          scopeId: "ed7565a6-cc35-4cb2-82dd-ac01032cdc31",
+          revision,
+          completeness: "complete",
+          models: [
+            {
+              model: "gpt-5-codex",
+              inputTokens,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+            },
+          ],
+        },
+      },
+      cursor,
+    );
+  }
+
+  const readAccountingInput = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ inputTokens: number }>`
+      SELECT json_extract(model_json, '$.inputTokens') AS "inputTokens"
+      FROM usage_accounting_days
+    `;
+    return rows.map((row) => row.inputTokens);
+  });
+
+  const readAccountingCursor = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ cursor: number }>`
+      SELECT last_applied_sequence AS cursor FROM projection_state
+      WHERE projector = ${PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR}
+    `;
+    return rows[0]?.cursor;
+  });
+
+  const failSecondAccountingRevision = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      CREATE TRIGGER usage_accounting_fixture_failure
+      BEFORE INSERT ON usage_accounting_checkpoints
+      WHEN NEW.revision = 2
+      BEGIN
+        SELECT RAISE(ABORT, 'synthetic accounting checkpoint failure');
+      END
+    `;
+  });
+
+  const recoverAccountingWrites = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DROP TRIGGER usage_accounting_fixture_failure`;
+  });
+
+  async function emitAccountingFence(
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    cursor: number,
+  ) {
+    const message = `chat followed accounting at cursor ${cursor}`;
+    harness.emit(
+      attachProviderDaemonRuntimeEventCursor(
+        {
+          eventId: asEventId(`evt-accounting-fence-${cursor}`),
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-1"),
+          createdAt: "2026-01-01T12:00:00.000Z",
+          type: "runtime.error",
+          payload: { message },
+        },
+        cursor,
+      ),
+    );
+    await waitForThread(harness.readModel, (thread) => thread.session?.lastError === message);
+    await harness.drain();
+  }
+
+  it("holds the durable cursor at a failed final accounting write while chat proceeds, then settles replay after restart", async () => {
+    const persistenceScope = await Effect.runPromise(Scope.make("sequential"));
+    onTestFinished(async () => {
+      await stopHarness();
+      await Effect.runPromise(Scope.close(persistenceScope, Exit.void));
+    });
+    const context = await Effect.runPromise(
+      Layer.build(SqlitePersistenceMemory).pipe(Scope.provide(persistenceScope)),
+    );
+    const persistence = Layer.succeedContext(context);
+    const original = await createHarness({ persistence });
+    original.emit(accountingObservation(1, 50, 1_000));
+    await emitAccountingFence(original, 1_001);
+    expect(await original.run(readAccountingInput)).toEqual([50]);
+
+    await original.run(failSecondAccountingRevision);
+    original.emit(accountingObservation(2, 100, 1_002));
+    await emitAccountingFence(original, 9_000);
+    expect(await original.run(readAccountingCursor)).toBe(1_000);
+    expect(await original.run(readAccountingInput)).toEqual([50]);
+
+    // Closing the worker must force only the committed prefix, so overlap
+    // alone is not what recovers the final observation thousands of events back.
+    await stopHarness();
+    const restarted = await createHarness({ persistence });
+    expect(await restarted.run(readAccountingCursor)).toBe(1_001);
+    await restarted.run(recoverAccountingWrites);
+    restarted.emit(accountingObservation(2, 100, 1_002));
+    restarted.emit(accountingObservation(2, 100, 9_001));
+    await emitAccountingFence(restarted, 9_002);
+    expect(await restarted.run(readAccountingInput)).toEqual([100]);
+    expect(await restarted.run(readAccountingCursor)).toBe(9_001);
+  });
+
+  it("retries a disabled watermark before any enabled revision and admits malformed observations without blocking chat", async () => {
+    const harness = await createHarness();
+    harness.emit(accountingObservation(1, 50, 1_000));
+    await emitAccountingFence(harness, 1_001);
+    expect(await harness.run(readAccountingInput)).toEqual([50]);
+
+    const setCollection = (usageStatsEnabled: boolean) =>
+      harness.run(
+        Effect.flatMap(Effect.service(ServerSettingsService), (settings) =>
+          settings.updateSettings({ usageStatsEnabled }),
+        ),
+      );
+
+    await setCollection(false);
+    await harness.run(failSecondAccountingRevision);
+    harness.emit(accountingObservation(2, 100, 1_002));
+    await emitAccountingFence(harness, 1_003);
+    await setCollection(true);
+    harness.emit(accountingObservation(3, 125, 1_004));
+    await emitAccountingFence(harness, 9_000);
+    expect(await harness.run(readAccountingInput)).toEqual([50]);
+    expect(await harness.run(readAccountingCursor)).toBe(1_000);
+
+    await harness.run(recoverAccountingWrites);
+    await vi.waitFor(
+      async () => {
+        expect(await harness.run(readAccountingInput)).toEqual([75]);
+        expect(await harness.run(readAccountingCursor)).toBe(9_000);
+      },
+      { timeout: 2_500, interval: 25 },
+    );
+
+    // A cumulative regression is a permanently invalid observation. It
+    // should be skipped instead of leaving the otherwise healthy cursor held.
+    harness.emit(accountingObservation(4, 120, 10_000));
+    await emitAccountingFence(harness, 10_001);
+    expect(await harness.run(readAccountingInput)).toEqual([75]);
+    expect(await harness.run(readAccountingCursor)).toBe(10_000);
   });
 
   it("separates usage accounting from turn-scoped generation samples and reroutes", async () => {

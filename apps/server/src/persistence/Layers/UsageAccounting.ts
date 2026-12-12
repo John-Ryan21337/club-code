@@ -15,15 +15,20 @@ import {
   toPersistenceDecodeCauseError,
   toPersistenceSqlError,
 } from "../Errors.ts";
-import type { UsageStatsRepositoryShape } from "../Services/UsageStats.ts";
+import {
+  UsageAccountingObservationRejected,
+  type UsageStatsRepositoryShape,
+} from "../Services/UsageStats.ts";
 
 const modelJson = Schema.fromJsonString(UsageAccountingModel);
 const snapshotJson = Schema.fromJsonString(UsageAccountingSnapshot);
 const decodeModel = Schema.decodeUnknownSync(UsageAccountingModel);
+const decodeModelEffect = Schema.decodeUnknownEffect(UsageAccountingModel);
 const decodeSnapshot = Schema.decodeUnknownEffect(UsageAccountingSnapshot);
 const decodeSnapshotJson = Schema.decodeUnknownEffect(snapshotJson);
 const encodeSnapshotJson = Schema.encodeEffect(snapshotJson);
 const decodeDay = Schema.decodeUnknownEffect(UsageStatsDayKey);
+const rejectObservation = () => new UsageAccountingObservationRejected();
 
 function optionalDelta(current: number | undefined, previous: number | undefined) {
   if (current === undefined && (previous ?? 0) > 0) {
@@ -168,8 +173,10 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
     sql
       .withTransaction(
         Effect.gen(function* () {
-          const snapshot = yield* decodeSnapshot(input.snapshot);
-          const day = yield* decodeDay(input.day);
+          const snapshot = yield* decodeSnapshot(input.snapshot).pipe(
+            Effect.mapError(rejectObservation),
+          );
+          const day = yield* decodeDay(input.day).pipe(Effect.mapError(rejectObservation));
           const rows = yield* sql<{ revision: number; snapshot_json: string }>`
         SELECT revision, snapshot_json FROM usage_accounting_checkpoints
         WHERE provider_driver = ${input.provider} AND scope_id = ${snapshot.scopeId}
@@ -181,7 +188,7 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
             : undefined;
           const deltas = yield* Effect.try({
             try: () => deltasFor(snapshot, previous),
-            catch: toPersistenceDecodeCauseError("UsageStatsRepository.accountingDelta"),
+            catch: rejectObservation,
           });
 
           if (input.enabled && deltas.length > 0) {
@@ -195,16 +202,22 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
           RETURNING id
         `;
             if (capacity.length !== 1) {
-              return yield* Effect.fail(
-                new Error("Usage accounting exceeded safe aggregate capacity."),
-              );
+              const rows = yield* sql`SELECT id FROM usage_accounting_capacity WHERE id = 1`;
+              if (rows.length === 0) {
+                return yield* Effect.fail(new Error("Accounting capacity row is missing."));
+              }
+              return yield* Effect.fail(rejectObservation());
             }
             const role = snapshot.role ?? "primary";
             for (const delta of deltas) {
               const key = { day, provider: input.provider, role, model: delta.model };
               const stored = yield* readModel(key);
               const counters =
-                stored._tag === "Some" ? sumModel(stored.value.counters, delta) : delta;
+                stored._tag === "Some"
+                  ? yield* decodeModelEffect(sumModel(stored.value.counters, delta)).pipe(
+                      Effect.mapError(rejectObservation),
+                    )
+                  : delta;
               yield* putModel({ ...key, counters });
             }
           }
@@ -222,7 +235,7 @@ export function makeUsageAccountingRepository(sql: SqlClient.SqlClient) {
       )
       .pipe(
         Effect.mapError((cause) =>
-          isPersistenceError(cause)
+          cause instanceof UsageAccountingObservationRejected || isPersistenceError(cause)
             ? cause
             : Schema.isSchemaError(cause)
               ? toPersistenceDecodeCauseError("UsageStatsRepository.recordAccountingSnapshot")(

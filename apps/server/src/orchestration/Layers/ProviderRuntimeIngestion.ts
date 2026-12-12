@@ -35,6 +35,12 @@ import { makeDrainableWorker } from "@cafecode/shared/DrainableWorker";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { readCodexSafetyBlock } from "../../provider/CodexSafetyBlock.ts";
 import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
+import {
+  UsageStatsRepository,
+  type UsageStatsRepositoryShape,
+} from "../../persistence/Services/UsageStats.ts";
+import { UsageStatsRepositoryLive } from "../../persistence/Layers/UsageStats.ts";
+import { localDayKey } from "../../usageStats/dayBuckets.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
 import { ProjectionStateRepositoryLive } from "../../persistence/Layers/ProjectionState.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
@@ -101,6 +107,10 @@ const PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY = 100_000;
 const PROCESSED_RUNTIME_EVENT_IDS_TTL = Duration.minutes(120);
 const PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL = 1_000;
 const RUNTIME_INGESTION_MAX_BATCH_SIZE = 64;
+const ACCOUNTING_RETRY_INTERVAL = Duration.millis(500);
+const ACCOUNTING_RETRY_LIMIT = 3;
+const ACCOUNTING_RETRY_BATCH_SIZE = 8;
+const MAX_PENDING_ACCOUNTING_OBSERVATIONS = 128;
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const STREAMED_MESSAGE_IDS_CACHE_CAPACITY = 20_000;
 const STREAMED_MESSAGE_IDS_TTL = Duration.minutes(120);
@@ -131,7 +141,14 @@ type RuntimeIngestionInput =
   | {
       source: "domain";
       event: RuntimeIngestionDomainEvent;
-    };
+    }
+  | { source: "accounting-retry" };
+
+interface PendingAccountingObservation {
+  readonly input: Parameters<UsageStatsRepositoryShape["recordAccountingSnapshot"]>[0];
+  readonly cursor: number | undefined;
+  retriesRemaining: number;
+}
 
 function nativeCodexCommandOutput(input: RuntimeIngestionInput) {
   if (input.source !== "runtime") return undefined;
@@ -1030,6 +1047,11 @@ const make = Effect.gen(function* () {
   const projectionStateRepository = yield* ProjectionStateRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   const serverSettingsService = yield* ServerSettingsService;
+  const usageStatsRepository = yield* UsageStatsRepository;
+  const pendingAccounting: PendingAccountingObservation[] = [];
+  let scheduledAccountingRetry = false;
+  let accountingReplayRequired = false;
+  let unretainedAccountingCursor: number | undefined;
   let lastPersistedProviderDaemonCursor = 0;
   let pendingProviderDaemonCursor = 0;
   // Codex app-server owns goal continuation and emits the next turn itself.
@@ -1044,26 +1066,27 @@ const make = Effect.gen(function* () {
   // reopen a turn the user explicitly stopped.
   const interruptedGoalThreadIds = new Set<string>();
 
-  const persistProviderDaemonCursor = (
-    cursor: number,
-    options?: { readonly force?: boolean },
-  ): Effect.Effect<void> =>
+  const admissibleProviderDaemonCursor = () => {
+    const pendingCursor = pendingAccounting.find((entry) => entry.cursor !== undefined)?.cursor;
+    const barrier = Math.min(
+      pendingCursor ?? Number.POSITIVE_INFINITY,
+      unretainedAccountingCursor ?? Number.POSITIVE_INFINITY,
+    );
+    return Math.max(0, Math.min(pendingProviderDaemonCursor, barrier - 1));
+  };
+
+  const persistProviderDaemonCursor = (options?: {
+    readonly force?: boolean;
+  }): Effect.Effect<void> =>
     Effect.gen(function* () {
-      const normalizedCursor = Number.isFinite(cursor) ? Math.max(0, Math.trunc(cursor)) : 0;
-      if (normalizedCursor <= lastPersistedProviderDaemonCursor) {
+      const cursorToPersist = admissibleProviderDaemonCursor();
+      if (cursorToPersist <= lastPersistedProviderDaemonCursor) return;
+      if (
+        options?.force !== true &&
+        cursorToPersist - lastPersistedProviderDaemonCursor <
+          PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL
+      )
         return;
-      }
-
-      pendingProviderDaemonCursor = Math.max(pendingProviderDaemonCursor, normalizedCursor);
-      const shouldPersist =
-        options?.force === true ||
-        pendingProviderDaemonCursor - lastPersistedProviderDaemonCursor >=
-          PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL;
-      if (!shouldPersist) {
-        return;
-      }
-
-      const cursorToPersist = pendingProviderDaemonCursor;
       yield* projectionStateRepository
         .upsert({
           projector: PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
@@ -1086,8 +1109,109 @@ const make = Effect.gen(function* () {
         );
     });
 
-  yield* Effect.addFinalizer(() =>
-    persistProviderDaemonCursor(pendingProviderDaemonCursor, { force: true }),
+  yield* Effect.addFinalizer(() => persistProviderDaemonCursor({ force: true }));
+
+  const observeProviderDaemonCursor = (cursor: number) =>
+    Effect.gen(function* () {
+      pendingProviderDaemonCursor = Math.max(pendingProviderDaemonCursor, cursor);
+      if (cursor <= admissibleProviderDaemonCursor()) {
+        recordProviderRuntimeIngestionCursor(cursor);
+      }
+      yield* persistProviderDaemonCursor();
+    });
+
+  const tryAccountingObservation = (observation: PendingAccountingObservation) =>
+    usageStatsRepository.recordAccountingSnapshot(observation.input).pipe(
+      Effect.as(true),
+      Effect.catchTag("UsageAccountingObservationRejected", () =>
+        Effect.as(Effect.logWarning("usage stats: rejected invalid accounting observation"), true),
+      ),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(false),
+      ),
+    );
+
+  const admitUsageAccounting = (
+    event: Extract<ProviderRuntimeEvent, { type: "thread.usage-accounting.updated" }>,
+  ) =>
+    Effect.gen(function* () {
+      const cursor = readProviderDaemonRuntimeEventCursor(event);
+      if (
+        accountingReplayRequired ||
+        pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS
+      ) {
+        if (cursor !== undefined) {
+          unretainedAccountingCursor = Math.min(unretainedAccountingCursor ?? cursor, cursor);
+        }
+        if (!accountingReplayRequired) {
+          accountingReplayRequired = true;
+          yield* Effect.logWarning("usage stats: accounting queue full; daemon replay required");
+        }
+        return;
+      }
+
+      // Snapshot the collection choice before the first write. A retry of a
+      // disabled observation must advance the watermark without charging it.
+      const enabled = yield* serverSettingsService.getSettings.pipe(
+        Effect.map((settings) => settings.usageStatsEnabled),
+        Effect.catch(() =>
+          Effect.as(
+            Effect.logWarning(
+              "usage stats: settings unavailable; recording accounting watermark only",
+            ),
+            false,
+          ),
+        ),
+      );
+      const observation = {
+        cursor,
+        input: {
+          day: localDayKey(Date.parse(event.createdAt)),
+          provider: event.provider,
+          enabled,
+          snapshot: event.payload,
+        },
+        retriesRemaining: ACCOUNTING_RETRY_LIMIT,
+      };
+
+      // Establish the replay barrier before yielding to SQLite. Later samples
+      // wait behind this one so they cannot count across a failed watermark.
+      pendingAccounting.push(observation);
+      if (pendingAccounting.length !== 1) return;
+      if (yield* tryAccountingObservation(observation)) {
+        pendingAccounting.shift();
+      } else {
+        yield* Effect.logWarning("usage stats: accounting write deferred");
+      }
+    });
+
+  const retryUsageAccounting = Effect.gen(function* () {
+    const beforeRetry = admissibleProviderDaemonCursor();
+    for (let index = 0; index < ACCOUNTING_RETRY_BATCH_SIZE; index++) {
+      const observation = pendingAccounting[0];
+      if (observation === undefined || observation.retriesRemaining === 0) break;
+      if (!(yield* tryAccountingObservation(observation))) {
+        observation.retriesRemaining--;
+        if (observation.retriesRemaining === 0) {
+          yield* Effect.logWarning(
+            "usage stats: accounting retries exhausted; daemon replay required",
+          );
+        }
+        break;
+      }
+      pendingAccounting.shift();
+    }
+    const afterRetry = admissibleProviderDaemonCursor();
+    if (afterRetry > beforeRetry) {
+      recordProviderRuntimeIngestionCursor(afterRetry);
+      yield* persistProviderDaemonCursor({ force: true });
+    }
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        scheduledAccountingRetry = false;
+      }),
+    ),
   );
 
   const turnMessageIdsByTurnKey = yield* Cache.make<string, Set<MessageId>>({
@@ -2832,8 +2956,7 @@ const make = Effect.gen(function* () {
           // A reconnect can replay an event that this process already applied.
           // It is still valid cursor progress: advancing it prevents the overlap
           // window from looking like backend ingestion lag indefinitely.
-          recordProviderRuntimeIngestionCursor(replayedProviderDaemonCursor);
-          yield* persistProviderDaemonCursor(replayedProviderDaemonCursor);
+          yield* observeProviderDaemonCursor(replayedProviderDaemonCursor);
         }
         yield* Effect.logDebug("skipping replayed provider runtime event").pipe(
           Effect.annotateLogs({
@@ -2846,12 +2969,9 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      // UsageStatsService owns the independent accounting stream. Advance
-      // the replay cursor below without loading or modifying the chat.
-      if (
-        event.type !== "thread.usage-accounting.updated" &&
-        (projectionIsNoop === undefined || !(yield* projectionIsNoop))
-      ) {
+      if (event.type === "thread.usage-accounting.updated") {
+        yield* admitUsageAccounting(event);
+      } else if (projectionIsNoop === undefined || !(yield* projectionIsNoop)) {
         yield* processRuntimeEvent(event);
       }
       // Deterministic command IDs protect durable projections. This process-local
@@ -2863,8 +2983,7 @@ const make = Effect.gen(function* () {
         // Record only after the canonical event has been fully processed. The
         // diagnostics cursor therefore never outruns chat/orchestration state,
         // while the durable checkpoint can remain intentionally batched.
-        recordProviderRuntimeIngestionCursor(providerDaemonCursor);
-        yield* persistProviderDaemonCursor(providerDaemonCursor);
+        yield* observeProviderDaemonCursor(providerDaemonCursor);
       }
       yield* publishTurnIngestionQuiesced();
     });
@@ -2873,22 +2992,24 @@ const make = Effect.gen(function* () {
     input: RuntimeIngestionInput,
     projectionIsNoop?: Effect.Effect<boolean, ProjectionRepositoryError>,
   ) =>
-    (input.source === "runtime"
-      ? processRuntimeEventOnce(input.event, projectionIsNoop)
-      : processDomainEvent(input.event)
-    ).pipe(
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.failCause(cause);
-        }
-        return Effect.logWarning("provider runtime ingestion failed to process event", {
-          source: input.source,
-          eventId: input.event.eventId,
-          eventType: input.event.type,
-          cause: Cause.pretty(cause),
-        });
-      }),
-    );
+    input.source === "accounting-retry"
+      ? retryUsageAccounting
+      : (input.source === "runtime"
+          ? processRuntimeEventOnce(input.event, projectionIsNoop)
+          : processDomainEvent(input.event)
+        ).pipe(
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) {
+              return Effect.failCause(cause);
+            }
+            return Effect.logWarning("provider runtime ingestion failed to process event", {
+              source: input.source,
+              eventId: input.event.eventId,
+              eventType: input.event.type,
+              cause: Cause.pretty(cause),
+            });
+          }),
+        );
 
   const makeBatchProcessor = (inputs: ReadonlyArray<RuntimeIngestionInput>) => {
     const stableProjectionSequence = orchestrationEngine.stableProjectionSequence;
@@ -2986,6 +3107,19 @@ const make = Effect.gen(function* () {
       yield* Effect.forkScoped(
         Stream.runForEach(canonicalEvents, (event) => worker.enqueue({ source: "runtime", event })),
       );
+      yield* Effect.forever(
+        Effect.sleep(ACCOUNTING_RETRY_INTERVAL).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (scheduledAccountingRetry || !(pendingAccounting[0]?.retriesRemaining ?? 0)) {
+                return Effect.void;
+              }
+              scheduledAccountingRetry = true;
+              return worker.enqueue({ source: "accounting-retry" });
+            }),
+          ),
+        ),
+      ).pipe(Effect.forkScoped);
       yield* Effect.forkScoped(
         Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
           if (
@@ -3009,4 +3143,8 @@ const make = Effect.gen(function* () {
 export const ProviderRuntimeIngestionLive = Layer.effect(
   ProviderRuntimeIngestionService,
   make,
-).pipe(Layer.provide(ProjectionTurnRepositoryLive), Layer.provide(ProjectionStateRepositoryLive));
+).pipe(
+  Layer.provide(ProjectionTurnRepositoryLive),
+  Layer.provide(ProjectionStateRepositoryLive),
+  Layer.provide(UsageStatsRepositoryLive),
+);

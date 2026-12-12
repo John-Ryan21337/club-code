@@ -213,7 +213,7 @@ function runningSession(
 
 describe("UsageStatsService", () => {
   it.effect(
-    "replays the durable accounting checkpoint after collection is disabled and the service rebuilds",
+    "reads the canonical accounting ledger in details without recording hot-stream observations",
     () =>
       withHarness((harness) =>
         Effect.gen(function* () {
@@ -228,8 +228,8 @@ describe("UsageStatsService", () => {
             payload: {
               scopeId: "66bd3439-7e2e-4a42-82f7-4eb8f162a31a",
               revision,
-              role: "child",
-              completeness: "input-only",
+              role: "child" as const,
+              completeness: "input-only" as const,
               models: [
                 {
                   model: "sol",
@@ -243,13 +243,14 @@ describe("UsageStatsService", () => {
             },
           });
 
-          yield* harness.emitProvider(observation(1, 50));
-          yield* harness.setEnabled(false);
-          yield* harness.emitProvider(observation(2, 100));
+          yield* harness.repository.recordAccountingSnapshot({
+            day: localDayKey(Date.parse(base.createdAt)),
+            provider: CODEX,
+            enabled: true,
+            snapshot: observation(1, 75).payload,
+          });
+          yield* harness.emitProvider(observation(2, 950));
           const freshService = yield* harness.rebuildService;
-          yield* harness.setEnabled(true);
-          yield* harness.emitProvider(observation(2, 100));
-          yield* harness.emitProvider(observation(3, 125));
 
           const detail = yield* freshService.get;
           assert.deepStrictEqual(detail.accountingDays, [

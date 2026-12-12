@@ -20,6 +20,7 @@ import {
 } from "@cafecode/contracts";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 
 import type { ProjectionRepositoryError } from "../Errors.ts";
@@ -47,6 +48,10 @@ export interface UsageStatsFlushDeltas {
   readonly days: ReadonlyArray<UsageStatsDayRow>;
   readonly tokenBreakdowns: ReadonlyArray<UsageStatsTokenBreakdownDayRow>;
 }
+
+export class UsageAccountingObservationRejected extends Data.TaggedError(
+  "UsageAccountingObservationRejected",
+) {}
 
 export interface UsageStatsRepositoryShape {
   /**
@@ -85,7 +90,7 @@ export interface UsageStatsRepositoryShape {
     readonly provider: ProviderDriverKind;
     readonly enabled: boolean;
     readonly snapshot: UsageAccountingSnapshot;
-  }) => Effect.Effect<void, ProjectionRepositoryError>;
+  }) => Effect.Effect<void, ProjectionRepositoryError | UsageAccountingObservationRejected>;
 }
 
 export class UsageStatsRepository extends Context.Service<
