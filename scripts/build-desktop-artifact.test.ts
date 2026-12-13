@@ -4,13 +4,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import { ChildProcessSpawner } from "effect/unstable/process";
 import { afterEach, beforeEach, vi } from "vitest";
 
 import {
   MANAGED_WINDOWS_NODE_VERSION,
   createBuildConfig,
   desktopArtifactListSatisfiesTarget,
+  makeWindowsArchiveExtractionCommand,
   resolveBuildOptions,
   resolveDesktopBuildIconAssets,
   resolveDesktopProductName,
@@ -374,6 +378,70 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     });
     assert.equal(resolveManagedWindowsNodeArchive("universal"), null);
   });
+
+  it("builds a non-interactive Windows archive command with literal paths and its own module environment", () => {
+    const command = makeWindowsArchiveExtractionCommand(
+      "archive [fixture]'s.zip",
+      "target's folder",
+      false,
+      {
+        PSModulePath: "foreign modules",
+        psMODULEpath: "other foreign modules",
+        Path: "retained executable path",
+      },
+    );
+
+    assert.equal(command.command, "powershell.exe");
+    assert.deepStrictEqual(command.args, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath 'archive [fixture]''s.zip' -DestinationPath 'target''s folder' -Force",
+    ]);
+    assert.deepStrictEqual(command.options.env, { Path: "retained executable path" });
+    assert.equal(command.options.extendEnv, false);
+    assert.equal(command.options.shell, false);
+    assert.equal(command.options.stdin, "ignore");
+  });
+
+  it.effect.skipIf(process.platform !== "win32")(
+    "extracts a fresh managed archive with an inherited foreign module path",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "managed-archive-fixture-" });
+        const foreignModules = path.join(root, "foreign-modules");
+        const foreignArchiveModule = path.join(foreignModules, "Microsoft.PowerShell.Archive");
+        yield* fs.makeDirectory(foreignArchiveModule, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(foreignArchiveModule, "Microsoft.PowerShell.Archive.psm1"),
+          "function Expand-Archive { throw 'Unexpected foreign Archive module' }",
+        );
+        vi.stubEnv("PSModulePath", foreignModules);
+
+        const archive = path.join(root, "archive [fixture]'s.zip");
+        const destination = path.join(root, "fresh output's folder");
+        // ZIP containing probe.txt with the content asserted below.
+        yield* fs.writeFile(
+          archive,
+          Buffer.from(
+            "UEsDBBQAAAAAAAAAIQBTGAFqGAAAABgAAAAJAAAAcHJvYmUudHh0bWFuYWdlZCBhcmNoaXZlIGZpeHR1cmUKUEsBAhQAFAAAAAAAAAAhAFMYAWoYAAAAGAAAAAkAAAAAAAAAAAAAAIABAAAAAHByb2JlLnR4dFBLBQYAAAAAAQABADcAAAA/AAAAAAA=",
+            "base64",
+          ),
+        );
+        const command = makeWindowsArchiveExtractionCommand(archive, destination, false);
+        assert.equal(yield* spawner.exitCode(command).pipe(Effect.timeout("15 seconds")), 0);
+        assert.equal(
+          yield* fs.readFileString(path.join(destination, "probe.txt")),
+          "managed archive fixture\n",
+        );
+      }),
+    30_000,
+  );
 
   it("falls back to the default mock update port when the configured port is blank", () => {
     assert.equal(resolveMockUpdateServerUrl(undefined), "http://localhost:3000");
