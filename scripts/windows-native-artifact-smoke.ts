@@ -304,7 +304,7 @@ export async function runWindowsNativeArtifactSmoke(
     if ((await readUserPathRegistry()) !== pathBefore) {
       throw new Error("The managed provider installer changed the user PATH.");
     }
-    await runNativeDesktopRuntimeSmoke({ appPath });
+    await runNativeDesktopRuntimeSmoke({ appPath, windowsInstallDir: installDir });
 
     const uninstall = await runProcess(uninstallerPath, ["/S"], { timeoutMs: 5 * 60_000 });
     assertSuccessful(uninstall, "NSIS uninstall");

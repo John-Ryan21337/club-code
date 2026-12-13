@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
 
@@ -36,6 +36,7 @@ interface ProcessResult {
 interface RuntimeSmokeOptions {
   readonly appPath: string;
   readonly resourcesPath?: string;
+  readonly windowsInstallDir?: string;
 }
 
 interface RuntimeSelfTestResult {
@@ -216,7 +217,10 @@ async function readJsonResponse(url: string): Promise<unknown | undefined> {
   return await response.json();
 }
 
-async function makeIsolatedEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
+export async function makeIsolatedEnvironment(
+  root: string,
+  windowsInstallDir?: string,
+): Promise<NodeJS.ProcessEnv> {
   const home = join(root, "home");
   const appData = join(home, "AppData", "Roaming");
   const localAppData = join(home, "AppData", "Local");
@@ -234,7 +238,10 @@ async function makeIsolatedEnvironment(root: string): Promise<NodeJS.ProcessEnv>
     APPDATA: appData,
     LOCALAPPDATA: localAppData,
     XDG_CONFIG_HOME: xdgConfigHome,
-    CAFE_CODE_HOME: join(home, ".cafe-code"),
+    CAFE_CODE_HOME:
+      windowsInstallDir === undefined
+        ? join(home, ".cafe-code")
+        : join(await realpath(windowsInstallDir), ".club-runtime"),
     CAFE_CODE_HTTPS_ENABLED: "false",
   };
 }
@@ -479,7 +486,7 @@ export async function runNativeDesktopRuntimeSmoke(options: RuntimeSmokeOptions)
   const root = await mkdtemp(join(tmpdir(), "cafecode-native-runtime-smoke-"));
   const resourcesPath = options.resourcesPath ?? resolvePackagedResourcesPath(options.appPath);
   try {
-    const environment = await makeIsolatedEnvironment(root);
+    const environment = await makeIsolatedEnvironment(root, options.windowsInstallDir);
     const runtime = await runPackagedRuntimeSelfTest(options.appPath, environment, root);
     await runPackagedApplicationSmoke(options.appPath, resourcesPath, environment);
     console.info(
