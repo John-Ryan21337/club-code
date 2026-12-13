@@ -1,15 +1,20 @@
 import { assert, describe, it } from "@effect/vitest";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
 import {
   assertRuntimeSelfTestResult,
   assertRuntimeSelfTestProcessResult,
   desktopSmokeChromiumSwitches,
   isReadyDesktopDebugSnapshot,
+  makeIsolatedEnvironment,
   parseRuntimeSmokeArgs,
   readDebugUrl,
   resolvePackagedResourcesPath,
   summarizeDesktopDebugReadiness,
 } from "./native-desktop-runtime-smoke.ts";
+import { resolveInstalledWindowsSmokePaths } from "./windows-native-artifact-smoke.ts";
 
 describe("native desktop runtime smoke", () => {
   const successfulWindowsResult = {
@@ -34,6 +39,40 @@ describe("native desktop runtime smoke", () => {
     const options = parseRuntimeSmokeArgs(["--app", "./Club Code", "--resources", "./Resources"]);
     assert.match(options.appPath, /Club Code$/);
     assert.match(options.resourcesPath ?? "", /Resources$/);
+    assert.throws(
+      () => parseRuntimeSmokeArgs(["--app", "./Club Code", "--windows-install-dir", "./Club Code"]),
+      /Unknown native desktop runtime smoke argument/,
+    );
+  });
+
+  it("derives Windows smoke executable and state paths from the same canonical installation", async () => {
+    const tempParent = await realpath(tmpdir());
+    const root = await mkdtemp(join(tempParent, "desktop-runtime-smoke-env-"));
+    assert.equal(dirname(root), tempParent);
+    try {
+      const installDir = join(root, "Club Code");
+      const installAlias = join(root, "install alias");
+      await mkdir(installDir);
+      await symlink(installDir, installAlias, "junction");
+
+      const windowsPaths = await resolveInstalledWindowsSmokePaths(installAlias, "Club Code.exe");
+      assert.equal(windowsPaths.appPath, join(installDir, "Club Code.exe"));
+      assert.equal(windowsPaths.canonicalWindowsInstallDir, installDir);
+      const windowsEnvironment = await makeIsolatedEnvironment(
+        root,
+        windowsPaths.canonicalWindowsInstallDir,
+      );
+      const defaultEnvironment = await makeIsolatedEnvironment(root);
+      const home = join(root, "home");
+      assert.equal(windowsEnvironment.CAFE_CODE_HOME, join(installDir, ".club-runtime"));
+      assert.equal(defaultEnvironment.CAFE_CODE_HOME, join(home, ".cafe-code"));
+      assert.equal(windowsEnvironment.HOME, home);
+      assert.equal(windowsEnvironment.USERPROFILE, home);
+      assert.equal(windowsEnvironment.APPDATA, join(home, "AppData", "Roaming"));
+      assert.equal(windowsEnvironment.LOCALAPPDATA, join(home, "AppData", "Local"));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("derives native packaged resource locations", () => {
