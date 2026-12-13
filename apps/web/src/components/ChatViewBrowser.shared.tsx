@@ -22,7 +22,7 @@ import {
   type ServerLifecycleWelcomePayload,
   type ThreadAutoNudgeConfig,
   type ThreadId,
-  type TurnId,
+  TurnId,
   WS_METHODS,
   OrchestrationSessionStatus,
   DEFAULT_SERVER_SETTINGS,
@@ -36,12 +36,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import { useCommandPaletteStore } from "../commandPaletteStore";
-import { useComposerDraftStore, DraftId } from "../composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { __resetEnvironmentApiOverridesForTests } from "../environmentApi";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "../clientPersistenceStorage";
 import { isMacPlatform } from "../lib/utils";
@@ -1998,6 +1998,105 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   });
 
   if (chatViewBrowserPart === "composer") {
+    it("sends selected-agent research instructions and resets the real composer", async () => {
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "research-agent" as MessageId,
+          targetText: "Existing discussion",
+        }),
+        resolveRpc: (body) =>
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+            ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+            : undefined,
+      });
+      try {
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, "Compare public battery research");
+        await waitForLayout();
+        await page.getByRole("button", { name: "Deep research", exact: true }).click();
+        await page.getByRole("button", { name: "Use selected agent", exact: true }).click();
+        (await waitForSendButton()).click();
+        await vi.waitFor(() => {
+          const command = wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          );
+          expect(JSON.stringify(command)).toContain("Compare public battery research");
+          expect(JSON.stringify(command)).toContain("wait for my answers");
+        });
+        await expect
+          .element(page.getByRole("button", { name: "Deep research", exact: true }))
+          .toHaveAttribute("aria-pressed", "false");
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("submits API research into scope review and resets the real composer without starting an agent", async () => {
+      const actions: Array<{ action: string }> = [];
+      worker.use(
+        http.post("*/api/research", async ({ request }) => {
+          const body = (await request.json()) as {
+            action: string;
+            id: string;
+            scope: string;
+            prompt: string;
+          };
+          actions.push(body);
+          return HttpResponse.json({
+            configured: true,
+            jobs:
+              body.action === "prepare"
+                ? [
+                    {
+                      id: body.id,
+                      scope: body.scope,
+                      prompt: body.prompt,
+                      createdAt: new Date().toISOString(),
+                      status: "draft",
+                    },
+                  ]
+                : [],
+          });
+        }),
+      );
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "research-topic" as MessageId,
+          targetText: "Existing discussion",
+        }),
+      });
+      try {
+        useComposerDraftStore.getState().setPrompt(THREAD_REF, "Compare public battery research");
+        await waitForLayout();
+        await page.getByRole("button", { name: "Deep research", exact: true }).click();
+        await page.getByRole("button", { name: "Use OpenAI API", exact: true }).click();
+        (await waitForSendButton()).click();
+        await expect
+          .element(page.getByRole("dialog", { name: "OpenAI API research" }))
+          .toBeVisible();
+        await vi.waitFor(() => expect(composerDraftFor(THREAD_KEY)?.prompt ?? "").toBe(""));
+        expect(actions.some((action) => action.action === "prepare")).toBe(true);
+        expect(actions.some((action) => action.action === "start")).toBe(false);
+        expect(
+          wsRequests.some(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.turn.start",
+          ),
+        ).toBe(false);
+        await page.getByRole("button", { name: "Close", exact: true }).click();
+        await expect
+          .element(page.getByRole("button", { name: "Deep research", exact: true }))
+          .toHaveAttribute("aria-pressed", "false");
+      } finally {
+        await mounted.cleanup();
+        worker.resetHandlers();
+      }
+    });
+
     it("renders locked single-environment mobile run context as a static workspace label", async () => {
       const mounted = await mountChatView({
         viewport: COMPACT_FOOTER_VIEWPORT,
@@ -2677,6 +2776,169 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
               model: "gpt-5.6-sol",
               options: expect.arrayContaining([{ id: "reasoningEffort", value: "ultra" }]),
             });
+          },
+          { timeout: 8_000, interval: 16 },
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
+    it("sends Persistent reasoning from the primary composer on the selected Codex instance", async () => {
+      setDraftThreadWithoutWorktree();
+      const defaultCodexInstanceId = ProviderInstanceId.make("codex");
+      const astraInstanceId = ProviderInstanceId.make("codex_work");
+      const astraModel = {
+        slug: "gpt-6.3-astra",
+        name: "GPT-6.3-Astra",
+        isCustom: false,
+        capabilities: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Reasoning",
+              type: "select",
+              currentValue: "low",
+              options: [
+                { id: "low", label: "Low", isDefault: true },
+                { id: "high", label: "High" },
+                { id: "persistent", label: "Persistent" },
+              ],
+            },
+          ],
+        }),
+      };
+      const defaultSelection = createModelSelection(defaultCodexInstanceId, "gpt-5", [
+        { id: "reasoningEffort", value: "low" },
+      ]);
+      const persistentSelection = createModelSelection(astraInstanceId, astraModel.slug, [
+        { id: "reasoningEffort", value: "persistent" },
+      ]);
+      const drafts = useComposerDraftStore.getState();
+      drafts.setModelSelection(THREAD_REF, defaultSelection);
+      drafts.setModelSelection(THREAD_REF, createModelSelection(astraInstanceId, astraModel.slug));
+
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createDraftOnlySnapshot(),
+        configureFixture: (nextFixture) => {
+          nextFixture.serverConfig = {
+            ...nextFixture.serverConfig,
+            providers: [
+              ...nextFixture.serverConfig.providers,
+              {
+                driver: ProviderDriverKind.make("codex"),
+                instanceId: astraInstanceId,
+                displayName: "Codex Work",
+                enabled: true,
+                installed: true,
+                version: "0.177.3",
+                status: "ready",
+                auth: { status: "authenticated" },
+                paidUsagePolicy: "blocked",
+                checkedAt: NOW_ISO,
+                models: [astraModel],
+                slashCommands: [],
+                skills: [],
+              },
+            ],
+            settings: {
+              ...nextFixture.serverConfig.settings,
+              providerInstances: {
+                ...nextFixture.serverConfig.settings.providerInstances,
+                [astraInstanceId]: {
+                  driver: ProviderDriverKind.make("codex"),
+                  displayName: "Codex Work",
+                },
+              },
+            },
+          };
+        },
+        resolveRpc: (body) => {
+          if (body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand) {
+            return { sequence: fixture.snapshot.snapshotSequence + 1 };
+          }
+          return undefined;
+        },
+      });
+
+      try {
+        const prompt = "Continue the long-running task";
+        const composerForm = await waitForElement(
+          () => document.querySelector('[data-chat-composer-form="true"]'),
+          "Missing primary composer",
+        );
+        const composer = page.elementLocator(composerForm);
+        const editor = composer.getByTestId("composer-editor");
+        const traits = composer.getByRole("button", { name: /^(High|Persistent)$/ });
+        const persistent = composer.getByRole("button", {
+          name: "Persistent reasoning",
+          exact: true,
+        });
+        const standard = page.elementLocator(
+          await waitForElement(
+            () => composerForm.querySelector('[data-composer-fast-mode="blocked"]'),
+            "Missing paid usage indicator",
+          ),
+        );
+        await editor.fill(prompt);
+        await waitForComposerText(prompt);
+        await expect.element(standard).toHaveTextContent("Standard");
+        await expect.element(traits).toHaveTextContent("High");
+        await expect
+          .element(persistent, { timeout: 5_000 })
+          .toHaveAttribute("data-composer-persistent-mode");
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+
+        await persistent.click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+        await expect.element(traits).toHaveTextContent("Persistent");
+        await expect.element(editor).toHaveTextContent(prompt);
+        await expect.element(standard).toHaveTextContent("Standard");
+
+        await traits.click();
+        const high = page.getByRole("menuitemradio", { name: "High (default)", exact: true });
+        await high.click();
+        await userEvent.keyboard("{Escape}");
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "false");
+        await expect.element(traits).toHaveTextContent("High");
+        await expect.element(high).not.toBeInTheDocument();
+        await persistent.click();
+        await expect.element(persistent).toHaveAttribute("aria-pressed", "true");
+        await waitForComposerText(prompt);
+
+        await vi.waitFor(() => {
+          const persisted = JSON.parse(localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "null");
+          expect(persisted).toMatchObject({
+            state: {
+              draftsByThreadKey: {
+                [THREAD_KEY]: {
+                  prompt,
+                  modelSelectionByProvider: {
+                    [defaultCodexInstanceId]: defaultSelection,
+                    [astraInstanceId]: persistentSelection,
+                  },
+                },
+              },
+            },
+          });
+        });
+
+        await composer.getByRole("button", { name: "Send message", exact: true }).click();
+
+        await vi.waitFor(
+          () => {
+            const turnStartRequest = wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.turn.start",
+            );
+            expect(turnStartRequest).toMatchObject({
+              threadId: THREAD_ID,
+              message: { role: "user", text: prompt },
+              bootstrap: { createThread: { modelSelection: persistentSelection } },
+            });
+            expect(turnStartRequest?.modelSelection).toEqual(persistentSelection);
           },
           { timeout: 8_000, interval: 16 },
         );
@@ -5135,6 +5397,222 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   }
 
   if (chatViewBrowserPart === "navigation") {
+    it("opens Task Atrium on demand, filters work, and opens the exact thread", async () => {
+      const snapshot = createSnapshotWithSecondaryProject();
+      const threadId = "thread-secondary-project" as ThreadId;
+      const turnId = TurnId.make("atrium-turn");
+      const childActivity = {
+        id: EventId.make("atrium-child"),
+        createdAt: isoAt(33),
+        tone: "info",
+        kind: "task.progress",
+        summary: "Checking links",
+        turnId,
+        payload: { taskId: "native-task-1" },
+      } as const;
+      const child = {
+        id: "native-task-1",
+        provider: "claudeAgent",
+        activityId: childActivity.id,
+        label: "Link reviewer",
+        turnId,
+        startedAt: childActivity.createdAt,
+      } as const;
+      const usage = { generatingMs: 3_000, outputTokens: 450, userMessages: 8 };
+      const mounted = await mountChatView({
+        viewport: WIDE_FOOTER_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) =>
+            thread.id !== threadId || !thread.session
+              ? thread
+              : {
+                  ...thread,
+                  latestTurn: {
+                    turnId,
+                    state: "running",
+                    requestedAt: isoAt(31),
+                    startedAt: isoAt(32),
+                    completedAt: null,
+                    assistantMessageId: null,
+                  },
+                  session: {
+                    ...thread.session,
+                    providerName: "claudeAgent",
+                    status: "running",
+                    activeTurnId: turnId,
+                  },
+                  activities: [
+                    childActivity,
+                    {
+                      ...childActivity,
+                      id: EventId.make("atrium-rate"),
+                      createdAt: isoAt(34),
+                      kind: "context-window.updated",
+                      summary: "Context updated",
+                      payload: {
+                        usedTokens: 12_000,
+                        maxTokens: 200_000,
+                        responseGeneration: { outputTokens: 160, durationMs: 2_000 },
+                      },
+                    },
+                  ],
+                },
+          ),
+        },
+        resolveRpc: (body) => {
+          if (body._tag === WS_METHODS.usageStatsGet) {
+            return {
+              totals: usage,
+              today: { day: "2026-03-04", ...usage },
+              days: [],
+              tokenBreakdown: [],
+              accountingDays: [
+                {
+                  day: "2026-03-04",
+                  provider: "claudeAgent",
+                  role: "child",
+                  model: "claude-sonnet",
+                  inputTokens: 1_000,
+                  cachedInputTokens: 0,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 120,
+                  reasoningOutputTokens: 0,
+                },
+              ],
+              activeSessionCount: 1,
+              collectionEnabled: true,
+              asOfMs: BASE_TIME_MS,
+            };
+          }
+          if (body._tag === ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage) {
+            return {
+              threadId,
+              turnId,
+              offset: 0,
+              limit: 1,
+              totalCount: 1,
+              activities: [childActivity],
+            };
+          }
+          if (body._tag === ORCHESTRATION_WS_METHODS.getThreadAgentConversations) {
+            if (body.projectId !== SECOND_PROJECT_ID || body.threadId !== threadId) {
+              return { kind: "list", children: [], nextBefore: null };
+            }
+            if (body.child) {
+              return {
+                kind: "detail",
+                entries: [
+                  {
+                    id: "child-reply",
+                    kind: "reply",
+                    text: "Checked the internal links.",
+                    createdAt: isoAt(34),
+                  },
+                ],
+                nextBefore: null,
+              };
+            }
+            return {
+              kind: "list",
+              children: [
+                child,
+                {
+                  ...child,
+                  id: "prior-task",
+                  label: "Earlier agent",
+                  turnId: TurnId.make("prior-turn"),
+                },
+              ],
+              nextBefore: null,
+            };
+          }
+          return undefined;
+        },
+      });
+      try {
+        const dialog = page.getByRole("dialog", { name: "Task Atrium" });
+        await expect.element(dialog).not.toBeInTheDocument();
+        expect(wsRequests.some((body) => body._tag === WS_METHODS.usageStatsGet)).toBe(false);
+        const launcher = page.getByRole("button", { name: "Task Atrium" });
+        await expect.element(launcher).toBeVisible();
+        await launcher.click({ timeout: 5_000 });
+        await expect.element(dialog.getByText("120 output tokens")).toBeVisible();
+        await dialog
+          .getByRole("combobox", { name: "Project", exact: true })
+          .selectOptions(SECOND_PROJECT_ID);
+        await expect
+          .element(dialog.getByRole("button", { name: new RegExp(THREAD_TITLE) }))
+          .not.toBeInTheDocument();
+        await expect.element(dialog.getByText("Archived Docs Notes")).not.toBeInTheDocument();
+        await dialog.getByRole("combobox", { name: "Project", exact: true }).selectOptions("");
+        await dialog.getByRole("button", { name: /Release checklist/ }).click({ timeout: 5_000 });
+        await expect.element(dialog.getByText(/Link reviewer · Running/)).toBeVisible();
+        await expect.element(dialog.getByText("Earlier agent")).not.toBeInTheDocument();
+        await expect
+          .element(
+            dialog
+              .getByRole("region", { name: "Recent work" })
+              .getByText("Checking links", { exact: true }),
+          )
+          .toBeVisible();
+        await page.screenshot({ path: "./__screenshots__/task-atrium.png" });
+        await dialog.getByText(/Link reviewer · Running/).click({ timeout: 5_000 });
+        await dialog.getByRole("button", { name: "Open conversation" }).click({ timeout: 5_000 });
+        const childDialog = page.getByRole("dialog", { name: "Link reviewer" });
+        await expect.element(childDialog.getByText("Checked the internal links.")).toBeVisible();
+        expect(wsRequests).toContainEqual(
+          expect.objectContaining({
+            _tag: ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+            projectId: SECOND_PROJECT_ID,
+            threadId,
+            child: { id: child.id, provider: child.provider, activityId: child.activityId },
+          }),
+        );
+        await childDialog
+          .getByRole("button", { name: "Close", exact: true })
+          .click({ timeout: 5_000 });
+        await dialog.getByRole("button", { name: "Open thread" }).click({ timeout: 5_000 });
+        await waitForURL(
+          mounted.router,
+          (pathname) => pathname === `/${LOCAL_ENVIRONMENT_ID}/${threadId}`,
+          "Open the selected environment's thread.",
+        );
+        await expect.element(dialog).not.toBeInTheDocument();
+        await expect.element(page.getByText("80 tokens/s")).toBeVisible();
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: snapshot.snapshotSequence + 1,
+            eventId: EventId.make("atrium-reroute-event"),
+            aggregateKind: "thread",
+            aggregateId: threadId,
+            occurredAt: isoAt(35),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.activity-appended",
+            payload: {
+              threadId,
+              activity: {
+                ...childActivity,
+                id: EventId.make("atrium-reroute"),
+                sequence: 2,
+                createdAt: isoAt(35),
+                kind: "model.rerouted",
+                summary: "Model rerouted",
+                payload: {},
+              },
+            },
+          },
+        });
+        await expect.element(page.getByText("80 tokens/s")).not.toBeInTheDocument();
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
     it("keeps the exact ambient YouTube player alive through Settings navigation and resize", async () => {
       const mounted = await mountChatView({
         viewport: DEFAULT_VIEWPORT,
@@ -7827,6 +8305,93 @@ describe(`ChatView full app (${chatViewBrowserPart})`, () => {
   }
 
   if (chatViewBrowserPart === "layout") {
+    it("shows Claude resume closures with an active turn across thread snapshot refresh", async () => {
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-claude-resume" as MessageId,
+        targetText: "Resume this conversation",
+        provider: "claudeAgent",
+      });
+      const baseThread = snapshot.threads[0]!;
+      const turnId = "turn-claude-resume-active" as TurnId;
+      const activeWork = {
+        id: EventId.make("claude-resume-active-work"),
+        kind: "tool.completed",
+        summary: "Read workspace",
+        tone: "tool" as const,
+        payload: {},
+        turnId,
+        createdAt: isoAt(132),
+      };
+      const activeThread: OrchestrationReadModel["threads"][number] = {
+        ...baseThread,
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: isoAt(130),
+          startedAt: isoAt(131),
+          completedAt: null,
+          assistantMessageId: null,
+        },
+        session: { ...baseThread.session!, status: "running", activeTurnId: turnId },
+        messages: baseThread.messages.slice(-2),
+        activities: [activeWork],
+      };
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: { ...snapshot, threads: [activeThread] },
+      });
+      const closure = {
+        id: EventId.make("claude-resume-closure"),
+        kind: "task.completed",
+        summary: "Task closed during session resume",
+        tone: "info" as const,
+        payload: { reason: "unfinished_at_resume", status: "stopped", detail: "Prior agent" },
+        turnId: null,
+        createdAt: isoAt(133),
+      };
+      const closureLabel = page.getByText(closure.summary, { exact: true });
+
+      try {
+        await expect.element(page.getByText(activeWork.summary, { exact: true })).toBeVisible();
+        await expect.element(closureLabel).not.toBeInTheDocument();
+
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "event",
+          event: {
+            sequence: 2,
+            eventId: EventId.make("claude-resume-closure-event"),
+            aggregateKind: "thread",
+            aggregateId: THREAD_ID,
+            occurredAt: closure.createdAt,
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD_ID, activity: closure },
+          },
+        });
+        await expect.element(closureLabel).toBeVisible();
+        expect(document.querySelector(`[data-timeline-row-id="${closure.id}"]`)).toBeTruthy();
+
+        const refreshedClosure = {
+          ...closure,
+          payload: { ...closure.payload, detail: "Refreshed prior agent" },
+        };
+        rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+          kind: "snapshot",
+          snapshot: {
+            snapshotSequence: 3,
+            thread: { ...activeThread, activities: [activeWork, refreshedClosure] },
+          },
+        });
+        await expect.element(page.getByText(/Refreshed prior agent/)).toBeVisible();
+        await expect.element(closureLabel).toHaveLength(1);
+      } finally {
+        await mounted.cleanup();
+      }
+    });
+
     it("bounds the ambient legibility scrim to the prompt width", async () => {
       const mounted = await mountChatView({
         viewport: DEFAULT_VIEWPORT,

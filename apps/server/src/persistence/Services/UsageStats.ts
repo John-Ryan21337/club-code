@@ -12,12 +12,15 @@
  */
 import {
   NonNegativeInt,
+  type UsageAccountingSnapshot,
+  type UsageStatsAccountingDayEntry,
   ProviderDriverKind,
   UsageStatsDayKey,
   UsageStatsModel,
 } from "@cafecode/contracts";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 
 import type { ProjectionRepositoryError } from "../Errors.ts";
@@ -46,6 +49,10 @@ export interface UsageStatsFlushDeltas {
   readonly tokenBreakdowns: ReadonlyArray<UsageStatsTokenBreakdownDayRow>;
 }
 
+export class UsageAccountingObservationRejected extends Data.TaggedError(
+  "UsageAccountingObservationRejected",
+)<{ readonly reason: "invalid" | "capacity" }> {}
+
 export interface UsageStatsRepositoryShape {
   /**
    * List every recorded day ascending. Row counts stay tiny (one per active
@@ -71,6 +78,20 @@ export interface UsageStatsRepositoryShape {
   readonly flushDeltas: (
     deltas: UsageStatsFlushDeltas,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
+
+  /** Indexed chart window, inclusive of the server-local day. */
+  readonly listAccountingDays: (
+    today: UsageStatsDayKey,
+  ) => Effect.Effect<ReadonlyArray<UsageStatsAccountingDayEntry>, ProjectionRepositoryError>;
+
+  /** Commit the cumulative checkpoint and its newly observed daily deltas together. */
+  readonly recordAccountingSnapshot: (input: {
+    readonly day: UsageStatsDayKey;
+    readonly provider: ProviderDriverKind;
+    readonly enabled: boolean;
+    readonly gapThrough?: number;
+    readonly snapshot: UsageAccountingSnapshot;
+  }) => Effect.Effect<void, ProjectionRepositoryError | UsageAccountingObservationRejected>;
 }
 
 export class UsageStatsRepository extends Context.Service<

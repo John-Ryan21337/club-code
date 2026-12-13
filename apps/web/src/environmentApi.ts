@@ -53,6 +53,7 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       dispatchCommand: rpcClient.orchestration.dispatchCommand,
       getArchivedShellSnapshot: rpcClient.orchestration.getArchivedShellSnapshot,
       getDeletedShellSnapshot: rpcClient.orchestration.getDeletedShellSnapshot,
+      getThreadAgentConversations: rpcClient.orchestration.getThreadAgentConversations,
       getThreadTurnActivityPage: rpcClient.orchestration.getThreadTurnActivityPage,
       getThreadTurnWorkLogPresence: rpcClient.orchestration.getThreadTurnWorkLogPresence,
       hardDeleteThread: rpcClient.orchestration.hardDeleteThread,

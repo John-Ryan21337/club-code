@@ -4,6 +4,7 @@ import type { UsageStatsGetResult, UsageStatsSnapshot } from "@cafecode/contract
 import { getPrimaryEnvironmentConnection } from "~/environments/runtime";
 import { useSettings, useUpdateSettings } from "../../hooks/useSettings";
 import { ActivityHeatmap } from "../stats/ActivityHeatmap";
+import { UsageAccountingSection } from "../stats/UsageAccountingSection";
 import { useCountUp } from "../stats/useCountUp";
 import { PROVIDER_ICON_BY_PROVIDER } from "../chat/providerIconUtils";
 import { Skeleton } from "../ui/skeleton";
@@ -463,6 +464,8 @@ export function UsageStatsPanel() {
           </div>
         )}
       </SettingsSection>
+
+      {initial && <UsageAccountingSection usage={initial} />}
 
       <TokenBreakdownSection
         usage={initial?.tokenBreakdown ?? []}

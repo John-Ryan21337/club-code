@@ -41,7 +41,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import * as Semaphore from "effect/Semaphore";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 
 import { ServerConfig } from "../../config.ts";
 import { ProviderInstanceRegistry } from "../Services/ProviderInstanceRegistry.ts";
@@ -63,7 +63,10 @@ import {
   reconcileInconclusiveProviderProbeStreak,
   retainConclusiveProviderState,
 } from "../providerProbePolicy.ts";
-import { isSameAuthenticatedProviderAccount } from "../providerAccountBinding.ts";
+import {
+  hasProviderAccountBindingChanged,
+  isSameAuthenticatedProviderAccount,
+} from "../providerAccountBinding.ts";
 
 /**
  * Status probes spawn provider-owned subprocesses and may read shared auth
@@ -125,6 +128,28 @@ export const mergeProviderSnapshot = (
   if (!previousProvider) {
     return nextProvider;
   }
+  // Explicit refresh enriches the same health observation. Its direct response
+  // can arrive before the earlier health snapshot on the provider stream.
+  if (
+    previousProvider.driver === ProviderDriverKind.make("codex") &&
+    nextProvider.driver === previousProvider.driver &&
+    (previousProvider.modelCatalogSource === "native" ||
+      nextProvider.modelCatalogSource === "native")
+  ) {
+    const previousObservedAt =
+      previousProvider.probeDiagnostics?.lastFinishedAt ?? previousProvider.checkedAt;
+    const nextObservedAt = nextProvider.probeDiagnostics?.lastFinishedAt ?? nextProvider.checkedAt;
+    if (
+      nextObservedAt < previousObservedAt ||
+      (nextObservedAt === previousObservedAt &&
+        previousProvider.modelCatalogSource === "native" &&
+        nextProvider.modelCatalogSource !== "native" &&
+        nextProvider.version === previousProvider.version &&
+        !hasProviderAccountBindingChanged(previousProvider.auth, nextProvider.auth))
+    ) {
+      return previousProvider;
+    }
+  }
 
   // A backend restart hydrates the last conclusive provider snapshot from the
   // private status cache, while the newly-created managed provider begins its
@@ -164,7 +189,9 @@ export const mergeProviderSnapshot = (
     // the LM Studio list even while auth presentation is retained.
     models:
       (nextProvider.driver === ProviderDriverKind.make("codex") &&
-        nextProvider.auth.type === "local") ||
+        (nextProvider.auth.type === "local" ||
+          nextProvider.modelCatalogSource === "native" ||
+          previousProvider.modelCatalogSource === "native")) ||
       (previousProvider.driver === ProviderDriverKind.make("codex") &&
         nextProvider.driver === ProviderDriverKind.make("codex") &&
         previousProvider.auth.type !== nextProvider.auth.type &&
@@ -215,6 +242,9 @@ export const mergeProviderSnapshots = (
 export const mergeProviderAccountRateLimitWindow = (
   provider: ServerProvider,
   input: {
+    readonly limitId?: string;
+    readonly limitName?: string;
+    readonly reachedType?: string | null;
     readonly slot: "primary" | "secondary";
     readonly window: ServerProviderAccountRateLimitWindow;
     readonly checkedAt: string;
@@ -222,7 +252,13 @@ export const mergeProviderAccountRateLimitWindow = (
 ): ServerProvider => {
   const previousRateLimits = provider.accountRateLimits;
   const previousByLimitId = previousRateLimits?.rateLimitsByLimitId;
-  const baseSnapshot = previousByLimitId?.claude ?? previousRateLimits?.rateLimits ?? {};
+  const limitId = input.limitId ?? "claude";
+  const baseSnapshot = input.limitId
+    ? (previousByLimitId?.[limitId] ?? {
+        limitId,
+        ...(input.limitName ? { limitName: input.limitName } : {}),
+      })
+    : (previousByLimitId?.claude ?? previousRateLimits?.rateLimits ?? {});
   const eventWindow: ServerProviderAccountRateLimitWindow = {
     ...input.window,
     checkedAt: input.checkedAt,
@@ -234,13 +270,31 @@ export const mergeProviderAccountRateLimitWindow = (
   return {
     ...provider,
     accountRateLimits: {
-      rateLimits: nextSnapshot,
+      rateLimits: input.limitId ? (previousRateLimits?.rateLimits ?? {}) : nextSnapshot,
+      ...(previousRateLimits?.claudeAccount
+        ? {
+            claudeAccount:
+              input.slot === "primary" &&
+              !input.limitId &&
+              previousRateLimits.claudeAccount.plan === "ultra"
+                ? {
+                    ...previousRateLimits.claudeAccount,
+                    verification: "pending" as const,
+                    fiveHourLimit: "applies" as const,
+                    checkedAt: input.checkedAt,
+                  }
+                : previousRateLimits.claudeAccount,
+          }
+        : {}),
       rateLimitsByLimitId: {
         ...previousByLimitId,
         // Claude's polled snapshot uses this canonical key. Update it as
         // well as the legacy top-level snapshot so renderers cannot prefer
         // stale keyed data over the fresh event.
-        claude: nextSnapshot,
+        [limitId]: {
+          ...nextSnapshot,
+          ...(input.reachedType !== undefined ? { rateLimitReachedType: input.reachedType } : {}),
+        },
       },
       ...(previousRateLimits?.rateLimitResetCredits !== undefined
         ? { rateLimitResetCredits: previousRateLimits.rateLimitResetCredits }
@@ -304,6 +358,7 @@ const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource
   driverKind: instance.driverKind,
   getSnapshot: instance.snapshot.getSnapshot,
   refresh: instance.snapshot.refresh,
+  refreshExplicit: instance.snapshot.refreshExplicit,
   refreshAccountUsage: instance.snapshot.refreshAccountUsage,
   consumeRateLimitResetCredit: instance.snapshot.consumeRateLimitResetCredit,
   streamChanges: instance.snapshot.streamChanges,
@@ -392,6 +447,7 @@ export const ProviderRegistryLive = Layer.effect(
       ),
     );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(cachedProviders);
+    const providerMutationSemaphore = yield* Semaphore.make(1);
     const maintenanceActionStatesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstanceId, { readonly update?: ServerProviderUpdateState | undefined }>
     >(new Map());
@@ -447,7 +503,7 @@ export const ProviderRegistryLive = Layer.effect(
       };
     });
 
-    const upsertProviders = Effect.fn("upsertProviders")(function* (
+    const upsertProvidersBase = Effect.fn("upsertProviders")(function* (
       nextProviders: ReadonlyArray<ServerProvider>,
       options?: {
         readonly publish?: boolean;
@@ -503,6 +559,10 @@ export const ProviderRegistryLive = Layer.effect(
 
       return providers;
     });
+    // Keep each cache write and publication ordered with its snapshot merge.
+    // A delayed write from an older observation must not replace a newer one.
+    const upsertProviders = (...args: Parameters<typeof upsertProvidersBase>) =>
+      providerMutationSemaphore.withPermits(1)(upsertProvidersBase(...args));
 
     const syncProvider = Effect.fn("syncProvider")(function* (
       provider: ServerProvider,
@@ -513,9 +573,12 @@ export const ProviderRegistryLive = Layer.effect(
       return yield* upsertProviders([provider], options);
     });
 
-    const updateProviderAccountRateLimits = Effect.fn("updateProviderAccountRateLimits")(
+    const updateProviderAccountRateLimitsBase = Effect.fn("updateProviderAccountRateLimits")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
+        readonly limitId?: string;
+        readonly limitName?: string;
+        readonly reachedType?: string | null;
         readonly slot: "primary" | "secondary";
         readonly window: ServerProviderAccountRateLimitWindow;
         readonly checkedAt: string;
@@ -550,8 +613,11 @@ export const ProviderRegistryLive = Layer.effect(
         }
       },
     );
+    const updateProviderAccountRateLimits = (
+      input: Parameters<typeof updateProviderAccountRateLimitsBase>[0],
+    ) => providerMutationSemaphore.withPermits(1)(updateProviderAccountRateLimitsBase(input));
 
-    const setProviderMaintenanceActionState = Effect.fn("setProviderMaintenanceActionState")(
+    const setProviderMaintenanceActionStateBase = Effect.fn("setProviderMaintenanceActionState")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly action: "update";
@@ -584,16 +650,23 @@ export const ProviderRegistryLive = Layer.effect(
         }
 
         const nextProvider = yield* applyProviderUpdateState(matchingProvider);
-        return yield* upsertProviders([nextProvider], {
+        return yield* upsertProvidersBase([nextProvider], {
           persist: false,
         });
       },
     );
+    const setProviderMaintenanceActionState = (
+      input: Parameters<typeof setProviderMaintenanceActionStateBase>[0],
+    ) => providerMutationSemaphore.withPermits(1)(setProviderMaintenanceActionStateBase(input));
 
     const refreshOneSource = Effect.fn("refreshOneSource")(function* (
       providerSource: ProviderSnapshotSource,
+      explicit = false,
     ) {
-      return yield* providerSource.refresh.pipe(
+      const refresh = explicit
+        ? (providerSource.refreshExplicit ?? providerSource.refresh)
+        : providerSource.refresh;
+      return yield* refresh.pipe(
         Effect.flatMap((nextProvider) =>
           correlateSnapshotWithSource(providerSource, nextProvider).pipe(
             Effect.flatMap(syncProvider),
@@ -604,7 +677,7 @@ export const ProviderRegistryLive = Layer.effect(
 
     const refreshAll = Effect.fn("refreshAll")(function* () {
       const sources = yield* getLiveSources;
-      return yield* Effect.forEach(sources, (source) => refreshOneSource(source), {
+      return yield* Effect.forEach(sources, (source) => refreshOneSource(source, true), {
         concurrency: "unbounded",
         discard: true,
       }).pipe(Effect.andThen(Ref.get(providersRef)));
@@ -623,7 +696,7 @@ export const ProviderRegistryLive = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, true);
     });
 
     const refreshInstance = Effect.fn("refreshInstance")(function* (
@@ -634,7 +707,7 @@ export const ProviderRegistryLive = Layer.effect(
       if (!providerSource) {
         return yield* Ref.get(providersRef);
       }
-      return yield* refreshOneSource(providerSource);
+      return yield* refreshOneSource(providerSource, true);
     });
 
     const refreshInstanceAccountUsage = Effect.fn("refreshInstanceAccountUsage")(function* (
@@ -803,20 +876,24 @@ export const ProviderRegistryLive = Layer.effect(
 
         // Drop aggregator state for instances that have disappeared —
         // otherwise the UI would keep rendering ghosts.
-        const [previousProviders, providers] = yield* Ref.modify(
-          providersRef,
-          (previousProviders) => {
-            const providers = orderProviderSnapshots(
-              previousProviders.filter((provider) =>
-                knownInstanceIds.has(snapshotInstanceKey(provider)),
-              ),
+        yield* providerMutationSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            const [previousProviders, providers] = yield* Ref.modify(
+              providersRef,
+              (previousProviders) => {
+                const providers = orderProviderSnapshots(
+                  previousProviders.filter((provider) =>
+                    knownInstanceIds.has(snapshotInstanceKey(provider)),
+                  ),
+                );
+                return [[previousProviders, providers] as const, providers];
+              },
             );
-            return [[previousProviders, providers] as const, providers];
-          },
+            if (haveProvidersChanged(previousProviders, providers)) {
+              yield* PubSub.publish(changesPubSub, providers);
+            }
+          }),
         );
-        if (haveProvidersChanged(previousProviders, providers)) {
-          yield* PubSub.publish(changesPubSub, providers);
-        }
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
           for (const instanceId of previous.keys()) {

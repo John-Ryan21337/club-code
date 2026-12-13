@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import * as Electron from "electron";
 
 import { auditPackagedDesktopArtifact } from "./DesktopArtifactAudit.ts";
+import { runSqliteWorkerRoundTrip } from "./DesktopSqliteWorkerSelfTest.ts";
 
 export const DESKTOP_RUNTIME_SELF_TEST_SWITCH = "--cafe-runtime-self-test";
 export const DESKTOP_RUNTIME_SELF_TEST_RESULT_ENV = "CAFE_CODE_RUNTIME_SELF_TEST_RESULT";
@@ -162,7 +164,12 @@ function makeRealDependencies(): DesktopRuntimeSelfTestDependencies {
     isPackaged,
     whenReady: () => Electron.app.whenReady(),
     safeStorageRoundTrip: runSafeStorageRoundTrip,
-    sqliteRoundTrip: runSqliteRoundTrip,
+    sqliteRoundTrip: () =>
+      isPackaged
+        ? runSqliteWorkerRoundTrip(
+            pathToFileURL(join(Electron.app.getAppPath(), "apps/server/dist/sqlite-worker.mjs")),
+          )
+        : runSqliteRoundTrip(),
     ptyRoundTrip: runPtyRoundTrip,
     packagedResourcesPresent: async () =>
       !isPackaged || existsSync(join(resourcesPath, "app.asar")),

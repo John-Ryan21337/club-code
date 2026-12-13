@@ -93,6 +93,7 @@ const rpcClientMock = {
   },
   orchestration: {
     dispatchCommand: vi.fn(),
+    getThreadAgentConversations: vi.fn(),
     getThreadTurnActivityPage: vi.fn(),
     getThreadTurnWorkLogPresence: vi.fn(),
     hardDeleteThread: vi.fn(),

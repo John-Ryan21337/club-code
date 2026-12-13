@@ -41,3 +41,20 @@ export function readProviderDaemonRuntimeEventCursor(
     ? Math.trunc(cursor)
     : undefined;
 }
+
+export function isProviderDaemonQuarantineGap(event: ProviderRuntimeEvent): boolean {
+  if (
+    event.type !== "runtime.warning" ||
+    event.provider !== "provider-daemon" ||
+    event.threadId !== "provider-daemon-quarantine" ||
+    !event.eventId.startsWith("provider-daemon-quarantine-")
+  )
+    return false;
+  const detail = event.payload.detail;
+  return (
+    detail !== null &&
+    typeof detail === "object" &&
+    "category" in detail &&
+    detail.category === "provider-daemon-quarantine-gap"
+  );
+}

@@ -372,12 +372,21 @@ function createRuntimeLayerDiagnosticsResult(): ServerRuntimeLayerDiagnosticsRes
         },
       ],
       providerRuntimeIngestion: {
-        cursor: 10,
-        daemonEventCursor: 10,
-        lag: 0,
+        cursor: 1,
+        daemonEventCursor: 4,
+        lag: 3,
         updatedAt: "2036-04-07T00:00:00.000Z",
         lastDaemonEventAt: "2036-04-07T00:00:00.000Z",
-        status: "online",
+        progress: {
+          state: "stalled",
+          pendingWithoutProgressMs: 15_000,
+          retryCount: 2,
+          suspectedGapCount: 1,
+          successfulRecoveryCount: 0,
+          inconclusiveRecoveryCount: 1,
+        },
+        behindRetainedWindow: true,
+        status: "offline",
       },
       staleStateFlags: [],
     },
@@ -414,6 +423,18 @@ function createRuntimeLayerDiagnosticsResult(): ServerRuntimeLayerDiagnosticsRes
       activeStreamCount: 0,
       retainedEventCount: 2,
       eventCursor: 4,
+      journalRetention: {
+        pressure: "at-limit",
+        retainedBytes: 900,
+        rowLimit: 2,
+        byteLimit: 1_000,
+        protectedEventCount: 2,
+        oldestUnacknowledgedAt: "2036-04-07T00:00:00.000Z",
+        pendingPublishCount: 0,
+        acknowledgedPrunedCount: 1,
+        disposablePrunedCount: 1,
+        historicallyCompactedCount: 0,
+      },
       leaseCount: 0,
       commandCount: 1,
       runningCommandCount: 0,
@@ -1177,8 +1198,8 @@ describe("settings panels", () => {
         continueBackgroundAnimations: false,
       });
       expect(profilePatch).not.toHaveProperty("autoNudgeMode");
-      expect(profilePatch).not.toHaveProperty("providerModelPreferences");
-      expect(profilePatch).not.toHaveProperty("modelPacingEnabled");
+      expect(profilePatch).toHaveProperty("providerModelPreferences");
+      expect(profilePatch).toHaveProperty("modelPacingEnabled");
     });
     await expect.element(page.getByText("Loaded “Mobile”.", { exact: true })).toBeInTheDocument();
     await expect.element(page.getByLabelText("Theme preference")).toHaveTextContent("Dark");
@@ -1398,6 +1419,22 @@ describe("settings panels", () => {
     );
 
     await expect.element(page.getByText("Accent color")).toBeInTheDocument();
+    const promptSuggestions = page.getByRole("switch", {
+      name: "Suggested next prompt",
+      exact: true,
+    });
+    await expect.element(promptSuggestions).not.toBeChecked();
+    await promptSuggestions.click();
+    await vi.waitFor(() => {
+      expect(updateClientSettings).toHaveBeenCalledWith({ promptSuggestionsEnabled: true });
+    });
+    await expect.element(promptSuggestions).toBeChecked();
+    await page
+      .getByRole("button", { name: "Reset suggested next prompt to default", exact: true })
+      .click();
+    await vi.waitFor(() => {
+      expect(updateClientSettings).toHaveBeenCalledWith({ promptSuggestionsEnabled: false });
+    });
     setColorInput("Branding prefix", "Acme");
 
     await vi.waitFor(() => {
@@ -3005,6 +3042,8 @@ describe("settings panels", () => {
     await expect
       .element(page.getByRole("heading", { name: "Provider Supervisor", exact: true }))
       .toBeInTheDocument();
+    await expect.element(page.getByText("Stalled · 3", { exact: true })).toBeInTheDocument();
+    await expect.element(page.getByText("At limit", { exact: true })).toBeInTheDocument();
     await expect.element(page.getByText("not-configured", { exact: true })).toBeInTheDocument();
     await expect
       .element(
@@ -3161,6 +3200,114 @@ describe("settings panels", () => {
         },
       });
     });
+  });
+
+  it("adds Gemini only after the user configures an instance", async () => {
+    const updateSettings = vi.fn<LocalApi["server"]["updateSettings"]>().mockResolvedValue({
+      ...DEFAULT_SERVER_SETTINGS,
+    });
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        setClientSettings: vi.fn().mockResolvedValue(undefined),
+      },
+      server: { updateSettings },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    mounted = await render(
+      <AppAtomRegistryProvider>
+        <ProviderSettingsPanel />
+      </AppAtomRegistryProvider>,
+    );
+
+    for (const name of ["Gemini (Antigravity CLI)", "Grok API (paid)", "Axiom"]) {
+      await expect
+        .element(page.getByRole("heading", { name, exact: true }))
+        .not.toBeInTheDocument();
+    }
+    await page.getByRole("button", { name: "Add provider instance" }).click();
+    await page.getByRole("radio", { name: "Gemini (Antigravity CLI)" }).click();
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByPlaceholder("e.g. Work").fill("Test");
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByLabelText("CLI executable").fill("/opt/agy/bin/agy");
+    await page.getByRole("button", { name: "Add instance" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        providerInstances: {
+          gemini_test: {
+            driver: ProviderDriverKind.make("gemini"),
+            enabled: true,
+            displayName: "Test",
+            config: { binaryPath: "/opt/agy/bin/agy" },
+          },
+        },
+      });
+    });
+  });
+
+  it("adds Grok API disabled and keeps its paid consent and key controls separate", async () => {
+    const updateSettings = vi.fn<LocalApi["server"]["updateSettings"]>().mockResolvedValue({
+      ...DEFAULT_SERVER_SETTINGS,
+    });
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        setClientSettings: vi.fn().mockResolvedValue(undefined),
+      },
+      server: { updateSettings },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(createBaseServerConfig());
+
+    mounted = await render(
+      <AppAtomRegistryProvider>
+        <ProviderSettingsPanel />
+      </AppAtomRegistryProvider>,
+    );
+
+    await page.getByRole("button", { name: "Add provider instance" }).click();
+    await page.getByRole("radio", { name: "Grok API (paid)" }).click();
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByPlaceholder("e.g. Work").fill("Paid test");
+    await page.getByRole("button", { name: "Next" }).click();
+    await page.getByLabelText("xAI model ID").fill("grok-fixture");
+    await page.getByRole("button", { name: "Add instance" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenLastCalledWith({
+        providerInstances: {
+          grokApi_paid_test: {
+            driver: ProviderDriverKind.make("grokApi"),
+            enabled: false,
+            displayName: "Paid test",
+            config: { model: "grok-fixture" },
+          },
+        },
+      });
+    });
+    await page.getByRole("button", { name: "Open Paid test settings" }).click();
+    await expect
+      .element(page.getByRole("switch", { name: "Allow paid xAI API requests" }))
+      .not.toBeChecked();
+    await page.getByLabelText("xAI API key", { exact: true }).fill("xai-fixture-key");
+    await page.getByRole("button", { name: "Save key" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenLastCalledWith({
+        providerInstances: {
+          grokApi_paid_test: {
+            driver: ProviderDriverKind.make("grokApi"),
+            enabled: false,
+            displayName: "Paid test",
+            config: { model: "grok-fixture" },
+            environment: [{ name: "XAI_API_KEY", value: "xai-fixture-key", sensitive: true }],
+          },
+        },
+      });
+    });
+    await expect.element(page.getByLabelText("xAI API key", { exact: true })).toHaveValue("");
   });
 
   it("keeps LM Studio setup open and reports a rejected settings write", async () => {

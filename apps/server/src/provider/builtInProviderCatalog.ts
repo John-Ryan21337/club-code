@@ -13,6 +13,7 @@ export type ProviderSnapshotSource = {
   readonly driverKind: ProviderDriverKind;
   readonly getSnapshot: ServerProviderShape["getSnapshot"];
   readonly refresh: ServerProviderShape["refresh"];
+  readonly refreshExplicit: ServerProviderShape["refreshExplicit"];
   readonly refreshAccountUsage: ServerProviderShape["refreshAccountUsage"];
   readonly consumeRateLimitResetCredit: ServerProviderShape["consumeRateLimitResetCredit"];
   readonly streamChanges: Stream.Stream<ServerProvider>;

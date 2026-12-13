@@ -173,6 +173,121 @@ describe("UsageStatsPanel", () => {
       .toBeVisible();
   });
 
+  it("shows separate daily usage by role and estimates one model at explicit rates", async () => {
+    const accounting = {
+      provider: "codex",
+      model: "fixture-model",
+      role: "primary",
+      day: snapshot.today.day,
+      inputTokens: 1_000_000,
+      cachedInputTokens: 600_000,
+      cacheWriteInputTokens: 100_000,
+      outputTokens: 200_000,
+      reasoningOutputTokens: 20_000,
+    };
+    usageHarness.reset(
+      {
+        ...snapshot,
+        days: [snapshot.today],
+        tokenBreakdown: [],
+        accountingDays: [
+          accounting,
+          {
+            ...accounting,
+            role: "child",
+            model: "fixture-worker",
+            inputTokens: 350_000,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+          },
+        ],
+      },
+      snapshot,
+    );
+    mounted = await render(<UsageStatsPanel />);
+    await expect.element(page.getByText("60.0% cache reuse")).toBeVisible();
+    await expect.element(page.getByRole("rowheader", { name: /fixture-model/ })).toBeVisible();
+
+    await page.getByLabelText("Day", { exact: true }).selectOptions("2026-07-20");
+    await expect.element(page.getByText("No detailed usage recorded for this day.")).toBeVisible();
+    await page.getByLabelText("Agent role").selectOptions("child");
+    await expect.element(page.getByText("0% cache reuse", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("rowheader", { name: /fixture-worker/ })).toBeVisible();
+    await expect
+      .element(page.getByRole("rowheader", { name: /fixture-model/ }))
+      .not.toBeInTheDocument();
+
+    await page.getByLabelText("Agent role").selectOptions("primary");
+    await page.getByText("API rate calculator", { exact: true }).click();
+    await page
+      .getByLabelText("Provider and model", { exact: true })
+      .selectOptions(page.getByRole("option", { name: "Codex · fixture-model" }));
+    await page.getByRole("button", { name: "Estimate", exact: true }).click();
+    await expect.element(page.getByRole("alert")).toHaveTextContent("Enter a rate");
+    await page.getByLabelText("Uncached input rate").fill("2");
+    await page.getByLabelText("Cache reads rate").fill("0.2");
+    await page.getByLabelText("Cache writes rate").fill("3");
+    await page.getByLabelText("Output rate").fill("10");
+    await page.getByRole("button", { name: "Estimate", exact: true }).click();
+    await expect.element(page.getByText("$3.02", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("$0.98", { exact: true })).toBeVisible();
+  });
+
+  it("shows recorded input when resumed Claude work has no recorded output", async () => {
+    usageHarness.reset(
+      {
+        ...snapshot,
+        days: [snapshot.today],
+        tokenBreakdown: [],
+        accountingDays: [
+          {
+            day: snapshot.today.day,
+            provider: "claudeAgent",
+            model: "fixture-resumed",
+            role: "primary",
+            inputTokens: 1_000_000,
+            cachedInputTokens: 600_000,
+            cacheWriteInputTokens: 100_000,
+            outputTokens: 0,
+            reasoningOutputTokens: 0,
+          },
+        ],
+      },
+      snapshot,
+    );
+
+    mounted = await render(<UsageStatsPanel />);
+    await expect.element(page.getByText(/^Recorded daily tokens/)).toBeVisible();
+    await expect
+      .element(page.getByText(/Claude can report input before output is available/))
+      .toBeVisible();
+    await expect.element(page.getByText(/Primary counts can include delegated work/)).toBeVisible();
+    await expect.element(page.getByText("None recorded", { exact: true }).first()).toBeVisible();
+    await expect
+      .element(page.getByRole("row", { name: /fixture-resumed/ }))
+      .toHaveTextContent("None recorded");
+
+    await page.getByText("API rate calculator", { exact: true }).click();
+    await page
+      .getByLabelText("Provider and model", { exact: true })
+      .selectOptions(page.getByRole("option", { name: "Claude · fixture-resumed", exact: true }));
+    await page.getByLabelText("Uncached input rate").fill("2");
+    await page.getByLabelText("Cache reads rate").fill("0.2");
+    await page.getByLabelText("Cache writes rate").fill("3");
+    await page.getByLabelText("Output rate").fill("10");
+    await page.getByRole("button", { name: "Estimate", exact: true }).click();
+
+    await expect.element(page.getByText("$1.02", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("$0.98", { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/lower bound at your rates/)).toBeVisible();
+    await expect
+      .element(page.getByText(/Days with recorded input and no recorded output \(1\)/))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("Estimated net cache savings on recorded input", { exact: true }))
+      .toBeVisible();
+  });
+
   it("explains that Model Pacing is advisory and requires the usage widget", async () => {
     mounted = await render(<UsageStatsPanel />);
 

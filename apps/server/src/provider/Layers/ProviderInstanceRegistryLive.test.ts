@@ -56,12 +56,14 @@ const makeCodexConfig = (overrides: Partial<CodexSettings>): CodexSettings => ({
   binaryPath: "codex",
   runtimeSource: "system",
   ossMode: false,
+  modelProvider: "openai",
   ossBaseUrl: DEFAULT_LM_STUDIO_BASE_URL,
   homePath: "",
   shadowHomePath: "",
   customModels: [],
   autoCompactTokenLimit: CODEX_DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
   ultraCaching: false,
+  allowPaidUsage: false,
   ...overrides,
 });
 
@@ -73,6 +75,7 @@ const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings =>
   customModels: [],
   launchArgs: "",
   ultraCaching: false,
+  allowPaidUsage: false,
   ...overrides,
 });
 
@@ -80,6 +83,7 @@ it("never offers the cloud login action for Codex OSS", () => {
   expect(
     resolveCodexAuthActions({
       ossMode: true,
+      modelProvider: "openai",
       runtimeSource: "bundled",
       platform: "win32",
     }),
@@ -87,11 +91,26 @@ it("never offers the cloud login action for Codex OSS", () => {
   expect(
     resolveCodexAuthActions({
       ossMode: false,
+      modelProvider: "openai",
       runtimeSource: "bundled",
       platform: "win32",
     }),
   ).toEqual({ login: true });
 });
+
+it.each(["gcp", "amazon-bedrock", "amazon-bedrock-runtime"] as const)(
+  "keeps OpenAI login hidden for %s",
+  (modelProvider) => {
+    expect(
+      resolveCodexAuthActions({
+        ossMode: false,
+        modelProvider,
+        runtimeSource: "bundled",
+        platform: "win32",
+      }),
+    ).toBeUndefined();
+  },
+);
 
 describe("ProviderInstanceRegistryLive — multi-instance codex slice", () => {
   // `ServerConfig.layerTest` needs `FileSystem` to materialize its scratch

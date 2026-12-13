@@ -87,6 +87,8 @@ import type {
   ClientOrchestrationCommand,
   OrchestrationShellSnapshot,
   OrchestrationShellStreamItem,
+  GetThreadAgentConversationsInput,
+  GetThreadAgentConversationsResult,
   OrchestrationThreadTurnActivityPage,
   OrchestrationThreadTurnActivityPageInput,
   OrchestrationThreadTurnWorkLogPresenceInput,
@@ -574,6 +576,8 @@ export interface DesktopBridge {
   getDebugEndpointState: () => Promise<DesktopDebugEndpointState>;
   publishDebugSnapshot: (snapshot: DesktopRendererDebugSnapshot) => Promise<void>;
   getClientSettings: () => Promise<ClientSettings | null>;
+  getSettingsProfileLibrary?: () => Promise<string | null>;
+  setSettingsProfileLibrary?: (document: string) => Promise<void>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   setPowerSaveBlockerState: (state: DesktopPowerSaveBlockerState) => Promise<void>;
   getSavedEnvironmentRegistry: () => Promise<readonly PersistedSavedEnvironmentRecord[]>;
@@ -798,6 +802,9 @@ export interface EnvironmentApi {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
     getDeletedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    getThreadAgentConversations: (
+      input: GetThreadAgentConversationsInput,
+    ) => Promise<GetThreadAgentConversationsResult>;
     getThreadTurnActivityPage: (
       input: OrchestrationThreadTurnActivityPageInput,
     ) => Promise<OrchestrationThreadTurnActivityPage>;

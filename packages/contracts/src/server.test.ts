@@ -41,6 +41,8 @@ function providerPipelineFixture() {
       queuedLiveRecords: 0,
       queuedLiveBytes: 0,
       laggingDisconnectCount: 0,
+      skippedReplayOutputCount: 0,
+      liveOverflowCatchUpCount: 0,
     },
     backendBridge: {
       pendingBytes: 0,

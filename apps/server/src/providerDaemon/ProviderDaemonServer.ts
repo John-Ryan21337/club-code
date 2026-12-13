@@ -10,7 +10,7 @@ import {
   PROVIDER_DAEMON_LEASES_PATH,
   PROVIDER_DAEMON_LIVENESS_PATH,
   PROVIDER_DAEMON_RPC_PATH,
-  ProviderDaemonEventRecord,
+  type ProviderDaemonEventRecord,
   ProviderDaemonLeaseRequest,
   type ProviderDaemonProcessDiagnostic,
   ProviderDaemonRpcRequest,
@@ -24,7 +24,8 @@ import {
   type ProviderRuntimeEvent as ProviderRuntimeEventValue,
   type ProviderRuntimeProcessMode,
 } from "@cafecode/contracts";
-import { PROVIDER_PIPELINE_POLICY, utf8ByteLength } from "@cafecode/shared/providerPipelinePolicy";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
+import { PROVIDER_PIPELINE_POLICY } from "@cafecode/shared/providerPipelinePolicy";
 import {
   addProviderDaemonStreamDiagnostics,
   setProviderDaemonStreamDiagnostics,
@@ -36,6 +37,7 @@ import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -51,6 +53,7 @@ import { SQLITE_BUSY_TIMEOUT_MS } from "../persistence/Layers/Sqlite.ts";
 import { ProviderSupervisorRegistry } from "../providerSupervisor/ProviderSupervisorRegistry.ts";
 import {
   makePersistentProviderDaemonEventJournal,
+  ProviderDaemonJournalInvalidEvent,
   type ProviderDaemonPersistentEventJournal,
 } from "./EventJournal.ts";
 import {
@@ -63,6 +66,12 @@ import {
   summarizeProviderDaemonError,
 } from "./ErrorDiagnostics.ts";
 import { ProviderRuntimeInventory } from "./ProviderRuntimeInventory.ts";
+import {
+  allowsProviderDaemonCompletionChunks,
+  encodeProviderDaemonRecord,
+  providerDaemonRecordLines,
+  type EncodedProviderDaemonRecord,
+} from "./ProviderDaemonRecordFraming.ts";
 
 const MAX_RPC_BODY_BYTES = 5 * 1024 * 1024;
 const PROVIDER_DAEMON_EVENT_JOURNAL_CAPACITY = 50_000;
@@ -71,11 +80,16 @@ const PROVIDER_DAEMON_HEALTH_SNAPSHOT_BACKFILL_EVENT_LIMIT = 20;
 const PROVIDER_DAEMON_HEALTH_RUNTIME_DIAGNOSTIC_EVENT_LIMIT = 20;
 const PROVIDER_DAEMON_RECENT_RPC_FAILURE_LIMIT = 20;
 const PROVIDER_DAEMON_PROCESS_DIAGNOSTIC_LIMIT = 50;
-const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_PERSIST_INTERVAL = 100;
+const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH = 32;
+const PROVIDER_SUPERVISOR_BRIDGE_CURSOR_FLUSH_MS = 500;
+const JOURNAL_RETRY_INITIAL_MS = 250;
+const JOURNAL_RETRY_MAX_MS = 4_000;
+const JOURNAL_DIAGNOSTIC_INTERVAL_MS = 30_000;
+const JOURNAL_PRESSURE_WARNING_FRACTION = 0.8;
+const JOURNAL_ACKNOWLEDGMENT_LAG_WARNING_MS = 60_000;
 
 const decodeRpcRequest = Schema.decodeUnknownEffect(ProviderDaemonRpcRequest);
 const decodeLeaseRequest = Schema.decodeUnknownEffect(ProviderDaemonLeaseRequest);
-const encodeEventRecordJson = Schema.encodeSync(Schema.fromJsonString(ProviderDaemonEventRecord));
 
 class ProviderDaemonListenError extends Data.TaggedError("ProviderDaemonListenError")<{
   readonly cause: unknown;
@@ -838,44 +852,105 @@ function parseAfterCursor(raw: string | null): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
 
-function waitForResponseDrain(response: http.ServerResponse): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const cleanup = (): void => {
-      response.off("drain", onDrain);
-      response.off("close", onClose);
-      response.off("error", onError);
-    };
-    const onDrain = (): void => {
-      cleanup();
-      resolve();
-    };
-    const onClose = (): void => {
-      cleanup();
-      reject(new Error("provider daemon event response closed before drain"));
-    };
-    const onError = (cause: Error): void => {
-      cleanup();
-      reject(cause);
-    };
-    response.once("drain", onDrain);
-    response.once("close", onClose);
-    response.once("error", onError);
-  });
-}
-
-/** Public test seam for the serialized daemon writer's Node drain contract. */
-export async function writeProviderDaemonStreamLine(
+/** Respect backpressure at the exact native write for this frame. */
+export function writeProviderDaemonStreamLine(
   response: http.ServerResponse,
   line: string,
 ): Promise<void> {
-  if (!response.write(line)) {
-    addProviderDaemonStreamDiagnostics({ drainWaitCount: 1 });
-    await waitForResponseDrain(response);
-  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (error?: unknown, fromWriteCallback = false): void => {
+      if (settled) return;
+      settled = true;
+      response.off("close", onClose);
+      if (fromWriteCallback && error != null) {
+        // Node can emit the same error immediately after invoking the write
+        // callback. Keep the listener through that stack before removing it.
+        queueMicrotask(() => response.off("error", onError));
+      } else {
+        response.off("error", onError);
+      }
+      if (error == null) resolve();
+      else reject(error);
+    };
+    const onClose = (): void =>
+      settle(new Error("provider daemon event response closed before the write completed"));
+    const onError = (error: Error): void => settle(error);
+    if (response.destroyed || response.writableEnded || response.closed) {
+      onClose();
+      return;
+    }
+    response.once("close", onClose);
+    response.once("error", onError);
+    try {
+      // A backpressured write can finish without a response-level drain.
+      // Keep the fast path when the native buffer accepts the frame.
+      const accepted = response.write(line, (error) => settle(error, true));
+      if (accepted) settle();
+      else addProviderDaemonStreamDiagnostics({ drainWaitCount: 1 });
+    } catch (error) {
+      settle(error ?? new Error("provider daemon event response write failed"));
+    }
+  });
 }
 
 function yieldProviderStreamTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+const REPLAY_WARNING_INTERVAL_MS = 30_000;
+const REPLAY_LAG_WARNING_CURSORS = 8_192;
+const replayWarningTimes = new WeakMap<
+  ProviderDaemonPersistentEventJournal,
+  { lagAt: number; retentionProbeAt: number }
+>();
+
+function reportReplayPosition(
+  journal: ProviderDaemonPersistentEventJournal & {
+    readonly retentionSnapshot?: Effect.Effect<{
+      readonly acknowledgedPrunedThrough: number;
+      readonly disposablePrunedThrough: number;
+    }>;
+  },
+  afterCursor: number,
+  replayBoundaryCursor: number,
+) {
+  return Effect.gen(function* () {
+    const now = performance.now();
+    let times = replayWarningTimes.get(journal);
+    if (!times) {
+      times = { lagAt: -Infinity, retentionProbeAt: -Infinity };
+      replayWarningTimes.set(journal, times);
+    }
+    // Cursors can interleave across journals. Their distance is a pressure
+    // signal, and says nothing about how many records are missing.
+    const cursorDistance = replayBoundaryCursor - afterCursor;
+    if (
+      cursorDistance >= REPLAY_LAG_WARNING_CURSORS &&
+      now - times.lagAt >= REPLAY_WARNING_INTERVAL_MS
+    ) {
+      times.lagAt = now;
+      yield* Effect.logWarning("provider daemon replay has a large cursor backlog", {
+        afterCursor,
+        replayBoundaryCursor,
+        cursorDistance,
+      });
+    }
+    if (journal.retentionSnapshot && now - times.retentionProbeAt >= REPLAY_WARNING_INTERVAL_MS) {
+      times.retentionProbeAt = now;
+      const retention = yield* journal.retentionSnapshot;
+      if (
+        afterCursor <
+        Math.max(retention.acknowledgedPrunedThrough, retention.disposablePrunedThrough)
+      ) {
+        yield* Effect.logWarning("provider daemon replay starts before journal retention", {
+          afterCursor,
+          acknowledgedPrunedThrough: retention.acknowledgedPrunedThrough,
+          disposablePrunedThrough: retention.disposablePrunedThrough,
+        });
+      }
+    }
+  });
 }
 
 export async function handleProviderDaemonEventStream(
@@ -886,51 +961,45 @@ export async function handleProviderDaemonEventStream(
   runJournalEffect: <A>(effect: Effect.Effect<A>) => Promise<A>,
   onCleanup: () => void,
 ): Promise<void> {
-  response.writeHead(200, {
-    "content-type": "application/x-ndjson; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    connection: "keep-alive",
-  });
-
-  type QueuedRecord = {
-    readonly record: ProviderDaemonEventRecord;
-    readonly line: string;
-    readonly bytes: number;
-  };
-  const liveQueue: QueuedRecord[] = [];
+  const allowChunks = allowsProviderDaemonCompletionChunks(
+    new URL(request.url ?? "/", "http://localhost"),
+  );
+  const liveQueue: EncodedProviderDaemonRecord[] = [];
   let liveQueueBytes = 0;
   let active = true;
   let cleaned = false;
   let wakeWriter: (() => void) | null = null;
   let unsubscribe: (() => void) | null = null;
   let replayBoundaryCursor: number | null = null;
+  // Durable catch-up mode. The journal invokes listeners only after the
+  // SQLite INSERT has returned the record's cursor, so every live record is
+  // already replayable from `provider_daemon_events`. When a slow consumer
+  // overflows the finite in-memory live queue we therefore drop the queued
+  // copies and remember only the newest observed cursor; the writer pages the
+  // same records back from SQLite. Disconnecting here instead (the previous
+  // behaviour) forced the backend through a 500 ms reconnect sleep, a new
+  // boundary query, and a replay that refilled the live queue during command
+  // output floods, so the bridge spent about half its time reconnecting and
+  // ingestion fell tens of thousands of events behind the daemon.
+  let catchUpThroughCursor: number | null = null;
 
   const cleanup = (cause?: unknown): void => {
     if (cleaned) return;
     cleaned = true;
     active = false;
+    request.off("aborted", onRequestAborted);
     unsubscribe?.();
+    liveQueue.length = 0;
+    liveQueueBytes = 0;
     setProviderDaemonStreamDiagnostics({ queuedLiveRecords: 0, queuedLiveBytes: 0 });
     onCleanup();
     wakeWriter?.();
     wakeWriter = null;
     if (cause !== undefined && !response.destroyed) {
       response.destroy(cause instanceof Error ? cause : new Error(String(cause)));
-    } else if (!response.destroyed && !response.writableEnded) {
+    } else if (!response.destroyed && !response.writableEnded && !response.closed) {
       response.end();
     }
-  };
-
-  const encodeRecord = (record: ProviderDaemonEventRecord): QueuedRecord => {
-    const line = `${encodeEventRecordJson(record)}\n`;
-    const bytes = utf8ByteLength(line);
-    if (bytes > PROVIDER_PIPELINE_POLICY.ndjsonMaxLineBytes) {
-      throw new RangeError(
-        `provider daemon event record exceeds ${PROVIDER_PIPELINE_POLICY.ndjsonMaxLineBytes} bytes`,
-      );
-    }
-    return { record, line, bytes };
   };
 
   const enqueueLive = (record: ProviderDaemonEventRecord): void => {
@@ -943,22 +1012,38 @@ export async function handleProviderDaemonEventStream(
     if (replayBoundaryCursor !== null && record.cursor <= replayBoundaryCursor) {
       return;
     }
+    if (catchUpThroughCursor !== null) {
+      // Already catching up from SQLite: track only the high-water cursor so
+      // memory stays constant however far the consumer lags.
+      catchUpThroughCursor = Math.max(catchUpThroughCursor, record.cursor);
+      wakeWriter?.();
+      wakeWriter = null;
+      return;
+    }
     try {
-      const queued = encodeRecord(record);
+      const queued = encodeProviderDaemonRecord(record);
       // While the boundary snapshot is still being read, most of what arrives
       // here is replay responsibility that will be purged once the cursor is
       // known. Counting it toward the finite live limit turned a slow boundary
       // query under SQLite contention into a lagging disconnect before the
-      // stream had written a byte, i.e. the reconnect loop this handler exists
-      // to prevent. Keep a wider, still finite, allowance until then.
+      // stream had written a byte. Keep a wider, still finite, allowance
+      // until then so ordinary boundary latency does not trigger catch-up.
       const liveLimitMultiplier = replayBoundaryCursor === null ? 4 : 1;
       if (
         liveQueue.length >= PROVIDER_PIPELINE_POLICY.daemonWriterMaxRecords * liveLimitMultiplier ||
         liveQueueBytes + queued.bytes >
           PROVIDER_PIPELINE_POLICY.daemonWriterMaxBytes * liveLimitMultiplier
       ) {
-        addProviderDaemonStreamDiagnostics({ laggingDisconnectCount: 1 });
-        cleanup(new Error("provider daemon event stream live queue exceeded its finite limit"));
+        // The queued records and this one are durable (see
+        // `catchUpThroughCursor`). Release their memory and let the writer
+        // page them back from SQLite on this same response.
+        catchUpThroughCursor = record.cursor;
+        liveQueue.length = 0;
+        liveQueueBytes = 0;
+        addProviderDaemonStreamDiagnostics({ liveOverflowCatchUpCount: 1 });
+        setProviderDaemonStreamDiagnostics({ queuedLiveRecords: 0, queuedLiveBytes: 0 });
+        wakeWriter?.();
+        wakeWriter = null;
         return;
       }
       liveQueue.push(queued);
@@ -974,21 +1059,51 @@ export async function handleProviderDaemonEventStream(
     }
   };
 
-  const writeQueued = async (queued: QueuedRecord): Promise<void> => {
-    await writeProviderDaemonStreamLine(response, queued.line);
+  const writeQueued = async (
+    queued: EncodedProviderDaemonRecord,
+    accountWork: (bytes: number) => Promise<void>,
+  ): Promise<number> => {
+    let bytes = 0;
+    for (const frame of providerDaemonRecordLines(queued, allowChunks)) {
+      await writeProviderDaemonStreamLine(response, frame.line);
+      bytes += frame.bytes;
+      await accountWork(frame.bytes);
+    }
+    return bytes;
   };
 
   const waitForLive = (): Promise<void> => {
-    if (!active || liveQueue.length > 0) return Promise.resolve();
+    if (!active || liveQueue.length > 0 || catchUpThroughCursor !== null) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       wakeWriter = resolve;
     });
   };
 
-  request.once("aborted", () => cleanup());
-  response.once("close", () => cleanup());
+  const onRequestAborted = (): void => cleanup();
+  const onResponseError = (cause: Error): void => cleanup(cause);
+  const onResponseClose = (): void => {
+    response.off("error", onResponseError);
+    cleanup();
+  };
+  if (response.destroyed || response.writableEnded || response.closed) {
+    cleanup();
+    return;
+  }
+  request.once("aborted", onRequestAborted);
+  response.once("close", onResponseClose);
+  // Accepted writes can report an asynchronous error while no write is pending.
+  response.on("error", onResponseError);
 
   try {
+    response.writeHead(200, {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      connection: "keep-alive",
+    });
+    if (!active) return;
     // Subscribe before capturing the high-water cursor. A record committed
     // during the SQL snapshot is then guaranteed to be represented by replay,
     // the live listener, or both. Boundary acquisition is inside this guarded
@@ -1009,6 +1124,10 @@ export async function handleProviderDaemonEventStream(
       return;
     }
     replayBoundaryCursor = replaySubscription.replayBoundaryCursor;
+    const requestedCursor = Math.max(0, Math.trunc(afterCursor));
+    void runJournalEffect(
+      reportReplayPosition(journal, requestedCursor, replayBoundaryCursor),
+    ).catch(() => {});
 
     // Listener callbacks can race boundary capture and temporarily enter the
     // queue before `replayBoundaryCursor` is assigned. Remove only records that
@@ -1016,7 +1135,7 @@ export async function handleProviderDaemonEventStream(
     // record in original cursor order.
     if (liveQueue.length > 0) {
       const newerRecords = liveQueue.filter(
-        (queued) => queued.record.cursor > replaySubscription.replayBoundaryCursor,
+        (queued) => queued.cursor > replaySubscription.replayBoundaryCursor,
       );
       liveQueue.splice(0, liveQueue.length, ...newerRecords);
       liveQueueBytes = newerRecords.reduce((total, queued) => total + queued.bytes, 0);
@@ -1026,7 +1145,7 @@ export async function handleProviderDaemonEventStream(
       });
     }
 
-    let cursor = Math.max(0, Math.trunc(afterCursor));
+    let cursor = requestedCursor;
     let turnRecords = 0;
     let turnBytes = 0;
     let turnStartedAt = performance.now();
@@ -1045,33 +1164,66 @@ export async function handleProviderDaemonEventStream(
       }
     };
 
+    // Writes durable pages after `cursor` up to `throughCursor()`, which is
+    // re-read per page so catch-up can extend while records keep arriving.
+    // Returns the bound of the final empty page: SQLite retains nothing in
+    // (`cursor`, bound]. Rows in that range that bounded journal pruning
+    // removed are skipped exactly as a reconnecting client would skip them.
+    const replayDurableThrough = async (throughCursor: () => number): Promise<number> => {
+      for (;;) {
+        if (!active) return cursor;
+        const bound = throughCursor();
+        if (journal.commandReplayPrefix && bound - cursor > 2_048) {
+          const prefix = await runJournalEffect(journal.commandReplayPrefix(cursor, bound));
+          if (!active) return cursor;
+          if (prefix.skipped > 0) {
+            addProviderDaemonStreamDiagnostics({ skippedReplayOutputCount: prefix.skipped });
+            cursor = prefix.cursor;
+            await yieldProviderStreamTurn();
+            continue;
+          }
+        }
+        const page = await runJournalEffect(
+          journal.replayPageThrough(
+            cursor,
+            bound,
+            PROVIDER_PIPELINE_POLICY.daemonReplayPageRecords,
+          ),
+        );
+        if (page.length === 0) return bound;
+        addProviderDaemonStreamDiagnostics({ replayPageCount: 1 });
+        for (const record of page) {
+          if (!active) return cursor;
+          if (record.cursor <= cursor) continue;
+          const queued = encodeProviderDaemonRecord(record);
+          const bytes = await writeQueued(queued, accountWork);
+          addProviderDaemonStreamDiagnostics({ replayRecordCount: 1, replayBytes: bytes });
+          cursor = record.cursor;
+        }
+      }
+    };
+
     // Replay is deliberately capped at the captured high-water cursor. Without
     // this bound a busy provider can keep extending historical replay while
     // the same records accumulate in the live queue.
-    for (;;) {
-      if (!active) break;
-      const page = await runJournalEffect(
-        journal.replayPageThrough(
-          cursor,
-          replaySubscription.replayBoundaryCursor,
-          PROVIDER_PIPELINE_POLICY.daemonReplayPageRecords,
-        ),
-      );
-      if (page.length === 0) break;
-      addProviderDaemonStreamDiagnostics({ replayPageCount: 1 });
-      for (const record of page) {
-        if (!active) return;
-        if (record.cursor <= cursor) continue;
-        const queued = encodeRecord(record);
-        addProviderDaemonStreamDiagnostics({ replayRecordCount: 1, replayBytes: queued.bytes });
-        await writeQueued(queued);
-        cursor = record.cursor;
-        await accountWork(queued.bytes);
-      }
-    }
+    const initialBoundary = replaySubscription.replayBoundaryCursor;
+    await replayDurableThrough(() => initialBoundary);
 
     for (;;) {
       if (!active) break;
+      if (catchUpThroughCursor !== null) {
+        // Live-queue overflow: page the dropped records back from SQLite.
+        // Listener callbacks keep raising `catchUpThroughCursor` meanwhile.
+        const drainedThrough = await replayDurableThrough(() => catchUpThroughCursor ?? cursor);
+        if (!active) break;
+        // This check and the mode switch run synchronously after the last
+        // empty page, so no listener callback can interleave: any record
+        // published from here on is queued live, and every earlier one was
+        // covered by replay. If the bound advanced during the final page
+        // query, loop and replay the remainder before resuming live mode.
+        if (catchUpThroughCursor !== null && catchUpThroughCursor > drainedThrough) continue;
+        catchUpThroughCursor = null;
+      }
       while (liveQueue.length > 0) {
         const queued = liveQueue.shift();
         if (queued === undefined) break;
@@ -1080,10 +1232,9 @@ export async function handleProviderDaemonEventStream(
           queuedLiveRecords: liveQueue.length,
           queuedLiveBytes: liveQueueBytes,
         });
-        if (queued.record.cursor <= cursor) continue;
-        await writeQueued(queued);
-        cursor = queued.record.cursor;
-        await accountWork(queued.bytes);
+        if (queued.cursor <= cursor) continue;
+        await writeQueued(queued, accountWork);
+        cursor = queued.cursor;
       }
       await waitForLive();
     }
@@ -1129,6 +1280,43 @@ export const runProviderDaemonServer = (
       capacity: PROVIDER_DAEMON_EVENT_JOURNAL_CAPACITY,
       ownerKey: mode,
     });
+    const readJournalRetention =
+      journal.retentionSnapshot?.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.succeed(undefined),
+        ),
+      ) ?? Effect.succeed(undefined);
+    if (journal.retentionSnapshot) {
+      yield* Effect.sleep(Duration.millis(JOURNAL_DIAGNOSTIC_INTERVAL_MS)).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const retention = yield* readJournalRetention;
+            if (!retention) return;
+            const now = DateTime.toEpochMillis(yield* DateTime.now);
+            const oldestUnacknowledgedAgeMs = retention.oldestUnacknowledgedAt
+              ? Math.max(0, now - Date.parse(retention.oldestUnacknowledgedAt))
+              : 0;
+            if (
+              retention.protectedEventCount >=
+                retention.rowLimit * JOURNAL_PRESSURE_WARNING_FRACTION ||
+              retention.retainedBytes >= retention.byteLimit * JOURNAL_PRESSURE_WARNING_FRACTION ||
+              oldestUnacknowledgedAgeMs >= JOURNAL_ACKNOWLEDGMENT_LAG_WARNING_MS
+            ) {
+              yield* Effect.logWarning("provider daemon journal retention is under pressure", {
+                protectedEventCount: retention.protectedEventCount,
+                retainedBytes: retention.retainedBytes,
+                rowLimit: retention.rowLimit,
+                byteLimit: retention.byteLimit,
+                pendingPublishCount: retention.pendingPublishCount,
+                oldestUnacknowledgedAgeMs,
+              });
+            }
+          }),
+        ),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
     const commandLedger = yield* makeProviderDaemonCommandLedger({ ownerKey: mode });
     const leases = new Map<string, ProviderDaemonLease>();
     const rpcMetrics = initialRpcMetrics();
@@ -1136,9 +1324,16 @@ export const runProviderDaemonServer = (
     let nextActiveRpcId = 0;
     const shouldPersistSupervisorBridgeCursor =
       mode === "provider-daemon" && options.supervisorProcess !== undefined;
+    const supervisorBridgeWrite = Semaphore.makeUnsafe(1);
     let lastPersistedSupervisorBridgeCursor = 0;
+    let pendingSupervisorBridgeRecords = 0;
     let pendingSupervisorBridgeCursor = 0;
     let activeStreamCount = 0;
+    const nextJournalWarningAt = {
+      append: 0,
+      "supervisor-checkpoint": 0,
+      malformed: 0,
+    };
 
     if (shouldPersistSupervisorBridgeCursor) {
       const supervisorBridgeCursorRows = (yield* sql`
@@ -1147,11 +1342,8 @@ export const runProviderDaemonServer = (
         WHERE projector = ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}
         LIMIT 1
       `.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("provider supervisor bridge cursor read failed", {
-            projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-            cause: Cause.pretty(cause),
-          }).pipe(Effect.as([])),
+        Effect.catch(() =>
+          Effect.logWarning("provider supervisor bridge cursor read failed").pipe(Effect.as([])),
         ),
       )) as unknown as ReadonlyArray<{ readonly lastAppliedSequence: number }>;
       const lastAppliedSequence = supervisorBridgeCursorRows[0]?.lastAppliedSequence;
@@ -1161,67 +1353,76 @@ export const runProviderDaemonServer = (
       }
     }
 
-    const persistSupervisorBridgeCursor = (
-      cursor: number,
-      options?: { readonly force?: boolean },
-    ): Effect.Effect<void> =>
+    const retryJournalWrite = <A, E>(
+      write: Effect.Effect<A, E>,
+      stage: "append" | "supervisor-checkpoint",
+      discardMalformed = false,
+    ): Effect.Effect<A | undefined, E> =>
       Effect.gen(function* () {
-        if (!shouldPersistSupervisorBridgeCursor) {
-          return;
+        let delayMs = JOURNAL_RETRY_INITIAL_MS;
+        for (;;) {
+          const result = yield* Effect.exit(write);
+          if (Exit.isSuccess(result)) return result.value;
+          const { cause } = result;
+          if (Cause.hasInterruptsOnly(cause)) return yield* Effect.failCause(cause);
+          const now = performance.now();
+          if (
+            discardMalformed &&
+            cause.reasons.length > 0 &&
+            cause.reasons.every(
+              (reason) =>
+                Cause.isDieReason(reason) &&
+                reason.defect instanceof ProviderDaemonJournalInvalidEvent,
+            )
+          ) {
+            if (now >= nextJournalWarningAt.malformed) {
+              nextJournalWarningAt.malformed = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
+              yield* Effect.logWarning("provider daemon rejected an invalid runtime event");
+            }
+            return undefined;
+          }
+          if (now >= nextJournalWarningAt[stage]) {
+            nextJournalWarningAt[stage] = now + JOURNAL_DIAGNOSTIC_INTERVAL_MS;
+            yield* Effect.logWarning("provider daemon journal write delayed; retrying in order", {
+              stage,
+              retryDelayMs: delayMs,
+            });
+          }
+          yield* Effect.sleep(Duration.millis(delayMs));
+          delayMs = Math.min(delayMs * 2, JOURNAL_RETRY_MAX_MS);
         }
+      });
 
-        const normalizedCursor = Number.isFinite(cursor) ? Math.max(0, Math.trunc(cursor)) : 0;
-        if (normalizedCursor <= lastPersistedSupervisorBridgeCursor) {
-          return;
-        }
-
-        pendingSupervisorBridgeCursor = Math.max(pendingSupervisorBridgeCursor, normalizedCursor);
-        const shouldPersist =
-          options?.force === true ||
-          pendingSupervisorBridgeCursor - lastPersistedSupervisorBridgeCursor >=
-            PROVIDER_SUPERVISOR_BRIDGE_CURSOR_PERSIST_INTERVAL;
-        if (!shouldPersist) {
-          return;
-        }
-
-        const cursorToPersist = pendingSupervisorBridgeCursor;
-        const updatedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* sql`
-          INSERT INTO projection_state (
-            projector,
-            last_applied_sequence,
-            updated_at
-          )
-          VALUES (
-            ${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR},
-            ${cursorToPersist},
-            ${updatedAt}
-          )
+    // The same gate owns cursor updates from incoming rows and the idle flush.
+    // A failed checkpoint must hold the publisher until that exact boundary is
+    // durable. Rows below the pending boundary have already been journaled.
+    const persistSupervisorBridgeCursor = Effect.gen(function* () {
+      const cursor = pendingSupervisorBridgeCursor;
+      if (cursor <= lastPersistedSupervisorBridgeCursor) return;
+      const updatedAt = DateTime.formatIso(yield* DateTime.now);
+      yield* retryJournalWrite(
+        sql`
+          INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+          VALUES (${PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR}, ${cursor}, ${updatedAt})
           ON CONFLICT (projector)
           DO UPDATE SET
             last_applied_sequence = excluded.last_applied_sequence,
             updated_at = excluded.updated_at
-        `.pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              lastPersistedSupervisorBridgeCursor = cursorToPersist;
-            }),
-          ),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("provider supervisor bridge cursor persist failed", {
-              projector: PROVIDER_SUPERVISOR_RUNTIME_CURSOR_PROJECTOR,
-              cursor: cursorToPersist,
-              cause: Cause.pretty(cause),
-            }),
-          ),
-        );
-      });
-    // Do not force-persist this cursor from a Scope finalizer. During desktop
-    // teardown the SQLite service can finalize before server finalizers run,
-    // which turns a harmless shutdown into a noisy warning. The normal
-    // 100-event persistence interval is smaller than the 1000-event replay
-    // overlap, so a clean or abrupt restart still replays enough supervisor
-    // events for the daemon journal to fill any tail gap idempotently.
+          WHERE projection_state.last_applied_sequence < excluded.last_applied_sequence
+        `,
+        "supervisor-checkpoint",
+      );
+      lastPersistedSupervisorBridgeCursor = cursor;
+      pendingSupervisorBridgeRecords = 0;
+    }).pipe(Effect.orDie);
+
+    if (shouldPersistSupervisorBridgeCursor) {
+      yield* Effect.sleep(Duration.millis(PROVIDER_SUPERVISOR_BRIDGE_CURSOR_FLUSH_MS)).pipe(
+        Effect.andThen(supervisorBridgeWrite.withPermit(persistSupervisorBridgeCursor)),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
 
     const appendRecentRpcFailure = (failure: ProviderDaemonRecentRpcFailure): void => {
       rpcMetrics.recentFailures.push(failure);
@@ -1253,49 +1454,49 @@ export const runProviderDaemonServer = (
     );
 
     const publishRuntimeEventsToJournal = Effect.gen(function* () {
-      // The provider daemon journal is the durable handoff between long-lived
-      // provider runtime processes and the backend/UI projections. A single bad
-      // event, transient SQLite failure, or broken client listener must not kill
-      // this bridge: provider adapters can continue producing events for hours,
-      // and losing the journal consumer makes turns appear stuck even though the
-      // provider completed. Keep per-event failures local, and restart the
-      // subscription if the stream itself terminates unexpectedly.
+      // Keep the current event at the head of the subscription until its
+      // durable write (and any due checkpoint) succeeds. Retry the subscription
+      // only if the stream itself terminates.
       while (true) {
-        yield* Stream.runForEach(providerService.streamEvents, (event) =>
-          journal.publish(event).pipe(
-            Effect.tap(() => {
-              const supervisorCursor = readProviderDaemonRuntimeEventCursor(event);
-              return supervisorCursor === undefined
-                ? Effect.void
-                : persistSupervisorBridgeCursor(supervisorCursor);
-            }),
-            Effect.tap(() =>
-              Effect.sync(() => options.onRuntimeEventJournaled?.(event)).pipe(Effect.ignoreCause),
-            ),
-            Effect.catchCause((cause) => {
-              if (Cause.hasInterruptsOnly(cause)) {
-                return Effect.failCause(cause);
+        yield* Effect.gen(function* () {
+          const canonicalEvents = providerService.subscribeCanonicalEvents
+            ? yield* providerService.subscribeCanonicalEvents()
+            : providerService.streamEvents;
+          yield* Stream.runForEach(canonicalEvents, (event) => {
+            const supervisorCursor = readProviderDaemonRuntimeEventCursor(event);
+            return Effect.gen(function* () {
+              // Appending can wait for downstream coverage. The idle flush must
+              // still acknowledge supervisor rows the daemon has already stored.
+              const appended = yield* retryJournalWrite(
+                journal.publish(event),
+                "append",
+                supervisorCursor === undefined,
+              );
+              if (appended === undefined) return;
+              if (shouldPersistSupervisorBridgeCursor && supervisorCursor !== undefined) {
+                yield* supervisorBridgeWrite.withPermit(
+                  Effect.gen(function* () {
+                    if (supervisorCursor <= pendingSupervisorBridgeCursor) return;
+                    pendingSupervisorBridgeCursor = supervisorCursor;
+                    pendingSupervisorBridgeRecords += 1;
+                    if (pendingSupervisorBridgeRecords >= PROVIDER_SUPERVISOR_BRIDGE_CURSOR_BATCH) {
+                      yield* persistSupervisorBridgeCursor;
+                    }
+                  }),
+                );
               }
-              return Effect.logWarning("provider daemon runtime event journal publish failed", {
-                provider: event.provider,
-                providerInstanceId: event.providerInstanceId,
-                threadId: event.threadId,
-                turnId: event.turnId,
-                eventId: event.eventId,
-                eventType: event.type,
-                cause: Cause.pretty(cause),
-              });
-            }),
-            Effect.asVoid,
-          ),
-        ).pipe(
+              yield* Effect.sync(() => options.onRuntimeEventJournaled?.(event)).pipe(
+                Effect.ignoreCause,
+              );
+            });
+          });
+        }).pipe(
+          Effect.scoped,
           Effect.catchCause((cause) => {
             if (Cause.hasInterruptsOnly(cause)) {
               return Effect.failCause(cause);
             }
-            return Effect.logWarning("provider daemon runtime event stream stopped", {
-              cause: Cause.pretty(cause),
-            });
+            return Effect.logWarning("provider daemon runtime event stream stopped; resubscribing");
           }),
         );
         yield* Effect.sleep(Duration.millis(500));
@@ -1365,6 +1566,11 @@ export const runProviderDaemonServer = (
             writeJson(response, 401, { error: "unauthorized" });
             return;
           }
+          if (url.searchParams.get("cursorOnly") === "1") {
+            const eventCursor = await runProviderEffect(journal.latestCursor);
+            writeJson(response, 200, { eventCursor });
+            return;
+          }
           const health = await runProviderEffect(
             Effect.gen(function* () {
               const [sessions, inventorySnapshot] = yield* Effect.all([
@@ -1372,6 +1578,7 @@ export const runProviderDaemonServer = (
                 runtimeInventory.snapshot,
               ]);
               const journalSnapshot = yield* journal.snapshot;
+              const journalRetention = yield* readJournalRetention;
               const recentEventRecords = yield* journal.replayAfter(
                 Math.max(
                   0,
@@ -1401,6 +1608,7 @@ export const runProviderDaemonServer = (
                 transport,
                 activeStreamCount,
                 retainedEventCount: journalSnapshot.retainedEventCount,
+                ...(journalRetention ? { journalRetention } : {}),
                 oldestEventCursor: journalSnapshot.oldestCursor,
                 newestEventCursor: journalSnapshot.newestCursor,
                 leaseCount: leases.size,

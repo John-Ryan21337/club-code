@@ -225,6 +225,7 @@ const stagePublishedDesktopRuntime = Effect.fn("stagePublishedDesktopRuntime")(f
   const desktopDir = path.join(repoRoot, "apps/desktop");
   const requiredPaths = [
     path.join(serverDist, "bin.mjs"),
+    path.join(serverDist, "sqlite-worker.mjs"),
     path.join(serverDist, "client/index.html"),
     path.join(desktopDir, "dist-electron/main.cjs"),
     path.join(desktopDir, "dist-electron/preload.cjs"),
@@ -314,7 +315,12 @@ const assertPublishBuildAssets = Effect.fn("assertPublishBuildAssets")(function*
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
 
-  for (const relPath of ["dist/bin.mjs", "dist/launcher.mjs", "dist/client/index.html"]) {
+  for (const relPath of [
+    "dist/bin.mjs",
+    "dist/launcher.mjs",
+    "dist/sqlite-worker.mjs",
+    "dist/client/index.html",
+  ]) {
     const abs = path.join(serverDir, relPath);
     if (!(yield* fs.exists(abs))) {
       return yield* new CliError({
@@ -330,7 +336,7 @@ const assertServerRuntimeBuildAssets = Effect.fn("assertServerRuntimeBuildAssets
   const path = yield* Path.Path;
   const fs = yield* FileSystem.FileSystem;
 
-  for (const relPath of ["dist/bin.mjs", "dist/launcher.mjs"]) {
+  for (const relPath of ["dist/bin.mjs", "dist/launcher.mjs", "dist/sqlite-worker.mjs"]) {
     const abs = path.join(serverDir, relPath);
     if (!(yield* fs.exists(abs))) {
       return yield* new CliError({
@@ -389,8 +395,10 @@ const assertPublishPrepared = Effect.fn("assertPublishPrepared")(function* (serv
   for (const relPath of [
     "dist/bin.mjs",
     "dist/launcher.mjs",
+    "dist/sqlite-worker.mjs",
     "dist/client/index.html",
     "dist/apps/server/dist/bin.mjs",
+    "dist/apps/server/dist/sqlite-worker.mjs",
     "dist/apps/server/dist/client/index.html",
     "dist/apps/desktop/dist-electron/main.cjs",
     "dist/apps/desktop/scripts/start-electron.mjs",
@@ -430,6 +438,9 @@ const assertPublishPrepared = Effect.fn("assertPublishPrepared")(function* (serv
 
   yield* assertLocalServerBundleImportsPresent(
     path.join(serverDir, "dist/apps/server/dist/bin.mjs"),
+  );
+  yield* assertLocalServerBundleImportsPresent(
+    path.join(serverDir, "dist/apps/server/dist/sqlite-worker.mjs"),
   );
 });
 

@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { isStaleInactiveSessionSnapshot } from "../sessionSnapshot.ts";
 
 import { toPersistenceSqlError, type ProjectionRepositoryError } from "../../persistence/Errors.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
@@ -610,7 +611,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           checkpoint_turn_count,
           checkpoint_ref,
           checkpoint_status,
-          checkpoint_files_json
+          checkpoint_files_json,
+          terminal_reconciled
         )
         SELECT
           ${input.targetThreadId},
@@ -652,7 +654,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           checkpoint_turn_count,
           checkpoint_ref,
           checkpoint_status,
-          checkpoint_files_json
+          checkpoint_files_json,
+          terminal_reconciled
         FROM projection_turns
         WHERE thread_id = ${input.sourceThreadId}
           AND turn_id IS NOT NULL
@@ -1271,6 +1274,19 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.session-terminal-reconciled": {
+          const row = yield* projectionThreadRepository.getById({
+            threadId: event.payload.threadId,
+          });
+          if (Option.isSome(row) && row.value.latestTurnId === event.payload.turnId) {
+            yield* projectionThreadRepository.upsert({
+              ...row.value,
+              updatedAt: maxIso(row.value.updatedAt, event.occurredAt),
+            });
+          }
+          return;
+        }
+
         case "thread.session-set": {
           const existingRow = yield* projectionThreadRepository.getById({
             threadId: event.payload.threadId,
@@ -1405,11 +1421,6 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     )(function* (event, attachmentSideEffects) {
       switch (event.type) {
         case "thread.message-sent": {
-          const existingMessage = yield* projectionThreadMessageRepository.getByThreadAndMessageId({
-            threadId: event.payload.threadId,
-            messageId: event.payload.messageId,
-          });
-          const previousMessage = Option.getOrUndefined(existingMessage);
           const eventTurn =
             event.payload.turnId === null
               ? Option.none<ProjectionTurnById>()
@@ -1417,9 +1428,28 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
                   threadId: event.payload.threadId,
                   turnId: event.payload.turnId,
                 });
-          const terminalTurnCompletedAt = completedAtForTerminalTurn(
-            Option.getOrUndefined(eventTurn),
-          );
+          const turn = Option.getOrUndefined(eventTurn);
+          if (
+            isStreamingAssistantMessageEvent(event) &&
+            (turn === undefined || !isTerminalTurnState(turn.state)) &&
+            event.payload.attachments === undefined
+          ) {
+            const appended = yield* projectionThreadMessageRepository.tryAppendStreamingDelta({
+              messageId: event.payload.messageId,
+              threadId: event.payload.threadId,
+              turnId: event.payload.turnId,
+              deltaText: event.payload.text,
+              createdAt: event.payload.createdAt,
+              updatedAt: event.payload.updatedAt,
+            });
+            if (appended) return;
+          }
+          const terminalTurnCompletedAt = completedAtForTerminalTurn(turn);
+          const existingMessage = yield* projectionThreadMessageRepository.getByThreadAndMessageId({
+            threadId: event.payload.threadId,
+            messageId: event.payload.messageId,
+          });
+          const previousMessage = Option.getOrUndefined(existingMessage);
           const streamingReplayForTerminalTurn =
             event.payload.streaming && terminalTurnCompletedAt !== null;
           const shouldKeepCompletedMessageText =
@@ -1538,6 +1568,15 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.session-terminal-reconciled": {
+          yield* closeStreamingMessagesForTerminalTurn({
+            threadId: event.payload.threadId,
+            turnId: event.payload.turnId,
+            updatedAt: event.payload.completedAt,
+          });
+          return;
+        }
+
         case "thread.session-set": {
           if (
             event.payload.session.activeTurnId !== null ||
@@ -1551,7 +1590,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
             threadId: event.payload.threadId,
           });
-          if (Option.isNone(existingSession) || existingSession.value.activeTurnId === null) {
+          if (
+            Option.isNone(existingSession) ||
+            existingSession.value.activeTurnId === null ||
+            isStaleInactiveSessionSnapshot(event.payload.session, existingSession.value)
+          ) {
             return;
           }
           yield* closeStreamingMessagesForTerminalTurn({
@@ -1784,6 +1827,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
       "applyThreadSessionsProjection",
     )(function* (event, _attachmentSideEffects) {
       if (event.type === "thread.turn-start-requested") {
+        if (event.payload.priorActiveTurnId !== undefined) return;
         const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
           threadId: event.payload.threadId,
         });
@@ -1891,6 +1935,26 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         });
         return;
       }
+      if (event.type === "thread.session-terminal-reconciled") {
+        const { threadId, turnId, session, expectedSessionUpdatedAt } = event.payload;
+        const existing = yield* projectionThreadSessionRepository.getByThreadId({ threadId });
+        if (
+          Option.isSome(existing) &&
+          existing.value.activeTurnId === turnId &&
+          existing.value.status === "running" &&
+          existing.value.updatedAt === expectedSessionUpdatedAt &&
+          existing.value.providerName === session.providerName &&
+          existing.value.providerInstanceId === session.providerInstanceId
+        ) {
+          yield* projectionThreadSessionRepository.upsert({
+            ...existing.value,
+            status: session.status,
+            activeTurnId: null,
+            updatedAt: session.updatedAt,
+          });
+        }
+        return;
+      }
       if (event.type !== "thread.session-set") {
         return;
       }
@@ -1898,13 +1962,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         threadId: event.payload.threadId,
       });
       if (
-        Option.isSome(existingSession) &&
-        event.payload.session.status === "starting" &&
-        event.payload.session.updatedAt < existingSession.value.updatedAt
+        isStaleInactiveSessionSnapshot(event.payload.session, Option.getOrNull(existingSession))
       ) {
-        // Restart recovery can append a delayed `starting` snapshot after a
-        // newer ready/running observation. Never replace newer state while
-        // retaining only its timestamp on the row.
+        // Resume replay can deliver an old completion after a new turn starts.
+        // Keep the newer session and its active turn.
         return;
       }
       const runningActiveTurn =
@@ -2101,6 +2162,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     )(function* (event, _attachmentSideEffects) {
       switch (event.type) {
         case "thread.turn-start-requested": {
+          if (event.payload.priorActiveTurnId !== undefined) return;
           yield* projectionTurnRepository.replacePendingTurnStart({
             threadId: event.payload.threadId,
             messageId: event.payload.messageId,
@@ -2111,8 +2173,30 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           return;
         }
 
+        case "thread.session-terminal-reconciled": {
+          const { threadId, turnId, completedAt, state } = event.payload;
+          const turn = yield* projectionTurnRepository.getByTurnId({ threadId, turnId });
+          if (Option.isSome(turn) && turn.value.state === "running") {
+            yield* projectionTurnRepository.upsertByTurnId({
+              ...turn.value,
+              state,
+              completedAt,
+              terminalReconciled: 1,
+            });
+          }
+          return;
+        }
+
         case "thread.session-set": {
           const turnId = event.payload.session.activeTurnId;
+          const existingSession = yield* projectionThreadSessionRepository.getByThreadId({
+            threadId: event.payload.threadId,
+          });
+          if (
+            isStaleInactiveSessionSnapshot(event.payload.session, Option.getOrNull(existingSession))
+          ) {
+            return;
+          }
           if (
             turnId === null &&
             (event.payload.session.status === "ready" ||
@@ -2316,6 +2400,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isSome(existingTurn)) {
             const preservesTurnLifecycle =
               event.payload.status === "missing" ||
+              existingTurn.value.terminalReconciled === 1 ||
               hasNewerActiveSessionEvidence(
                 Option.isSome(existingSession) ? existingSession.value : null,
                 event.payload.turnId,
@@ -2503,6 +2588,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.approval-response-requested": {
+          // A session rule is effective only after the provider resolves this request.
+          if (event.payload.decision === "acceptForSession") {
+            return;
+          }
           const existingRow = yield* projectionPendingApprovalRepository.getByRequestId({
             requestId: event.payload.requestId,
           });

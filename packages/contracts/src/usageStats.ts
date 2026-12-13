@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind } from "./providerInstance.ts";
+import { UsageAccountingModel } from "./providerRuntime.ts";
 
 export const USAGE_STATS_MODEL_MAX_CHARS = 256;
 
@@ -48,6 +49,18 @@ export const UsageStatsTokenBreakdownEntry = Schema.Struct({
 });
 export type UsageStatsTokenBreakdownEntry = typeof UsageStatsTokenBreakdownEntry.Type;
 
+/** Prospective token and reported cost by local day, driver, role, and model. */
+export const UsageStatsAccountingDayEntry = UsageAccountingModel.mapFields(
+  (fields) => ({
+    day: UsageStatsDayKey,
+    provider: ProviderDriverKind,
+    role: Schema.Literals(["primary", "child"]),
+    ...fields,
+  }),
+  { unsafePreserveChecks: true },
+);
+export type UsageStatsAccountingDayEntry = typeof UsageStatsAccountingDayEntry.Type;
+
 /**
  * Live totals pushed to subscribers at a high cadence. `totals`
  * includes time accrued by in-flight turns up to `asOfMs`; clients
@@ -78,5 +91,7 @@ export const UsageStatsGetResult = Schema.Struct({
     // instead of making the entire Usage page fail schema decoding.
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Absent on older servers. Kept off the frequent live snapshot stream. */
+  accountingDays: Schema.optional(Schema.Array(UsageStatsAccountingDayEntry)),
 });
 export type UsageStatsGetResult = typeof UsageStatsGetResult.Type;

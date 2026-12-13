@@ -24,6 +24,7 @@ interface SubscribeOptions {
   readonly retryDelay?: Duration.Input;
   readonly retryNonTransportErrors?: boolean;
   readonly onResubscribe?: () => void;
+  readonly onStreamEnd?: () => void;
   readonly tag?: string;
 }
 
@@ -167,6 +168,7 @@ export class WsTransport {
             listener,
             {
               ...(options?.tag === undefined ? {} : { tag: options.tag }),
+              ...(options?.onStreamEnd === undefined ? {} : { onEnded: options.onStreamEnd }),
               ...(hasReceivedValue
                 ? {
                     onStarted: () => {
@@ -350,9 +352,10 @@ export class WsTransport {
     session: TransportSession,
     connect: (client: WsRpcProtocolClient) => Stream.Stream<TValue, Error, never>,
     listener: (value: TValue) => void,
-    requestStart: {
+    lifecycle: {
       readonly tag?: string;
       readonly onStarted?: () => void;
+      readonly onEnded?: () => void;
     },
     isActive: () => boolean,
     markValueReceived: () => void,
@@ -367,15 +370,15 @@ export class WsTransport {
       rejectCompleted = reject;
     });
     let requestStartListener: ((info: StreamRequestStartInfo) => void) | null = null;
-    if (requestStart.onStarted) {
+    if (lifecycle.onStarted) {
       requestStartListener = (info) => {
         if (!isActive() || !info.stream) {
           return;
         }
-        if (requestStart.tag !== undefined && info.tag !== requestStart.tag) {
+        if (lifecycle.tag !== undefined && info.tag !== lifecycle.tag) {
           return;
         }
-        requestStart.onStarted?.();
+        lifecycle.onStarted?.();
         if (requestStartListener) {
           this.streamRequestStartListeners.delete(requestStartListener);
           requestStartListener = null;
@@ -407,6 +410,13 @@ export class WsTransport {
           if (requestStartListener) {
             this.streamRequestStartListeners.delete(requestStartListener);
             requestStartListener = null;
+          }
+          if (isActive() && !this.disposed) {
+            try {
+              lifecycle.onEnded?.();
+            } catch {
+              // Preserve the stream result if a lifecycle listener fails.
+            }
           }
           if (Exit.isSuccess(exit)) {
             resolveCompleted();

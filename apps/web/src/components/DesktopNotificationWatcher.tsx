@@ -71,6 +71,7 @@ export function DesktopNotificationWatcher() {
             englishGender: current.completionAlertEnglishVoiceGender,
             japaneseGender: current.completionAlertJapaneseVoiceGender,
             stereoOrder: current.completionAlertDualStereoOrder,
+            announcementChime: current.completionAlertSpeechChimeEnabled,
           }).catch(() => undefined);
         }
       })();
@@ -99,7 +100,13 @@ export function DesktopNotificationWatcher() {
     for (const thread of threads) {
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       const nextTurn = next.get(key);
-      if (!nextTurn || !isRunningToCompletedTransition(previous.get(key), nextTurn)) continue;
+      if (
+        thread.latestTurn?.recovered ||
+        !nextTurn ||
+        !isRunningToCompletedTransition(previous.get(key), nextTurn)
+      ) {
+        continue;
+      }
 
       if (
         settingsRef.current.completionAlertSoundEnabled ||

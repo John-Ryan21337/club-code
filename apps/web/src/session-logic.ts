@@ -66,6 +66,7 @@ export interface PendingApproval {
   requestId: ApprovalRequestId;
   requestKind: "command" | "file-read" | "file-change";
   createdAt: string;
+  supportsSessionApproval: boolean;
   detail?: string;
 }
 
@@ -257,6 +258,7 @@ export function derivePendingApprovals(
         requestId,
         requestKind,
         createdAt: activity.createdAt,
+        supportsSessionApproval: payload?.supportsSessionApproval === true,
         ...(detail ? { detail } : {}),
       });
       continue;
@@ -501,18 +503,40 @@ export function hasActionableProposedPlan(
   return proposedPlan !== null && proposedPlan.implementedAt === null;
 }
 
+const MAX_RECENT_RESUME_CLOSURES = 6;
+
+function isResumeTaskClosure(activity: OrchestrationThreadActivity): boolean {
+  return (
+    activity.turnId === null &&
+    activity.kind === "task.completed" &&
+    asRecord(activity.payload)?.reason === "unfinished_at_resume"
+  );
+}
+
 export function deriveWorkLogEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
   latestTurnId: TurnId | undefined,
+  options?: { includeResumeClosures: boolean },
 ): WorkLogEntry[] {
   const ordered = [...activities].toSorted(compareActivitiesByOrder);
+  const recentResumeClosures = options?.includeResumeClosures
+    ? new Set(ordered.filter(isResumeTaskClosure).slice(-MAX_RECENT_RESUME_CLOSURES))
+    : undefined;
   const entries = ordered
-    .filter((activity) => (latestTurnId ? activity.turnId === latestTurnId : true))
+    .filter((activity) => {
+      if (recentResumeClosures && isResumeTaskClosure(activity)) {
+        return recentResumeClosures.has(activity);
+      }
+      return !latestTurnId || activity.turnId === latestTurnId;
+    })
     .filter((activity) => activity.kind !== "tool.started" || isContextCompactionActivity(activity))
     .filter(
       (activity) => activity.kind !== "task.started" || isUserVisibleTaskStartedActivity(activity),
     )
-    .filter((activity) => activity.kind !== "context-window.updated")
+    .filter(
+      (activity) =>
+        activity.kind !== "context-window.updated" && activity.kind !== "model.rerouted",
+    )
     .filter((activity) => activity.summary !== "Checkpoint captured")
     .filter((activity) => !isPlanBoundaryToolActivity(activity))
     .filter((activity) => !isRetryableSteerDeliveryActivity(activity))
@@ -639,6 +663,7 @@ function toDerivedWorkLogEntry(activity: OrchestrationThreadActivity): DerivedWo
   const taskDetailAsLabel =
     isTaskActivity &&
     !taskSummary &&
+    payload?.reason !== "unfinished_at_resume" &&
     typeof payload?.detail === "string" &&
     payload.detail.length > 0
       ? payload.detail

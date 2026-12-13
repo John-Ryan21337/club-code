@@ -1092,6 +1092,29 @@ describe("composerDraftStore modelSelection", () => {
     );
   });
 
+  it("keeps Codex worker controls on the exact thread when saving Fast defaults", () => {
+    const store = useComposerDraftStore.getState();
+    store.setModelSelection(threadRef, modelSelection(CODEX_DRIVER, "gpt-5.4"));
+    store.setProviderModelOptions(
+      threadRef,
+      CODEX_DRIVER,
+      toSelections({
+        fastMode: true,
+        codexSubagentThreadLimit: "64",
+        codexAutoDelegate: false,
+      }),
+      { persistSticky: true },
+    );
+    expect(
+      draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE]?.options,
+    ).toEqual(
+      toSelections({ fastMode: true, codexSubagentThreadLimit: "64", codexAutoDelegate: false }),
+    );
+    expect(
+      useComposerDraftStore.getState().stickyModelSelectionByProvider[CODEX_INSTANCE]?.options,
+    ).toEqual(toSelections({ fastMode: true }));
+  });
+
   it("updates only the draft when sticky persistence is disabled", () => {
     const store = useComposerDraftStore.getState();
 
@@ -1527,6 +1550,30 @@ describe("composerDraftStore provider-scoped option updates", () => {
     });
 
     expect(resolved.selectedModel).toBe("");
+  });
+
+  it("restores Persistent for the next prompt on the selected Codex instance", () => {
+    const store = useComposerDraftStore.getState();
+    const model = "gpt-6.3-astra";
+    const options = toSelections({ reasoningEffort: "persistent" });
+    store.setModelSelection(threadRef, createModelSelection(CODEX_ZKM_INSTANCE, model));
+    store.setPrompt(threadRef, "Check the migration");
+    store.setProviderModelOptions(threadRef, CODEX_DRIVER, options, {
+      instanceId: CODEX_ZKM_INSTANCE,
+      model,
+      persistSticky: true,
+    });
+    store.clearComposerContent(threadRef);
+
+    const { partialize, merge } = useComposerDraftStore.persist.getOptions();
+    const saved = JSON.stringify(partialize?.(useComposerDraftStore.getState()));
+    const restored = merge?.(JSON.parse(saved), useComposerDraftStore.getInitialState());
+    const draft = restored?.draftsByThreadKey[scopedThreadKey(threadRef)];
+    const expected = createModelSelection(CODEX_ZKM_INSTANCE, model, options);
+    expect(draft?.prompt).toBe("");
+    expect(draft?.modelSelectionByProvider[CODEX_ZKM_INSTANCE]).toEqual(expected);
+    expect(restored?.stickyModelSelectionByProvider[CODEX_ZKM_INSTANCE]).toEqual(expected);
+    expect(restored?.stickyModelSelectionByProvider[CODEX_INSTANCE]).toBeUndefined();
   });
 
   it("writes trait changes to the exact configured provider instance", () => {

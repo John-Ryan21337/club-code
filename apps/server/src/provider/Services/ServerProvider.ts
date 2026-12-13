@@ -11,6 +11,7 @@ export interface ServerProviderShape {
   readonly maintenanceCapabilities: ProviderMaintenanceCapabilities;
   readonly getSnapshot: Effect.Effect<ServerProvider>;
   readonly refresh: Effect.Effect<ServerProvider>;
+  readonly refreshExplicit?: Effect.Effect<ServerProvider>;
   /**
    * Refresh account-scoped usage metadata without executing the provider's
    * binary health/authentication probes. Providers that do not expose a

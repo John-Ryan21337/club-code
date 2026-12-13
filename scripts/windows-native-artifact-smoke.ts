@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -272,6 +272,14 @@ async function assertManagedProviderRuntime(managedRoot: string): Promise<void> 
   }
 }
 
+export async function resolveInstalledWindowsSmokePaths(installDir: string, appName: string) {
+  const canonicalWindowsInstallDir = await realpath(installDir);
+  return {
+    appPath: join(canonicalWindowsInstallDir, appName),
+    canonicalWindowsInstallDir,
+  };
+}
+
 export async function runWindowsNativeArtifactSmoke(
   releaseDir = resolve("release"),
 ): Promise<void> {
@@ -294,8 +302,12 @@ export async function runWindowsNativeArtifactSmoke(
     const install = await runProcess(installer, ["/S", `/D=${installDir}`]);
     assertSuccessful(install, "NSIS install");
     const installedExecutables = selectInstalledWindowsExecutables(await readdir(installDir));
-    const appPath = join(installDir, installedExecutables.app);
     uninstallerPath = join(installDir, installedExecutables.uninstaller);
+    const runtimePaths = await resolveInstalledWindowsSmokePaths(
+      installDir,
+      installedExecutables.app,
+    );
+    const { appPath } = runtimePaths;
     if (!existsSync(appPath) || !existsSync(uninstallerPath)) {
       throw new Error("NSIS install did not create the application and uninstaller executables.");
     }
@@ -304,7 +316,7 @@ export async function runWindowsNativeArtifactSmoke(
     if ((await readUserPathRegistry()) !== pathBefore) {
       throw new Error("The managed provider installer changed the user PATH.");
     }
-    await runNativeDesktopRuntimeSmoke({ appPath });
+    await runNativeDesktopRuntimeSmoke(runtimePaths);
 
     const uninstall = await runProcess(uninstallerPath, ["/S"], { timeoutMs: 5 * 60_000 });
     assertSuccessful(uninstall, "NSIS uninstall");

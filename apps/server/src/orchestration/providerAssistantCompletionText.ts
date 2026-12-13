@@ -1,7 +1,32 @@
 import type { ProviderRuntimeEvent } from "@cafecode/contracts";
+import {
+  assistantCompletionSourceThreadId,
+  isProviderAssistantCompletion,
+  nativeCodexAssistantCompletionProof,
+} from "@cafecode/shared/providerRuntimeEventCompaction";
 
 export function hasRenderableAssistantText(text: string | undefined): boolean {
   return (text?.trim().length ?? 0) > 0;
+}
+
+/** Recover lost deltas only from an intact native completion for this exact item. */
+export function isAuthoritativeCodexAssistantCompletion(
+  event: ProviderRuntimeEvent,
+  messageId: string,
+): boolean {
+  const proof = nativeCodexAssistantCompletionProof(event);
+  return proof !== undefined && messageId === `assistant:${proof.itemId}`;
+}
+
+export { assistantCompletionSourceThreadId, nativeCodexAssistantCompletionProof };
+
+export function assistantCompletionTextUnavailable(event: ProviderRuntimeEvent): boolean {
+  return (
+    isProviderAssistantCompletion(event) &&
+    (event.compaction !== undefined ||
+      event.payload.assistantCompletion?.textStatus === "oversized" ||
+      event.payload.assistantCompletion?.textStatus === "legacy-compacted")
+  );
 }
 
 export function completedAssistantTextDelta(input: {
@@ -53,7 +78,7 @@ export function completedAssistantTextDelta(input: {
 export function assistantCompletionTextFromRuntimeEvent(
   event: ProviderRuntimeEvent,
 ): string | undefined {
-  return event.type === "item.completed" && event.payload.itemType === "assistant_message"
+  return isProviderAssistantCompletion(event) && !assistantCompletionTextUnavailable(event)
     ? event.payload.detail
     : undefined;
 }

@@ -57,6 +57,9 @@ const ProviderRequestId = TrimmedNonEmptyStringSchema;
 export type ProviderRequestId = typeof ProviderRequestId.Type;
 
 const ProviderRefs = Schema.Struct({
+  childProviderThreadId: Schema.optional(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  ),
   providerTurnId: Schema.optional(TrimmedNonEmptyStringSchema),
   providerItemId: Schema.optional(ProviderItemId),
   providerRequestId: Schema.optional(ProviderRequestId),
@@ -169,6 +172,7 @@ const ProviderRuntimeEventType = Schema.Literals([
   "thread.state.changed",
   "thread.metadata.updated",
   "thread.token-usage.updated",
+  "thread.usage-accounting.updated",
   "thread.goal.updated",
   "thread.goal.cleared",
   "thread.realtime.started",
@@ -221,6 +225,7 @@ const ThreadStartedType = Schema.Literal("thread.started");
 const ThreadStateChangedType = Schema.Literal("thread.state.changed");
 const ThreadMetadataUpdatedType = Schema.Literal("thread.metadata.updated");
 const ThreadTokenUsageUpdatedType = Schema.Literal("thread.token-usage.updated");
+const ThreadUsageAccountingUpdatedType = Schema.Literal("thread.usage-accounting.updated");
 const ThreadGoalUpdatedType = Schema.Literal("thread.goal.updated");
 const ThreadGoalClearedType = Schema.Literal("thread.goal.cleared");
 const ThreadRealtimeStartedType = Schema.Literal("thread.realtime.started");
@@ -323,6 +328,21 @@ const ThreadMetadataUpdatedPayload = Schema.Struct({
 });
 export type ThreadMetadataUpdatedPayload = typeof ThreadMetadataUpdatedPayload.Type;
 
+/**
+ * One measured model response: the provider-reported output tokens of that
+ * response and the wall time Cafe observed while it streamed, from its first
+ * streamed output to its last output edge. Time to first token, tool
+ * execution and approval waits are excluded, so tokens / duration is decode
+ * speed rather than turn throughput. Adapters attach a sample at most once per
+ * response and only when the native stream bounds the interval; absence means
+ * "not measured", never zero speed. Display-only: never billing or liveness.
+ */
+export const ResponseGenerationSample = Schema.Struct({
+  outputTokens: PositiveInt,
+  durationMs: PositiveInt,
+});
+export type ResponseGenerationSample = typeof ResponseGenerationSample.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -333,6 +353,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   // Session/query-cumulative cache-read input tokens. This is distinct from
   // `cachedInputTokens`, which may describe only the latest provider message.
   totalCachedInputTokens: Schema.optional(NonNegativeInt),
+  totalInputTokens: Schema.optional(NonNegativeInt),
+  totalReasoningOutputTokens: Schema.optional(NonNegativeInt),
   maxTokens: Schema.optional(PositiveInt),
   inputTokens: Schema.optional(NonNegativeInt),
   cachedInputTokens: Schema.optional(NonNegativeInt),
@@ -350,6 +372,8 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
   autoCompactTokenLimit: Schema.optional(PositiveInt),
+  // Present only on the snapshot that closes a measured response.
+  responseGeneration: Schema.optional(ResponseGenerationSample),
 });
 export type ThreadTokenUsageSnapshot = typeof ThreadTokenUsageSnapshot.Type;
 
@@ -357,6 +381,90 @@ const ThreadTokenUsageUpdatedPayload = Schema.Struct({
   usage: ThreadTokenUsageSnapshot,
 });
 export type ThreadTokenUsageUpdatedPayload = typeof ThreadTokenUsageUpdatedPayload.Type;
+
+/**
+ * Billed-throughput observations are independent of current context occupancy.
+ * The host mints a fresh opaque scope for each provider counter epoch. Repeated
+ * snapshots replace that epoch's totals; consumers must never sum revisions.
+ * No provider session/account identifiers or request content belongs here.
+ */
+const UsageAccountingCount = NonNegativeInt.check(
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+export const UsageAccountingModel = Schema.Struct({
+  model: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(256),
+    // OpenCode reports upstream provider/model slugs, including nested model
+    // namespaces. Keep these exact without admitting absolute filesystem paths.
+    Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9._[\]:-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._[\]:-]*)*$/),
+  ),
+  reportedCostMicrousd: Schema.optional(
+    Schema.String.check(Schema.isPattern(/^(0|[1-9][0-9]{0,99})$/)),
+  ),
+  inputTokens: UsageAccountingCount,
+  cachedInputTokens: UsageAccountingCount,
+  cacheWriteInputTokens: UsageAccountingCount,
+  // Optional known subsets; omitted historical observations remain unknown.
+  cacheWrite5mInputTokens: Schema.optional(UsageAccountingCount),
+  cacheWrite1hInputTokens: Schema.optional(UsageAccountingCount),
+  outputTokens: UsageAccountingCount,
+  reasoningOutputTokens: UsageAccountingCount,
+}).check(
+  Schema.makeFilter(
+    (row) =>
+      row.cachedInputTokens <= row.inputTokens - row.cacheWriteInputTokens &&
+      (row.cacheWrite5mInputTokens ?? 0) <=
+        row.cacheWriteInputTokens - (row.cacheWrite1hInputTokens ?? 0) &&
+      row.reasoningOutputTokens <= row.outputTokens,
+    { expected: "cache and reasoning counters contained in their input/output totals" },
+  ),
+);
+export type UsageAccountingModel = typeof UsageAccountingModel.Type;
+export const UsageAccountingSnapshot = Schema.Struct({
+  scopeId: Schema.String.check(
+    Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+  ),
+  role: Schema.optional(Schema.Literals(["primary", "child"])),
+  revision: PositiveInt.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
+  models: Schema.Array(UsageAccountingModel).check(Schema.isMaxLength(64)),
+  completeness: Schema.Literals(["complete", "input-only", "partial"]),
+}).check(
+  Schema.makeFilter(
+    (snapshot) =>
+      new Set(snapshot.models.map((model) => model.model)).size === snapshot.models.length,
+    { expected: "one accounting entry per distinct model" },
+  ),
+  Schema.makeFilter(
+    (snapshot) => {
+      // Validate aggregate numeric capacity before any consumer adds model rows.
+      // Individually safe integers can still overflow when a fleet is aggregated.
+      const totals = {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+      };
+      for (const model of snapshot.models) {
+        for (const field of [
+          "inputTokens",
+          "cachedInputTokens",
+          "cacheWriteInputTokens",
+          "outputTokens",
+          "reasoningOutputTokens",
+        ] as const) {
+          totals[field] += model[field];
+          if (!Number.isSafeInteger(totals[field])) return false;
+        }
+      }
+      // Processed tokens combine input and output. Each column can be safe while
+      // their sum is not; reject that snapshot before persistence or display.
+      return Number.isSafeInteger(totals.inputTokens + totals.outputTokens);
+    },
+    { expected: "safe integer token totals across all accounting models" },
+  ),
+);
+export type UsageAccountingSnapshot = typeof UsageAccountingSnapshot.Type;
 
 const ThreadGoalUpdatedPayload = Schema.Struct({
   goal: ProviderThreadGoal,
@@ -472,6 +580,9 @@ export type ItemLifecyclePayload = typeof ItemLifecyclePayload.Type;
 const ContentDeltaPayload = Schema.Struct({
   streamKind: RuntimeContentStreamKind,
   delta: Schema.String,
+  // Assistant text loss retains the stream edge with an empty delta. A preview
+  // would appear to be real text and interfere with exact completion recovery.
+  deltaTextStatus: Schema.optional(Schema.Literals(["oversized", "legacy-compacted"])),
   contentIndex: Schema.optional(Schema.Int),
   summaryIndex: Schema.optional(Schema.Int),
 });
@@ -480,6 +591,7 @@ export type ContentDeltaPayload = typeof ContentDeltaPayload.Type;
 const RequestOpenedPayload = Schema.Struct({
   requestType: CanonicalRequestType,
   detail: Schema.optional(TrimmedNonEmptyStringSchema),
+  supportsSessionApproval: Schema.optional(Schema.Boolean),
   args: Schema.optional(Schema.Unknown),
 });
 export type RequestOpenedPayload = typeof RequestOpenedPayload.Type;
@@ -537,6 +649,9 @@ export type TaskProgressPayload = typeof TaskProgressPayload.Type;
 const TaskCompletedPayload = Schema.Struct({
   taskId: RuntimeTaskId,
   status: Schema.Literals(["completed", "failed", "stopped"]),
+  reason: Schema.optional(Schema.Literal("unfinished_at_resume")),
+  taskType: Schema.optional(Schema.Literals(["local_agent", "local_workflow"])),
+  durationMs: Schema.optional(NonNegativeInt),
   summary: Schema.optional(TrimmedNonEmptyStringSchema),
   usage: Schema.optional(Schema.Unknown),
 });
@@ -724,6 +839,12 @@ const ProviderRuntimeThreadTokenUsageUpdatedEvent = Schema.Struct({
 export type ProviderRuntimeThreadTokenUsageUpdatedEvent =
   typeof ProviderRuntimeThreadTokenUsageUpdatedEvent.Type;
 
+const ProviderRuntimeThreadUsageAccountingUpdatedEvent = Schema.Struct({
+  ...ProviderRuntimeEventBase.fields,
+  type: ThreadUsageAccountingUpdatedType,
+  payload: UsageAccountingSnapshot,
+});
+
 const ProviderRuntimeThreadGoalUpdatedEvent = Schema.Struct({
   ...ProviderRuntimeEventBase.fields,
   type: ThreadGoalUpdatedType,
@@ -845,10 +966,37 @@ const ProviderRuntimeItemUpdatedEvent = Schema.Struct({
 });
 export type ProviderRuntimeItemUpdatedEvent = typeof ProviderRuntimeItemUpdatedEvent.Type;
 
+const NativeCodexAssistantCompletion = Schema.Struct({
+  threadId: TrimmedNonEmptyStringSchema,
+  turnId: TrimmedNonEmptyStringSchema,
+  itemId: TrimmedNonEmptyStringSchema,
+  phase: Schema.optional(Schema.Literals(["commentary", "partial_answer", "final_answer"])),
+  textSha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+});
+export type NativeCodexAssistantCompletion = typeof NativeCodexAssistantCompletion.Type;
+
+const AssistantCompletion = Schema.Union([
+  Schema.Struct({
+    textStatus: Schema.Literal("exact"),
+    nativeCodex: Schema.optional(NativeCodexAssistantCompletion),
+  }),
+  Schema.Struct({
+    textStatus: Schema.Literals(["oversized", "legacy-compacted"]),
+  }),
+]);
+
 const ProviderRuntimeItemCompletedEvent = Schema.Struct({
   ...ProviderRuntimeEventBase.fields,
   type: ItemCompletedType,
-  payload: ItemLifecyclePayload,
+  payload: Schema.Struct({
+    ...ItemLifecyclePayload.fields,
+    // Canonical transport metadata, derived from the native completion before
+    // dropping redundant bodies. The exact source text stays in detail.
+    assistantCompletion: Schema.optional(AssistantCompletion),
+    assistantSourceThreadId: Schema.optional(
+      Schema.String.check(Schema.isPattern(/^[\w.:-]{1,256}$/u)),
+    ),
+  }),
 });
 export type ProviderRuntimeItemCompletedEvent = typeof ProviderRuntimeItemCompletedEvent.Type;
 
@@ -1034,6 +1182,7 @@ export const ProviderRuntimeEventV2 = Schema.Union([
   ProviderRuntimeThreadStateChangedEvent,
   ProviderRuntimeThreadMetadataUpdatedEvent,
   ProviderRuntimeThreadTokenUsageUpdatedEvent,
+  ProviderRuntimeThreadUsageAccountingUpdatedEvent,
   ProviderRuntimeThreadGoalUpdatedEvent,
   ProviderRuntimeThreadGoalClearedEvent,
   ProviderRuntimeThreadRealtimeStartedEvent,

@@ -29,8 +29,14 @@ import {
   orchestrationCommandDuration,
 } from "../../observability/Metrics.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
+import { ProjectionThreadSessionRepositoryLive } from "../../persistence/Layers/ProjectionThreadSessions.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
+import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
+import { ProjectionThreadSessionRepository } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -39,6 +45,10 @@ import {
 } from "../Errors.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
+import {
+  canReconcileTerminalSession,
+  TERMINAL_OWNER_CHANGED,
+} from "../terminalSessionReconciliation.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -85,11 +95,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const eventStore = yield* OrchestrationEventStore;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
+  const projectionTurnRepository = yield* ProjectionTurnRepository;
+  const projectionThreadRepository = yield* ProjectionThreadRepository;
+  const projectionThreadSessionRepository = yield* ProjectionThreadSessionRepository;
   const projectionPipeline = yield* OrchestrationProjectionPipeline;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   let commandReadModel = createEmptyReadModel(yield* nowIso);
+  let projectionWriteInProgress = false;
 
   const commandQueue = yield* Queue.unbounded<CommandEnvelope>();
   const eventPubSub = yield* PubSub.unbounded<OrchestrationEvent>();
@@ -167,6 +181,111 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const command = envelope.command;
+              if (command.type === "thread.session.reconcile-terminal") {
+                const { threadId, turnId } = command;
+                const [thread, session, turn, pending, deferredRequests] = yield* Effect.all([
+                  projectionThreadRepository.getById({ threadId }),
+                  projectionThreadSessionRepository.getByThreadId({ threadId }),
+                  projectionTurnRepository.getByTurnId({ threadId, turnId }),
+                  projectionTurnRepository.getPendingTurnStartByThreadId({ threadId }),
+                  sql`SELECT 1 FROM provider_pending_activities WHERE thread_id=${threadId} LIMIT 1`,
+                ]);
+                if (
+                  Option.isNone(thread) ||
+                  thread.value.latestTurnId !== turnId ||
+                  thread.value.pendingApprovalCount > 0 ||
+                  thread.value.pendingUserInputCount > 0 ||
+                  Option.isSome(pending) ||
+                  deferredRequests.length > 0 ||
+                  !canReconcileTerminalSession(
+                    {
+                      id: thread.value.threadId,
+                      session: Option.getOrNull(session),
+                      latestTurn: Option.getOrNull(turn),
+                    },
+                    command,
+                  )
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The running turn changed or has pending work.",
+                  });
+                }
+              }
+              if (command.type === "thread.session.set" && command.expectedTerminalOwner) {
+                // Finalizing buffered text can yield after the inventory check.
+                // Compare ownership in the same transaction as the event append.
+                const { threadId, expectedTerminalOwner } = command;
+                const expected = expectedTerminalOwner.session;
+                const owner = Option.getOrNull(
+                  yield* projectionThreadSessionRepository.getByThreadId({ threadId }),
+                );
+                const thread = yield* projectionThreadRepository.getById({ threadId });
+                if (
+                  Option.isNone(thread) ||
+                  thread.value.latestTurnId !== expectedTerminalOwner.latestTurnId ||
+                  owner?.providerName !== expected?.providerName ||
+                  (owner?.providerInstanceId ?? null) !== (expected?.providerInstanceId ?? null) ||
+                  owner?.activeTurnId !== expected?.activeTurnId ||
+                  owner?.runtimeMode !== expected?.runtimeMode ||
+                  owner?.status !== expected?.status ||
+                  owner?.updatedAt !== expected?.updatedAt
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: TERMINAL_OWNER_CHANGED,
+                  });
+                }
+              }
+              if (command.type === "thread.session.set" && command.expectedPendingTurnStart) {
+                const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
+                  threadId: command.threadId,
+                });
+                if (
+                  Option.isNone(pending) ||
+                  pending.value.messageId !== command.expectedPendingTurnStart.messageId ||
+                  pending.value.requestedAt !== command.expectedPendingTurnStart.requestedAt
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The pending turn start has changed.",
+                  });
+                }
+              }
+              if (
+                command.type === "thread.message.assistant.complete" &&
+                command.expectedAssistantProjection !== undefined
+              ) {
+                const expected = command.expectedAssistantProjection;
+                const rows = yield* sql<{
+                  threadId: string;
+                  turnId: string | null;
+                  role: string;
+                  text: string;
+                  streaming: number;
+                }>`
+                  SELECT thread_id AS threadId, turn_id AS turnId, role, text, is_streaming AS streaming
+                  FROM projection_thread_messages WHERE thread_id = ${command.threadId} AND message_id = ${command.messageId} LIMIT 1
+                `;
+                const row = rows[0];
+                if (
+                  !command.turnId ||
+                  (expected === null
+                    ? row !== undefined
+                    : !row ||
+                      row.role !== "assistant" ||
+                      row.threadId !== command.threadId ||
+                      row.turnId !== command.turnId ||
+                      row.text !== expected.text ||
+                      Boolean(row.streaming) !== expected.streaming)
+                ) {
+                  return yield* new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "The assistant message changed before reconciliation.",
+                  });
+                }
+              }
               const committedEvents: OrchestrationEvent[] = [];
               let nextCommandReadModel = commandReadModel;
 
@@ -183,6 +302,20 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   commandType: envelope.command.type,
                   detail: "Command produced no events.",
                 });
+              }
+
+              // A replay after a crash can regroup fine-grained deltas under
+              // *different* command IDs. Record coverage atomically with the
+              // actual append so command receipts cannot miss a partial overlap.
+              const applied = envelope.command;
+              if (
+                (applied.type === "thread.message.assistant.delta" ||
+                  applied.type === "thread.message.assistant.complete") &&
+                applied.providerCursor !== undefined
+              ) {
+                yield* sql`INSERT INTO provider_assistant_projection_cursors(thread_id,message_id,through_cursor)
+                  VALUES (${applied.threadId},${applied.messageId},${applied.providerCursor})
+                  ON CONFLICT(thread_id,message_id) DO UPDATE SET through_cursor=MAX(through_cursor, excluded.through_cursor)`;
               }
 
               yield* commandReceiptRepository.upsert({
@@ -290,7 +423,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             );
 
-            if (isOrchestrationCommandInvariantError(error)) {
+            // An operator can resolve a pending request after a repair attempt.
+            // Keep only successful receipts for this retryable command.
+            if (
+              isOrchestrationCommandInvariantError(error) &&
+              envelope.command.type !== "thread.session.reconcile-terminal"
+            ) {
               yield* commandReceiptRepository
                 .upsert({
                   commandId: envelope.command.commandId,
@@ -314,7 +452,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   yield* projectionPipeline.bootstrap;
   commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
 
-  const worker = Effect.forever(Queue.take(commandQueue).pipe(Effect.flatMap(processEnvelope)));
+  const stableProjectionSequence = Effect.sync(() =>
+    projectionWriteInProgress ? undefined : commandReadModel.snapshotSequence,
+  );
+  const worker = Effect.forever(
+    Queue.take(commandQueue).pipe(
+      Effect.flatMap((envelope) =>
+        Effect.suspend(() => {
+          projectionWriteInProgress = true;
+          return processEnvelope(envelope);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              projectionWriteInProgress = false;
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
   yield* Effect.forkScoped(worker);
   yield* Effect.logDebug("orchestration engine started").pipe(
     Effect.annotateLogs({ sequence: commandReadModel.snapshotSequence }),
@@ -349,6 +505,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   return {
     readEvents,
     dispatch,
+    stableProjectionSequence,
     diagnosticsSnapshot,
     // Each access creates a fresh PubSub subscription so that multiple
     // consumers (wsServer, ProviderRuntimeIngestion, CheckpointReactor, etc.)
@@ -362,4 +519,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 export const OrchestrationEngineLive = Layer.effect(
   OrchestrationEngineService,
   makeOrchestrationEngine,
+).pipe(
+  Layer.provide(ProjectionTurnRepositoryLive),
+  Layer.provide(ProjectionThreadRepositoryLive),
+  Layer.provide(ProjectionThreadSessionRepositoryLive),
 );

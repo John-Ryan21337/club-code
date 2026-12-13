@@ -316,6 +316,23 @@ export const ProviderDaemonSupervisorProcess = Schema.Struct({
 });
 export type ProviderDaemonSupervisorProcess = typeof ProviderDaemonSupervisorProcess.Type;
 
+export const ProviderDaemonJournalRetention = Schema.Struct({
+  durableAcknowledgedThrough: NonNegativeInt,
+  acknowledgedPrunedThrough: NonNegativeInt,
+  acknowledgedPrunedCount: NonNegativeInt,
+  disposablePrunedThrough: NonNegativeInt,
+  disposablePrunedCount: NonNegativeInt,
+  historicallyCompactedCount: NonNegativeInt,
+  protectedEventCount: NonNegativeInt,
+  protectedOldestCursor: Schema.NullOr(NonNegativeInt),
+  oldestUnacknowledgedAt: Schema.NullOr(IsoDateTime),
+  retainedBytes: NonNegativeInt,
+  pendingPublishCount: NonNegativeInt,
+  rowLimit: NonNegativeInt,
+  byteLimit: NonNegativeInt,
+});
+export type ProviderDaemonJournalRetention = typeof ProviderDaemonJournalRetention.Type;
+
 export const ProviderDaemonHealth = Schema.Struct({
   ok: Schema.Literal(true),
   supportedCodexOperations: Schema.optional(
@@ -334,6 +351,7 @@ export const ProviderDaemonHealth = Schema.Struct({
   transport: Schema.optional(ProviderDaemonTransport),
   activeStreamCount: Schema.optional(NonNegativeInt),
   retainedEventCount: Schema.optional(NonNegativeInt),
+  journalRetention: Schema.optional(ProviderDaemonJournalRetention),
   oldestEventCursor: Schema.optional(Schema.NullOr(NonNegativeInt)),
   newestEventCursor: Schema.optional(Schema.NullOr(NonNegativeInt)),
   leaseCount: Schema.optional(NonNegativeInt),
