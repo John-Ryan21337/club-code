@@ -6,7 +6,7 @@ import { prepareReleaseStorage, resolveReleaseRoot } from "./ReleaseStorage.ts";
 
 const roots: string[] = [];
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "club-storage-"));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "club-storage-"));
   roots.push(root);
   return { root, homeDirectory: path.join(root, "old-home"), env: {} as NodeJS.ProcessEnv };
 }

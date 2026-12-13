@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
@@ -14,7 +22,7 @@ import {
 
 const fixtures = [];
 function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), "club-release-runtime-"));
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "club-release-runtime-"));
   fixtures.push(directory);
   return directory;
 }
