@@ -88,7 +88,7 @@ jobs:
 
       - name: Browser tests
         if: runner.os == 'Linux'
-        run: corepack yarn workspace @cafecode/web test:browser
+        run: corepack yarn workspace @cafecode/web test:browser --no-file-parallelism
 
   arch-quality:
     name: Quality (Arch Linux)
