@@ -67,6 +67,13 @@ jobs:
         run: corepack yarn lint
 
       - name: Typecheck
+        if: runner.os != 'macOS'
+        run: corepack yarn typecheck
+
+      - name: Typecheck (macOS)
+        if: runner.os == 'macOS'
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: corepack yarn typecheck
 
       - name: Test
