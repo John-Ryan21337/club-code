@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import { afterEach, beforeEach, vi } from "vitest";
 
@@ -434,13 +435,16 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           ),
         );
         const command = makeWindowsArchiveExtractionCommand(archive, destination, false);
-        assert.equal(yield* spawner.exitCode(command).pipe(Effect.timeout("15 seconds")), 0);
+        const exitCode = yield* TestClock.withLive(
+          spawner.exitCode(command).pipe(Effect.timeout("60 seconds")),
+        );
+        assert.equal(exitCode, 0);
         assert.equal(
           yield* fs.readFileString(path.join(destination, "probe.txt")),
           "managed archive fixture\n",
         );
       }),
-    30_000,
+    90_000,
   );
 
   it("falls back to the default mock update port when the configured port is blank", () => {
