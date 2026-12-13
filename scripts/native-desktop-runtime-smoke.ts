@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
 
@@ -36,7 +36,7 @@ interface ProcessResult {
 interface RuntimeSmokeOptions {
   readonly appPath: string;
   readonly resourcesPath?: string;
-  readonly windowsInstallDir?: string;
+  readonly canonicalWindowsInstallDir?: string;
 }
 
 interface RuntimeSelfTestResult {
@@ -219,7 +219,7 @@ async function readJsonResponse(url: string): Promise<unknown | undefined> {
 
 export async function makeIsolatedEnvironment(
   root: string,
-  windowsInstallDir?: string,
+  canonicalWindowsInstallDir?: string,
 ): Promise<NodeJS.ProcessEnv> {
   const home = join(root, "home");
   const appData = join(home, "AppData", "Roaming");
@@ -239,9 +239,9 @@ export async function makeIsolatedEnvironment(
     LOCALAPPDATA: localAppData,
     XDG_CONFIG_HOME: xdgConfigHome,
     CAFE_CODE_HOME:
-      windowsInstallDir === undefined
+      canonicalWindowsInstallDir === undefined
         ? join(home, ".cafe-code")
-        : join(await realpath(windowsInstallDir), ".club-runtime"),
+        : join(canonicalWindowsInstallDir, ".club-runtime"),
     CAFE_CODE_HTTPS_ENABLED: "false",
   };
 }
@@ -486,7 +486,7 @@ export async function runNativeDesktopRuntimeSmoke(options: RuntimeSmokeOptions)
   const root = await mkdtemp(join(tmpdir(), "cafecode-native-runtime-smoke-"));
   const resourcesPath = options.resourcesPath ?? resolvePackagedResourcesPath(options.appPath);
   try {
-    const environment = await makeIsolatedEnvironment(root, options.windowsInstallDir);
+    const environment = await makeIsolatedEnvironment(root, options.canonicalWindowsInstallDir);
     const runtime = await runPackagedRuntimeSelfTest(options.appPath, environment, root);
     await runPackagedApplicationSmoke(options.appPath, resourcesPath, environment);
     console.info(

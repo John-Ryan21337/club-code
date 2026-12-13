@@ -14,6 +14,7 @@ import {
   resolvePackagedResourcesPath,
   summarizeDesktopDebugReadiness,
 } from "./native-desktop-runtime-smoke.ts";
+import { resolveInstalledWindowsSmokePaths } from "./windows-native-artifact-smoke.ts";
 
 describe("native desktop runtime smoke", () => {
   const successfulWindowsResult = {
@@ -44,7 +45,7 @@ describe("native desktop runtime smoke", () => {
     );
   });
 
-  it("uses canonical release-local state only for an explicit disposable Windows installation", async () => {
+  it("derives Windows smoke executable and state paths from the same canonical installation", async () => {
     const tempParent = await realpath(tmpdir());
     const root = await mkdtemp(join(tempParent, "desktop-runtime-smoke-env-"));
     assert.equal(dirname(root), tempParent);
@@ -54,7 +55,13 @@ describe("native desktop runtime smoke", () => {
       await mkdir(installDir);
       await symlink(installDir, installAlias, "junction");
 
-      const windowsEnvironment = await makeIsolatedEnvironment(root, installAlias);
+      const windowsPaths = await resolveInstalledWindowsSmokePaths(installAlias, "Club Code.exe");
+      assert.equal(windowsPaths.appPath, join(installDir, "Club Code.exe"));
+      assert.equal(windowsPaths.canonicalWindowsInstallDir, installDir);
+      const windowsEnvironment = await makeIsolatedEnvironment(
+        root,
+        windowsPaths.canonicalWindowsInstallDir,
+      );
       const defaultEnvironment = await makeIsolatedEnvironment(root);
       const home = join(root, "home");
       assert.equal(windowsEnvironment.CAFE_CODE_HOME, join(installDir, ".club-runtime"));
