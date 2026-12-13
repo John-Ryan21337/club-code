@@ -18,6 +18,7 @@ import {
 } from "@cafecode/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { isStaleInactiveSessionSnapshot } from "./sessionSnapshot.ts";
 
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
 import {
@@ -864,18 +865,22 @@ export function projectEvent(
                 : {}),
               runtimeMode: payload.runtimeMode,
               interactionMode: payload.interactionMode,
-              session: {
-                threadId: payload.threadId,
-                status: "starting",
-                providerName: thread.session?.providerName ?? null,
-                ...(thread.session?.providerInstanceId !== undefined
-                  ? { providerInstanceId: thread.session.providerInstanceId }
-                  : {}),
-                runtimeMode: payload.runtimeMode,
-                activeTurnId: null,
-                lastError: null,
-                updatedAt: payload.createdAt,
-              },
+              ...(payload.priorActiveTurnId !== undefined
+                ? {}
+                : {
+                    session: {
+                      threadId: payload.threadId,
+                      status: "starting",
+                      providerName: thread.session?.providerName ?? null,
+                      ...(thread.session?.providerInstanceId !== undefined
+                        ? { providerInstanceId: thread.session.providerInstanceId }
+                        : {}),
+                      runtimeMode: payload.runtimeMode,
+                      activeTurnId: null,
+                      lastError: null,
+                      updatedAt: payload.createdAt,
+                    },
+                  }),
               updatedAt: event.occurredAt,
             }),
           };
@@ -974,6 +979,44 @@ export function projectEvent(
         };
       });
 
+    case "thread.session-terminal-reconciled": {
+      const { threadId, turnId, session, expectedSessionUpdatedAt, completedAt, state } =
+        event.payload;
+      const thread = nextBase.threads.find((entry) => entry.id === threadId);
+      const current = thread?.session;
+      const turn = thread?.latestTurn;
+      if (
+        !thread ||
+        !current ||
+        current.status !== "running" ||
+        current.activeTurnId !== turnId ||
+        current.updatedAt !== expectedSessionUpdatedAt ||
+        current.providerName !== session.providerName ||
+        current.providerInstanceId !== session.providerInstanceId ||
+        turn?.turnId !== turnId ||
+        turn.state !== "running"
+      ) {
+        return Effect.succeed(nextBase);
+      }
+      return Effect.succeed({
+        ...nextBase,
+        threads: updateThread(nextBase.threads, threadId, {
+          session,
+          latestTurn: { ...turn, state, completedAt, recovered: true },
+          messages: thread.messages.map((message) =>
+            message.role === "assistant" && message.turnId === turnId && message.streaming
+              ? {
+                  ...message,
+                  streaming: false,
+                  updatedAt: message.updatedAt > completedAt ? message.updatedAt : completedAt,
+                }
+              : message,
+          ),
+          updatedAt: thread.updatedAt > event.occurredAt ? thread.updatedAt : event.occurredAt,
+        }),
+      });
+    }
+
     case "thread.session-set":
       return Effect.gen(function* () {
         const payload = yield* decodeForEvent(
@@ -993,11 +1036,7 @@ export function projectEvent(
           event.type,
           "session",
         );
-        if (
-          thread.session !== null &&
-          session.status === "starting" &&
-          session.updatedAt < thread.session.updatedAt
-        ) {
+        if (isStaleInactiveSessionSnapshot(session, thread.session)) {
           return nextBase;
         }
         const existingActiveTurnId =
@@ -1033,7 +1072,15 @@ export function projectEvent(
         return {
           ...nextBase,
           threads: updateThread(nextBase.threads, payload.threadId, {
-            session: staleRunningSession ? thread.session : session,
+            session: staleRunningSession
+              ? thread.session
+              : {
+                  ...session,
+                  updatedAt:
+                    thread.session !== null && thread.session.updatedAt > session.updatedAt
+                      ? thread.session.updatedAt
+                      : session.updatedAt,
+                },
             latestTurn: staleRunningSession
               ? thread.latestTurn
               : session.status === "running" && session.activeTurnId !== null
@@ -1078,6 +1125,9 @@ export function projectEvent(
                         assistantMessageId: isSameTurn
                           ? thread.latestTurn.assistantMessageId
                           : null,
+                        ...(isSameTurn && thread.latestTurn.recovered
+                          ? { recovered: true as const }
+                          : {}),
                       };
                     })()
                   : thread.latestTurn,
@@ -1242,6 +1292,7 @@ export function projectEvent(
 
         const preservesTurnLifecycle =
           payload.status === "missing" ||
+          (thread.latestTurn?.turnId === payload.turnId && thread.latestTurn.recovered) ||
           (thread.session?.activeTurnId === payload.turnId &&
             thread.session.updatedAt > payload.completedAt);
         const promotesLatestTurn =

@@ -4,6 +4,7 @@ import {
   ApprovalRequestId,
   EventId,
   IsoDateTime,
+  PositiveInt,
   ProviderItemId,
   ThreadId,
   TurnId,
@@ -27,6 +28,7 @@ export const MIN_CODEX_SUBAGENT_THREAD_LIMIT = 1;
 export const MAX_CODEX_SUBAGENT_THREAD_LIMIT = 128;
 export const DEFAULT_CODEX_SUBAGENT_THREAD_LIMIT = 16;
 export const CODEX_SUBAGENT_THREAD_LIMIT_OPTION_ID = "codexSubagentThreadLimit";
+export const CODEX_AUTO_DELEGATE_OPTION_ID = "codexAutoDelegate";
 
 /**
  * Maximum concurrently open Codex spawned-agent threads for one provider
@@ -97,12 +99,16 @@ export const ProviderSendTurnInput = Schema.Struct({
   ),
   modelSelection: Schema.optional(ModelSelection),
   interactionMode: Schema.optional(ProviderInteractionMode),
+  paidApiManualSendInstanceId: Schema.optional(ProviderInstanceId),
 });
 export type ProviderSendTurnInput = typeof ProviderSendTurnInput.Type;
 
 export const ProviderSteerTurnInput = Schema.Struct({
   threadId: ThreadId,
   expectedTurnId: TurnId,
+  /** Claude mode constraints for a new turn that races an active turn. */
+  interactionMode: Schema.optional(ProviderInteractionMode),
+  runtimeMode: Schema.optional(RuntimeMode),
   input: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_INPUT_CHARS)),
   ),
@@ -168,6 +174,11 @@ export const ProviderEvent = Schema.Struct({
   requestId: Schema.optional(ApprovalRequestId),
   requestKind: Schema.optional(ProviderRequestKind),
   textDelta: Schema.optional(Schema.String),
+  childProviderThreadId: Schema.optional(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
+  ),
+  // Live runtime timing metadata, separate from the provider's wire payload.
+  responseGenerationMs: Schema.optional(PositiveInt),
   payload: Schema.optional(Schema.Unknown),
 });
 export type ProviderEvent = typeof ProviderEvent.Type;

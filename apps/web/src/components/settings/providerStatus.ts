@@ -1,4 +1,8 @@
-import type { ServerProvider, ServerProviderVersionAdvisory } from "@cafecode/contracts";
+import {
+  GROK_API_DRIVER_KIND,
+  type ServerProvider,
+  type ServerProviderVersionAdvisory,
+} from "@cafecode/contracts";
 import { compareSemverVersions } from "@cafecode/shared/semver";
 
 /**
@@ -45,12 +49,21 @@ export function getProviderSummary(provider: ServerProvider | undefined) {
     };
   }
   if (!provider.installed) {
+    if (provider.driver === GROK_API_DRIVER_KIND) {
+      return { headline: "Setup required", detail: provider.message ?? null };
+    }
     return {
       headline: "Not found",
       detail: provider.message ?? "CLI not detected on PATH.",
     };
   }
   if (provider.auth.status === "authenticated") {
+    if (provider.driver === "claudeAgent") {
+      return {
+        headline: "Saved credentials detected",
+        detail: "Use Check access in provider settings to verify a live request.",
+      };
+    }
     const authLabel = provider.auth.label ?? provider.auth.type;
     return {
       headline: authLabel ? `Authenticated · ${authLabel}` : "Authenticated",

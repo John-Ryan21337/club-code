@@ -18,6 +18,8 @@ export const SOURCE_UPDATE_GET_STATE_CHANNEL = "desktop:source-update-get-state"
 export const SOURCE_UPDATE_CHECK_CHANNEL = "desktop:source-update-check";
 export const GET_APP_BRANDING_CHANNEL = "desktop:get-app-branding";
 export const GET_LOCAL_ENVIRONMENT_BOOTSTRAP_CHANNEL = "desktop:get-local-environment-bootstrap";
+export const LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL =
+  "desktop:local-environment-bootstrap-changed";
 export const GET_DEBUG_ENDPOINT_STATE_CHANNEL = "desktop:get-debug-endpoint-state";
 export const PUBLISH_DEBUG_SNAPSHOT_CHANNEL = "desktop:publish-debug-snapshot";
 export const GET_CLIENT_SETTINGS_CHANNEL = "desktop:get-client-settings";
@@ -50,3 +52,4 @@ export const EMBEDDED_BROWSER_SNAPSHOT_CHANNEL = "desktop:embedded-browser-snaps
 export const EMBEDDED_BROWSER_CLICK_CHANNEL = "desktop:embedded-browser-click";
 export const EMBEDDED_BROWSER_TYPE_CHANNEL = "desktop:embedded-browser-type";
 export const EMBEDDED_BROWSER_STATE_CHANNEL = "desktop:embedded-browser-state";
+export const REQUEST_MICROPHONE_ACCESS_CHANNEL = "desktop:request-microphone-access";

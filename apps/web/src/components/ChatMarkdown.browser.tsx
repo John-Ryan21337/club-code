@@ -7,12 +7,14 @@ import { render } from "vitest-browser-react";
 const {
   confirmMock,
   openInPreferredEditorMock,
+  openPathMock,
   readLocalApiMock,
   revealPathMock,
   showContextMenuMock,
 } = vi.hoisted(() => ({
   confirmMock: vi.fn(async () => true),
   openInPreferredEditorMock: vi.fn(async () => "vscode"),
+  openPathMock: vi.fn(async () => undefined),
   revealPathMock: vi.fn(async () => undefined),
   showContextMenuMock: vi.fn(async () => null as string | null),
   readLocalApiMock: vi.fn(() => ({
@@ -20,6 +22,7 @@ const {
     server: { getConfig: vi.fn(async () => ({ availableEditors: ["vscode"] })) },
     shell: {
       openInEditor: vi.fn(async () => undefined),
+      openPath: openPathMock,
       revealPath: revealPathMock,
     },
     contextMenu: { show: showContextMenuMock },
@@ -49,6 +52,7 @@ describe("ChatMarkdown", () => {
   afterEach(() => {
     confirmMock.mockClear();
     openInPreferredEditorMock.mockClear();
+    openPathMock.mockClear();
     readLocalApiMock.mockClear();
     revealPathMock.mockClear();
     showContextMenuMock.mockClear();
@@ -98,6 +102,76 @@ describe("ChatMarkdown", () => {
         );
       await expect.element(link).toHaveAttribute("download", "");
       expect(openInPreferredEditorMock).not.toHaveBeenCalled();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("opens Windows PDF and Word links with spaces in the associated apps", async () => {
+    const pdfPath = "M:/ExampleProject/Reports/Two homes budget.pdf";
+    const wordPath = "M:/ExampleProject/Reports/Two homes budget.DOCX";
+    installDesktopCapabilityStub();
+    const screen = await render(
+      <ChatMarkdown
+        text={`[PDF](<${pdfPath}>) and [Word](<${wordPath}>)`}
+        cwd="M:/ExampleProject"
+      />,
+    );
+
+    try {
+      const pdf = page.getByRole("link", { name: "Two homes budget.pdf" });
+      await expect.element(pdf).toHaveAttribute("data-open-policy", "direct");
+      await pdf.click();
+      await page.getByRole("link", { name: "Two homes budget.DOCX" }).click();
+
+      await vi.waitFor(() => {
+        expect(openPathMock.mock.calls).toEqual([[pdfPath], [wordPath]]);
+      });
+      expect(openInPreferredEditorMock).not.toHaveBeenCalled();
+      expect(confirmMock).not.toHaveBeenCalled();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("preserves the line and column on a Windows drive path opened in an editor", async () => {
+    const filePath = "M:/ExampleProject/src/main.ts";
+    installDesktopCapabilityStub();
+    const screen = await render(
+      <ChatMarkdown text={`[Source](${filePath}#L42C7)`} cwd="M:/ExampleProject" />,
+    );
+
+    try {
+      await page.getByRole("link", { name: /main\.ts.*L42:C7/ }).click();
+      await vi.waitFor(() => {
+        expect(openInPreferredEditorMock).toHaveBeenCalledWith(
+          expect.anything(),
+          `${filePath}:42:7`,
+        );
+      });
+      expect(openPathMock).not.toHaveBeenCalled();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("opens a document outside the workspace only after confirmation", async () => {
+    const filePath = "M:/OtherProject/Reports/Example report.pdf";
+    confirmMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    installDesktopCapabilityStub();
+    const screen = await render(
+      <ChatMarkdown text={`[PDF](<${filePath}>)`} cwd="M:/ExampleProject" />,
+    );
+
+    try {
+      const link = page.getByRole("link", { name: "Example report.pdf" });
+      await expect.element(link).toHaveAttribute("data-open-policy", "confirm");
+      await link.click();
+      expect(confirmMock).toHaveBeenCalledWith(expect.stringContaining(filePath));
+      expect(openPathMock).not.toHaveBeenCalled();
+
+      await link.click();
+      await vi.waitFor(() => expect(openPathMock).toHaveBeenCalledExactlyOnceWith(filePath));
     } finally {
       await screen.unmount();
     }
@@ -229,7 +303,10 @@ describe("ChatMarkdown", () => {
 
   it("keeps normal web links unchanged", async () => {
     const screen = await render(
-      <ChatMarkdown text="[OpenAI](https://openai.com/docs)" cwd="/repo/project" />,
+      <ChatMarkdown
+        text="[OpenAI](https://openai.com/docs) and [Web PDF](//example.com/docs/report.pdf)"
+        cwd="/repo/project"
+      />,
     );
 
     try {
@@ -237,6 +314,11 @@ describe("ChatMarkdown", () => {
       await expect.element(link).toBeInTheDocument();
       await expect.element(link).toHaveAttribute("href", "https://openai.com/docs");
       await expect.element(link).toHaveAttribute("target", "_blank");
+
+      const webPdf = page.getByRole("link", { name: "Web PDF" });
+      await expect.element(webPdf).toHaveAttribute("href", "//example.com/docs/report.pdf");
+      await expect.element(webPdf).toHaveAttribute("target", "_blank");
+      await expect.element(webPdf).not.toHaveAttribute("data-open-policy");
     } finally {
       await screen.unmount();
     }

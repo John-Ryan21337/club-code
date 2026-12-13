@@ -203,6 +203,7 @@ describe("RuntimeLayerDiagnostics", () => {
     expect(daemon.runtimeEventSummaries).toEqual([
       { eventType: "provider.delta", count: 3, lastSeenAt: readAt },
     ]);
+    expect(daemon).not.toHaveProperty("journalRetention");
     expect(supervisor).toMatchObject({
       configured: true,
       reachable: true,
@@ -210,6 +211,60 @@ describe("RuntimeLayerDiagnostics", () => {
       transport: "ipc",
       activeSessionCount: 1,
       activeStreamCount: 1,
+    });
+  });
+
+  it("warns when row or byte usage approaches the journal limit", () => {
+    const journalRetention = {
+      durableAcknowledgedThrough: 20,
+      acknowledgedPrunedThrough: 15,
+      acknowledgedPrunedCount: 15,
+      disposablePrunedThrough: 40,
+      disposablePrunedCount: 5,
+      historicallyCompactedCount: 2,
+      protectedEventCount: 30,
+      protectedOldestCursor: 21,
+      oldestUnacknowledgedAt: readAt,
+      retainedBytes: 80,
+      pendingPublishCount: 0,
+      rowLimit: 50,
+      byteLimit: 100,
+    };
+    const mapHealth = (retainedEventCount: number, retainedBytes: number) =>
+      mapProviderDaemonHealth({
+        health: {
+          ok: true,
+          mode: "provider-daemon",
+          pid: 300,
+          ppid: 100,
+          version: "test",
+          startedAt: readAt,
+          eventCursor: 50,
+          activeSessionCount: 0,
+          configuredInstanceCount: 0,
+          retainedEventCount,
+          journalRetention: { ...journalRetention, retainedBytes },
+        },
+        configured: true,
+        reachable: true,
+        healthLatencyMs: 0,
+        error: null,
+      }).journalRetention;
+
+    expect(mapHealth(39, 79)?.pressure).toBe("normal");
+    expect(mapHealth(40, 79)?.pressure).toBe("near-limit");
+    expect(mapHealth(39, 100)?.pressure).toBe("at-limit");
+    expect(mapHealth(39, 80)).toEqual({
+      pressure: "near-limit",
+      retainedBytes: 80,
+      rowLimit: 50,
+      byteLimit: 100,
+      protectedEventCount: 30,
+      oldestUnacknowledgedAt: readAt,
+      pendingPublishCount: 0,
+      acknowledgedPrunedCount: 15,
+      disposablePrunedCount: 5,
+      historicallyCompactedCount: 2,
     });
   });
 
@@ -276,33 +331,73 @@ describe("RuntimeLayerDiagnostics", () => {
     expect(
       buildProviderRuntimeIngestionDiagnostics({
         daemonEventCursor: 175_250,
+        daemonHeadAvailable: true,
+        oldestEventCursor: 150_000,
+        nowMs: Date.parse("2026-05-26T00:01:00.000Z"),
         lastDaemonEventAt: "2026-05-26T00:01:00.000Z",
         projectorCursors,
       }),
-    ).toEqual({
+    ).toMatchObject({
       cursor: 62_294,
       daemonEventCursor: 175_250,
       lag: 112_956,
       updatedAt: readAt,
       lastDaemonEventAt: "2026-05-26T00:01:00.000Z",
+      progress: { state: "lagging" },
+      behindRetainedWindow: true,
       status: "offline",
     });
 
     expect(
       buildProviderRuntimeIngestionDiagnostics({
         daemonEventCursor: 175_250,
+        daemonHeadAvailable: true,
+        oldestEventCursor: 150_000,
         liveIngestionCursor: 175_250,
         lastDaemonEventAt: "2026-05-26T00:01:00.000Z",
         projectorCursors,
       }),
-    ).toEqual({
+    ).toMatchObject({
       cursor: 175_250,
       daemonEventCursor: 175_250,
       lag: 0,
       updatedAt: readAt,
       lastDaemonEventAt: "2026-05-26T00:01:00.000Z",
+      progress: { state: "caught-up" },
+      behindRetainedWindow: false,
       status: "online",
     });
+  });
+
+  it("distinguishes an unavailable daemon from an empty retained window", () => {
+    const stalledCursor = {
+      liveIngestionCursor: 1,
+      lastDaemonEventAt: null,
+      projectorCursors: [],
+    };
+    const unavailable = buildProviderRuntimeIngestionDiagnostics({
+      ...stalledCursor,
+      daemonEventCursor: 0,
+      daemonHeadAvailable: false,
+    });
+    expect(unavailable).toMatchObject({ status: "unknown", progress: { state: "unavailable" } });
+    expect(unavailable).not.toHaveProperty("behindRetainedWindow");
+    expect(
+      buildProviderRuntimeIngestionDiagnostics({
+        ...stalledCursor,
+        daemonEventCursor: 3,
+        daemonHeadAvailable: true,
+        oldestEventCursor: null,
+      }),
+    ).toMatchObject({ lag: 2, behindRetainedWindow: true });
+    expect(
+      buildProviderRuntimeIngestionDiagnostics({
+        ...stalledCursor,
+        daemonEventCursor: 3,
+        daemonHeadAvailable: true,
+        oldestEventCursor: 2,
+      }),
+    ).toMatchObject({ lag: 2, behindRetainedWindow: false });
   });
 
   it("describes the orchestrator as an in-process backend subsystem", () => {

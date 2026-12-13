@@ -20,17 +20,24 @@
  *
  * @module provider/builtInDrivers
  */
+import { makeAcpChatDriver } from "./Drivers/AcpChatDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
+import { GrokApiDriver } from "./Drivers/GrokApiDriver.ts";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "./Drivers/OpenCodeDriver.ts";
 import type { AnyProviderDriver } from "./ProviderDriver.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 
 /**
  * Union of infrastructure services required to construct any built-in
  * driver. The registry layer declares `R = BuiltInDriversEnv`; the runtime
  * layer must provide every service in this union.
  */
-export type BuiltInDriversEnv = ClaudeDriverEnv | CodexDriverEnv | OpenCodeDriverEnv;
+export type BuiltInDriversEnv =
+  | ClaudeDriverEnv
+  | CodexDriverEnv
+  | OpenCodeDriverEnv
+  | ServerSettingsService;
 
 /**
  * Ordered list of built-in drivers. Order matters only for tie-breaking in
@@ -41,4 +48,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   CodexDriver,
   ClaudeDriver,
   OpenCodeDriver,
+  makeAcpChatDriver("gemini"),
+  makeAcpChatDriver("axiom"),
+  GrokApiDriver,
 ];

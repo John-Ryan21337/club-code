@@ -2,9 +2,20 @@ import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@ca
 import { describe, expect, it } from "vitest";
 import {
   deriveProviderInstanceEntries,
+  needsSupervisedChatMode,
   resolveSelectableProviderInstance,
   resolveProviderDriverKindForInstanceSelection,
 } from "./providerInstances";
+
+it.each(["gemini", "grokApi", "axiom"])("requires Supervised chat for %s", (kind) => {
+  const driver = ProviderDriverKind.make(kind);
+  expect(needsSupervisedChatMode(driver, "full-access", "default")).toBe(true);
+  expect(needsSupervisedChatMode(driver, "approval-required", "plan")).toBe(true);
+  expect(needsSupervisedChatMode(driver, "approval-required", "default")).toBe(false);
+  expect(needsSupervisedChatMode(ProviderDriverKind.make("codex"), "full-access", "default")).toBe(
+    false,
+  );
+});
 
 function provider(input: {
   provider: ProviderDriverKind;

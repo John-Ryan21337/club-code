@@ -7,6 +7,8 @@
  * @module ProjectionSnapshotQuery
  */
 import type {
+  GetThreadAgentConversationsInput,
+  GetThreadAgentConversationsResult,
   OrchestrationCheckpointSummary,
   OrchestrationProject,
   OrchestrationProjectShell,
@@ -199,6 +201,10 @@ export interface ProjectionSnapshotQueryShape {
    * Historical work-log rows use this query to hydrate older turn activity on
    * demand without expanding the hot subscription payload for every thread.
    */
+  readonly getThreadAgentConversations: (
+    input: GetThreadAgentConversationsInput,
+  ) => Effect.Effect<GetThreadAgentConversationsResult, ProjectionRepositoryError>;
+
   readonly getThreadTurnActivityPage: (
     input: OrchestrationThreadTurnActivityPageInput,
   ) => Effect.Effect<OrchestrationThreadTurnActivityPage, ProjectionRepositoryError>;

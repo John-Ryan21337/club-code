@@ -15,6 +15,7 @@ import {
 import {
   ProviderSessionRuntime,
   ProviderSessionRuntimeRepository,
+  UpdateTerminalProviderSessionRuntime,
   type ProviderSessionRuntimeRepositoryShape,
 } from "../Services/ProviderSessionRuntime.ts";
 
@@ -22,6 +23,13 @@ const ProviderSessionRuntimeDbRowSchema = ProviderSessionRuntime.mapFields(
   Struct.assign({
     resumeCursor: Schema.NullOr(Schema.fromJsonString(Schema.Unknown)),
     runtimePayload: Schema.NullOr(Schema.fromJsonString(Schema.Unknown)),
+  }),
+);
+
+const TerminalProviderSessionRuntimeDbRowSchema = UpdateTerminalProviderSessionRuntime.mapFields(
+  Struct.assign({
+    resumeCursor: Schema.optionalKey(Schema.NullOr(Schema.fromJsonString(Schema.Unknown))),
+    runtimePayload: Schema.fromJsonString(Schema.Unknown),
   }),
 );
 
@@ -79,6 +87,52 @@ const makeProviderSessionRuntimeRepository = Effect.gen(function* () {
           last_seen_at = excluded.last_seen_at,
           resume_cursor_json = excluded.resume_cursor_json,
           runtime_payload_json = excluded.runtime_payload_json
+      `,
+  });
+
+  const existingPayload = sql`
+    CASE WHEN json_valid(provider_session_runtime.runtime_payload_json)
+      THEN provider_session_runtime.runtime_payload_json
+      ELSE '{}'
+    END
+  `;
+  const existingActiveTurn = sql`
+    CASE WHEN json_type(${existingPayload}, '$.activeTurnId') = 'text'
+      THEN nullif(json_extract(${existingPayload}, '$.activeTurnId'), '')
+    END
+  `;
+
+  // Match and update under the same SQLite write. Lifecycle payloads carry flat
+  // metadata, and the explicit JSON nulls record the cleared turn/error fields.
+  const updateTerminalRuntimeRow = SqlSchema.findOneOption({
+    Request: TerminalProviderSessionRuntimeDbRowSchema,
+    Result: GetRuntimeRequestSchema,
+    execute: (runtime) =>
+      sql`
+        UPDATE provider_session_runtime SET
+          provider_instance_id = ${runtime.providerInstanceId},
+          status = ${runtime.status},
+          last_seen_at = ${runtime.lastSeenAt},
+          resume_cursor_json = CASE WHEN ${runtime.resumeCursor !== undefined ? 1 : 0} = 1
+            THEN ${runtime.resumeCursor ?? null} ELSE resume_cursor_json END,
+          runtime_payload_json = json_set(
+            json_patch(${existingPayload}, ${runtime.runtimePayload}),
+            '$.activeTurnId', null,
+            '$.lastError', json_extract(${runtime.runtimePayload}, '$.lastError')
+          )
+        WHERE thread_id = ${runtime.threadId}
+          AND provider_name = ${runtime.providerName}
+          AND COALESCE(provider_instance_id, ${runtime.legacyProviderInstanceId}) = ${runtime.providerInstanceId}
+          -- A null turn can belong to a live successor awaiting turn/start.
+          -- A provider exit must match the active ID before the reaper can
+          -- trust a stopped binding. Ambiguous exits still reach ingestion
+          -- for inventory checks. Some drivers deliver resume cursors with
+          -- turn completions even when there was no active turn notification.
+          AND (
+            (${existingActiveTurn}) = ${runtime.eventTurnId}
+            OR (${runtime.status} <> 'stopped' AND (${existingActiveTurn}) IS NULL)
+          )
+        RETURNING thread_id AS "threadId"
       `,
   });
 
@@ -141,6 +195,19 @@ const makeProviderSessionRuntimeRepository = Effect.gen(function* () {
       ),
     );
 
+  const updateForTerminalEvent: ProviderSessionRuntimeRepositoryShape["updateForTerminalEvent"] = (
+    runtime,
+  ) =>
+    updateTerminalRuntimeRow(runtime).pipe(
+      Effect.map(Option.isSome),
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProviderSessionRuntimeRepository.updateForTerminalEvent:query",
+          "ProviderSessionRuntimeRepository.updateForTerminalEvent:encodeOrDecode",
+        ),
+      ),
+    );
+
   const getByThreadId: ProviderSessionRuntimeRepositoryShape["getByThreadId"] = (input) =>
     getRuntimeRowByThreadId(input).pipe(
       Effect.mapError(
@@ -196,6 +263,7 @@ const makeProviderSessionRuntimeRepository = Effect.gen(function* () {
 
   return {
     upsert,
+    updateForTerminalEvent,
     getByThreadId,
     list,
     deleteByThreadId,

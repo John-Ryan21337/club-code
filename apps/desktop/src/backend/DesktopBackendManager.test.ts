@@ -134,6 +134,7 @@ function makeManagerLayer(input: {
           activate: Effect.void,
           createMainIfBackendReady: Effect.void,
           handleBackendReady: Effect.void,
+          invalidateLocalEnvironmentBootstrap: Effect.void,
           dispatchMenuAction: () => Effect.void,
           syncAppearance: Effect.void,
           getWindowOpacityState: Effect.succeed({
@@ -291,6 +292,7 @@ describe("DesktopBackendManager", () => {
     Effect.gen(function* () {
       let startCount = 0;
       let closedCount = 0;
+      let bootstrapInvalidations = 0;
       const closed = yield* Deferred.make<void>();
       const startedPids = yield* Queue.unbounded<number>();
       const ready = yield* Deferred.make<void>();
@@ -326,18 +328,23 @@ describe("DesktopBackendManager", () => {
         },
         desktopWindow: {
           handleBackendReady: Deferred.succeed(ready, void 0).pipe(Effect.asVoid),
+          invalidateLocalEnvironmentBootstrap: Effect.sync(() => {
+            bootstrapInvalidations += 1;
+          }),
         },
       });
 
       yield* Effect.gen(function* () {
         const manager = yield* DesktopBackendManager.DesktopBackendManager;
         assert.isTrue(Option.isNone(yield* manager.currentConfig));
+        assert.equal(bootstrapInvalidations, 0);
 
         yield* manager.start;
         assert.equal(yield* Queue.take(startedPids), 123);
         yield* Deferred.await(ready);
         assert.isTrue(yield* Ref.get(backendReady));
         assert.deepEqual(yield* manager.currentConfig, Option.some(baseConfig));
+        assert.equal(bootstrapInvalidations, 1);
 
         const runningSnapshot = yield* manager.snapshot;
         assert.equal(runningSnapshot.ready, true);

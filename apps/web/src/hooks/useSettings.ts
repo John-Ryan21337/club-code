@@ -11,7 +11,13 @@
  * store.
  */
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import { ServerSettings, type ServerSettingsPatch } from "@cafecode/contracts";
+import {
+  GROK_API_DRIVER_KIND,
+  GROK_API_KEY_NAME,
+  ProviderInstanceId,
+  ServerSettings,
+  type ServerSettingsPatch,
+} from "@cafecode/contracts";
 import {
   type ClientSettingsPatch,
   type ClientSettings,
@@ -24,6 +30,7 @@ import * as Struct from "effect/Struct";
 import * as Equal from "effect/Equal";
 import { applyClientSettingsPatch } from "@cafecode/shared/clientSettings";
 import { toastManager } from "../components/ui/toast";
+import { trackServerSettingsWrite } from "../serverSettingsWriteState";
 import { applyServerSettingsPatch } from "@cafecode/shared/serverSettings";
 import {
   applyClientSettingsUpdated,
@@ -217,34 +224,54 @@ async function applyUnifiedSettingsPatch(patch: Partial<UnifiedSettings>): Promi
   const localClientPatch = currentServerConfig ? localPatch : clientPatch;
 
   if (Object.keys(serverPatch).length > 0) {
-    if (currentServerConfig) {
-      const previousSettings = currentServerConfig.settings;
-      const optimisticSettings = applyServerSettingsPatch(previousSettings, serverPatch);
-      markPatchRevision(serverPatch, serverFieldRevisions, revision);
-      applySettingsUpdated(optimisticSettings);
-      writes.push(
-        ensureLocalApi()
-          .server.updateSettings(serverPatch)
-          .catch((error) => {
-            const latestSettings = getServerConfig()?.settings;
-            if (latestSettings) {
-              applySettingsUpdated(
-                rollbackOptimisticPatch(
-                  latestSettings,
-                  previousSettings,
-                  optimisticSettings,
-                  serverPatch,
-                  serverFieldRevisions,
-                  revision,
-                ),
-              );
-            }
-            throw error;
-          }),
-      );
-    } else {
-      writes.push(ensureLocalApi().server.updateSettings(serverPatch));
-    }
+    writes.push(
+      trackServerSettingsWrite(async () => {
+        if (currentServerConfig) {
+          const previousSettings = currentServerConfig.settings;
+          const providerInstances =
+            serverPatch.providerInstances === undefined
+              ? undefined
+              : { ...serverPatch.providerInstances };
+          for (const [id, instance] of Object.entries(providerInstances ?? {})) {
+            if (!providerInstances || instance.driver !== GROK_API_DRIVER_KIND) continue;
+            const key = instance.environment?.find(
+              (variable) => variable.name === GROK_API_KEY_NAME,
+            );
+            if (!key?.value) continue;
+            providerInstances[ProviderInstanceId.make(id)] = {
+              ...instance,
+              environment: [{ ...key, value: "", sensitive: true, valueRedacted: true }],
+            };
+          }
+          const optimisticSettings = applyServerSettingsPatch(previousSettings, {
+            ...serverPatch,
+            ...(providerInstances ? { providerInstances } : {}),
+          });
+          markPatchRevision(serverPatch, serverFieldRevisions, revision);
+          applySettingsUpdated(optimisticSettings);
+          await ensureLocalApi()
+            .server.updateSettings(serverPatch)
+            .catch((error) => {
+              const latestSettings = getServerConfig()?.settings;
+              if (latestSettings) {
+                applySettingsUpdated(
+                  rollbackOptimisticPatch(
+                    latestSettings,
+                    previousSettings,
+                    optimisticSettings,
+                    serverPatch,
+                    serverFieldRevisions,
+                    revision,
+                  ),
+                );
+              }
+              throw error;
+            });
+        } else {
+          await ensureLocalApi().server.updateSettings(serverPatch);
+        }
+      }),
+    );
   }
 
   if (Object.keys(sharedClientPatch).length > 0 && currentServerConfig) {

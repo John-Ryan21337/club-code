@@ -9,6 +9,7 @@ import { ChatAttachment, IsoDateTime } from "@cafecode/contracts";
 
 import { toPersistenceSqlError } from "../Errors.ts";
 import {
+  AppendStreamingProjectionThreadMessageDeltaInput,
   CloseStreamingProjectionThreadMessagesByTurnInput,
   GetProjectionThreadMessageInput,
   GetProjectionThreadMessageByThreadInput,
@@ -98,6 +99,57 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
           updated_at = excluded.updated_at
       `;
     },
+  });
+
+  const appendStreamingProjectionThreadMessageDeltaRow = SqlSchema.findOneOption({
+    Request: AppendStreamingProjectionThreadMessageDeltaInput,
+    Result: Schema.Struct({ appended: Schema.Literal(1) }),
+    // Existing metadata must be compatible with the delta. Attachment-bearing
+    // and legacy rows still go through the full row decoder. Comparing SQLite
+    // bytes gives the JS timestamp order for ASCII strings, including offsets.
+    execute: (row) => sql`
+      INSERT INTO projection_thread_messages (
+        message_id,
+        thread_id,
+        turn_id,
+        role,
+        text,
+        attachments_json,
+        is_streaming,
+        created_at,
+        updated_at
+      )
+      VALUES (
+        ${row.messageId},
+        ${row.threadId},
+        ${row.turnId},
+        'assistant',
+        ${row.deltaText},
+        NULL,
+        1,
+        ${row.createdAt},
+        ${row.updatedAt}
+      )
+      ON CONFLICT (thread_id, message_id)
+      DO UPDATE SET
+        text = projection_thread_messages.text || excluded.text,
+        is_streaming = 1,
+        updated_at = CASE
+          WHEN projection_thread_messages.updated_at > excluded.updated_at
+          THEN projection_thread_messages.updated_at
+          ELSE excluded.updated_at
+        END
+      WHERE projection_thread_messages.role = excluded.role
+        AND projection_thread_messages.turn_id IS excluded.turn_id
+        AND projection_thread_messages.attachments_json IS NULL
+        AND typeof(projection_thread_messages.is_streaming) IN ('integer', 'real')
+        AND typeof(projection_thread_messages.text) = 'text'
+        AND typeof(projection_thread_messages.created_at) = 'text'
+        AND typeof(projection_thread_messages.updated_at) = 'text'
+        AND length(CAST(projection_thread_messages.updated_at AS BLOB)) =
+            length(projection_thread_messages.updated_at)
+      RETURNING 1 AS appended
+    `,
   });
 
   const getProjectionThreadMessageRow = SqlSchema.findOneOption({
@@ -211,6 +263,19 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
       Effect.mapError(toPersistenceSqlError("ProjectionThreadMessageRepository.upsert:query")),
     );
 
+  const tryAppendStreamingDelta: ProjectionThreadMessageRepositoryShape["tryAppendStreamingDelta"] =
+    (input) => {
+      // IsoDateTime accepts historical strings outside the usual ISO format.
+      // Keep those comparisons in JS, where they have always run.
+      if (!/^[ -~]*$/u.test(input.updatedAt)) return Effect.succeed(false);
+      return appendStreamingProjectionThreadMessageDeltaRow(input).pipe(
+        Effect.map(Option.isSome),
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionThreadMessageRepository.tryAppendStreamingDelta:query"),
+        ),
+      );
+    };
+
   const getByMessageId: ProjectionThreadMessageRepositoryShape["getByMessageId"] = (input) =>
     getProjectionThreadMessageRow(input).pipe(
       Effect.mapError(
@@ -265,6 +330,7 @@ const makeProjectionThreadMessageRepository = Effect.gen(function* () {
 
   return {
     upsert,
+    tryAppendStreamingDelta,
     getByMessageId,
     getByThreadAndMessageId,
     listByThreadId,

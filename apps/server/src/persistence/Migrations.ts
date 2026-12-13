@@ -81,6 +81,10 @@ import Migration0067 from "./Migrations/067_ProjectionThreadManualFollowUps.ts";
 import Migration0068 from "./Migrations/068_ProjectionThreadGoals.ts";
 import Migration0069 from "./Migrations/069_MigrateAutoNudgeBuiltInPrompts.ts";
 import Migration0070 from "./Migrations/070_CollaborationEvents.ts";
+import Migration0071 from "./Migrations/071_UsageAccounting.ts";
+import Migration0074 from "./Migrations/074_ProviderProjectionFailures.ts";
+import Migration0073 from "./Migrations/073_ProviderPendingPlans.ts";
+import Migration0072 from "./Migrations/072_RecoveredTurnMarker.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -173,6 +177,10 @@ export const migrationEntries = [
   [68, "ProjectionThreadGoals", Migration0068],
   [69, "MigrateAutoNudgeBuiltInPrompts", Migration0069],
   [70, "CollaborationEvents", Migration0070],
+  [71, "UsageAccounting", Migration0071],
+  [72, "RecoveredTurnMarker", Migration0072],
+  [73, "ProviderPendingPlans", Migration0073],
+  [74, "ProviderProjectionFailures", Migration0074],
 ] as const;
 
 export const makeMigrationLoader = (throughId?: number) =>

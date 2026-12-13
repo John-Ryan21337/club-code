@@ -43,6 +43,10 @@ const threadCache = new WeakMap<
   }
 >();
 
+export function clearDerivedThreadCache(shell: ThreadShell): void {
+  threadCache.delete(shell);
+}
+
 function collectByIds<TKey extends string, TValue>(
   ids: readonly TKey[] | undefined,
   byId: Record<TKey, TValue> | undefined,

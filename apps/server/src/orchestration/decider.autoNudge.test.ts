@@ -364,6 +364,7 @@ it.effect("dispatches only the persisted exact-thread prompt and rejects duplica
     assert.equal(turnStartEvent?.type, "thread.turn-start-requested");
     if (turnStartEvent?.type === "thread.turn-start-requested") {
       assert.equal(turnStartEvent.payload.dispatchSource, "auto-nudge");
+      assert.isUndefined(turnStartEvent.payload.manualSend);
     }
 
     const duplicateFailure = yield* Effect.flip(

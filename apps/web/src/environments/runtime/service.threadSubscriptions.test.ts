@@ -1,3 +1,4 @@
+import { scopedThreadKey, scopeThreadRef } from "@cafecode/client-runtime";
 import { QueryClient } from "@tanstack/react-query";
 import {
   DEFAULT_THREAD_AUTO_NUDGE_CONFIG,
@@ -371,6 +372,7 @@ describe("retainThreadDetailSubscription", () => {
     await resetEnvironmentServiceForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} });
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -389,6 +391,7 @@ describe("retainThreadDetailSubscription", () => {
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
     expect(mockSubscribeThread).toHaveBeenLastCalledWith({ threadId }, expect.any(Function), {
       retryNonTransportErrors: true,
+      onStreamEnd: expect.any(Function),
     });
 
     releaseFirst();
@@ -406,6 +409,180 @@ describe("retainThreadDetailSubscription", () => {
 
     stop();
     await resetEnvironmentServiceForTests();
+  });
+
+  it("releases idle history and rehydrates the same cursor without replay from the old stream", async () => {
+    const { retainThreadDetailSubscription, startEnvironmentConnectionService } =
+      await import("./service");
+    const { selectThreadByRef, useStore } = await import("../../store");
+    const { useComposerDraftStore } = await import("../../composerDraftStore");
+    const { useUiStateStore } = await import("../../uiStateStore");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    const environmentId = EnvironmentId.make("env-1");
+    const threadId = ThreadId.make("thread-detail-eviction");
+    const threadRef = scopeThreadRef(environmentId, threadId);
+    const threadKey = scopedThreadKey(threadRef);
+    const connectionInput = mockCreateEnvironmentConnection.mock.calls[0]![0];
+    connectionInput.syncShellSnapshot(
+      makeThreadShellSnapshot({ threadId, sessionStatus: "ready" }),
+      environmentId,
+    );
+
+    const detail = makeThreadDetail({ threadId, sessionStatus: "ready" });
+    const messageId = MessageId.make("completed-message");
+    const snapshot: OrchestrationThreadStreamItem = {
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: 20,
+        thread: {
+          ...detail,
+          messages: [
+            {
+              id: messageId,
+              role: "assistant",
+              text: "Completed response",
+              turnId: TurnId.make("turn-1"),
+              streaming: false,
+              createdAt: detail.createdAt,
+              updatedAt: detail.updatedAt,
+            },
+          ],
+        },
+      },
+    };
+
+    const release = retainThreadDetailSubscription(environmentId, threadId);
+    const oldStream = mockSubscribeThread.mock.calls[0]![1] as (
+      item: OrchestrationThreadStreamItem,
+    ) => void;
+    oldStream(snapshot);
+    const chunks = await makeThreadDetailSnapshotChunks({
+      snapshotSequence: 98,
+      thread: { ...detail, title: "Late obsolete snapshot" },
+    });
+    let resolveDigest!: (digest: ArrayBuffer) => void;
+    const delayedDigest = new Promise<ArrayBuffer>((resolve) => {
+      resolveDigest = resolve;
+    });
+    vi.spyOn(globalThis.crypto.subtle, "digest").mockReturnValueOnce(delayedDigest);
+    for (const chunk of chunks) {
+      oldStream(chunk);
+    }
+    useComposerDraftStore.getState().setPrompt(threadRef, "Unsent draft");
+    useUiStateStore.getState().markThreadVisited(threadKey, detail.updatedAt);
+    useStore.getState().setThreadBranch(threadRef, "optimistic-branch", null);
+    const getEnvironment = () => useStore.getState().environmentStateById[environmentId]!;
+    const getThread = () => selectThreadByRef(useStore.getState(), threadRef)!;
+    const shell = getEnvironment().threadShellById[threadId];
+    const sidebar = getEnvironment().sidebarThreadSummaryById[threadId];
+    expect(getThread().messages[0]?.text).toBe("Completed response");
+
+    release();
+    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
+    expect(getEnvironment().messageIdsByThreadId[threadId]).toBeUndefined();
+    expect(getEnvironment().activityIdsByThreadId[threadId]).toBeUndefined();
+    expect(getEnvironment().turnDiffIdsByThreadId[threadId]).toBeUndefined();
+    expect(getEnvironment().threadShellById[threadId]).toBe(shell);
+    expect(getEnvironment().sidebarThreadSummaryById[threadId]).toBe(sidebar);
+    expect(getThread().branch).toBe("optimistic-branch");
+    expect(getThread().latestTurn?.state).toBe("completed");
+    expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(
+      "Unsent draft",
+    );
+    expect(useUiStateStore.getState().threadLastVisitedAtById[threadKey]).toBe(detail.updatedAt);
+
+    const releaseReopen = retainThreadDetailSubscription(environmentId, threadId);
+    const newStream = mockSubscribeThread.mock.calls[1]![1] as typeof oldStream;
+    oldStream({ ...snapshot, snapshot: { ...snapshot.snapshot, snapshotSequence: 99 } });
+    oldStream({
+      kind: "event",
+      event: makeThreadSessionSetEvent({ threadId, sequence: 100, sessionStatus: "running" }),
+    });
+    expect(getThread().messages).toEqual([]);
+    newStream(snapshot);
+    resolveDigest(
+      Uint8Array.from(chunks[0]!.sha256.match(/../g)!, (octet) => Number.parseInt(octet, 16))
+        .buffer,
+    );
+    await vi.advanceTimersByTimeAsync(16);
+    vi.restoreAllMocks();
+    expect(getThread().messages[0]?.text).toBe("Completed response");
+    expect(getThread().title).toBe("Thread");
+    expect(getThread().branch).toBe("optimistic-branch");
+    expect(getThread().session?.orchestrationStatus).toBe("ready");
+
+    newStream({
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: 21,
+        thread: {
+          ...snapshot.snapshot.thread,
+          branch: "confirmed",
+          updatedAt: "2026-04-14T00:00:00.000Z",
+        },
+      },
+    });
+    expect(getThread().branch).toBe("confirmed");
+
+    releaseReopen();
+    useComposerDraftStore.getState().setPrompt(threadRef, "");
+    useUiStateStore.getState().clearThreadUi(threadKey);
+    stop();
+  });
+
+  it("keeps an observed background task attached after its parent turn settles", async () => {
+    const { retainThreadDetailSubscription, startEnvironmentConnectionService } =
+      await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    const environmentId = EnvironmentId.make("env-1");
+    const threadId = ThreadId.make("thread-background-task");
+    const release = retainThreadDetailSubscription(environmentId, threadId);
+    const stream = mockSubscribeThread.mock.calls[0]![1] as (
+      item: OrchestrationThreadStreamItem,
+    ) => void;
+    const detail = makeThreadDetail({ threadId, sessionStatus: "ready" });
+    const started = {
+      id: EventId.make("task-started"),
+      kind: "task.started",
+      tone: "info" as const,
+      summary: "Task started",
+      payload: { taskId: "task-1" },
+      turnId: TurnId.make("turn-1"),
+      createdAt: detail.createdAt,
+      sequence: 19,
+    };
+    stream({
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: 20,
+        thread: { ...detail, activities: [started] },
+      },
+    });
+    release();
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+    expect(mockThreadUnsubscribe).not.toHaveBeenCalled();
+
+    stream({
+      kind: "event",
+      event: {
+        ...makeThreadSessionSetEvent({ threadId, sequence: 21, sessionStatus: "ready" }),
+        type: "thread.activity-appended",
+        payload: {
+          threadId,
+          activity: {
+            ...started,
+            id: EventId.make("task-completed"),
+            kind: "task.completed",
+            summary: "Task completed",
+            sequence: 21,
+          },
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
+    stop();
   });
 
   it("ignores stale thread detail events already covered by the snapshot", async () => {
@@ -650,6 +827,42 @@ describe("retainThreadDetailSubscription", () => {
     const release = retainThreadDetailSubscription(environmentId, threadId);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(1);
 
+    const { useStore } = await import("../../store");
+    const messageId = MessageId.make("recovered-answer");
+    const publishSnapshot = (index: number, sequence: number, text: string, streaming: boolean) => {
+      const receive = mockSubscribeThread.mock.calls[index]?.[1] as
+        | ((item: OrchestrationThreadStreamItem) => void)
+        | undefined;
+      if (!receive) throw new Error("Missing retained subscription");
+      receive({
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: sequence,
+          thread: {
+            ...makeThreadDetail({ threadId, sessionStatus: streaming ? "running" : "ready" }),
+            messages: [
+              {
+                id: messageId,
+                role: "assistant",
+                text,
+                turnId: TurnId.make("turn-1"),
+                streaming,
+                createdAt: "2026-04-13T00:00:00.000Z",
+                updatedAt: "2026-04-13T00:00:00.000Z",
+              },
+            ],
+          },
+        },
+      });
+      return receive;
+    };
+    publishSnapshot(0, 20, "prefixsuffix", true);
+    expect(
+      useStore.getState().environmentStateById[environmentId]?.messageByThreadId[threadId]?.[
+        messageId
+      ]?.text,
+    ).toBe("prefixsuffix");
+
     await disconnectSavedEnvironment(environmentId);
     expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
     expect(
@@ -660,6 +873,21 @@ describe("retainThreadDetailSubscription", () => {
     await reconnectPromise;
     expect(mockCreateEnvironmentConnection).toHaveBeenCalledTimes(3);
     expect(mockSubscribeThread).toHaveBeenCalledTimes(2);
+    const current = publishSnapshot(1, 100034, "prefix middle suffix", false);
+    current({
+      kind: "event",
+      event: makeThreadSessionSetEvent({ threadId, sequence: 100033, sessionStatus: "running" }),
+    });
+    publishSnapshot(1, 100034, "prefix middle suffix", false);
+    await vi.runOnlyPendingTimersAsync();
+    const state = useStore.getState().environmentStateById[environmentId];
+    expect(state?.messageIdsByThreadId[threadId]).toEqual([messageId]);
+    expect(state?.messageByThreadId[threadId]?.[messageId]).toMatchObject({
+      text: "prefix middle suffix",
+      streaming: false,
+    });
+    expect(state?.threadSessionById[threadId]?.status).toBe("ready");
+    expect(state?.threadTurnStateById[threadId]?.latestTurn?.state).toBe("completed");
 
     release();
     stop();
@@ -749,6 +977,49 @@ describe("retainThreadDetailSubscription", () => {
 
     stop();
     await resetEnvironmentServiceForTests();
+  });
+
+  it("evicts closed history at capacity and preserves retained details", async () => {
+    const { retainThreadDetailSubscription, startEnvironmentConnectionService } =
+      await import("./service");
+    const { useStore } = await import("../../store");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    const environmentId = EnvironmentId.make("env-1");
+    const otherEnvironmentId = EnvironmentId.make("env-other");
+    const retainedThreadId = ThreadId.make("retained-thread");
+    const oldestThreadId = ThreadId.make("oldest-thread");
+    const oldestDetail = makeThreadDetail({ threadId: oldestThreadId, sessionStatus: "ready" });
+
+    const releaseRetained = retainThreadDetailSubscription(environmentId, retainedThreadId);
+    const retainedDetail = makeThreadDetail({ threadId: retainedThreadId, sessionStatus: "ready" });
+    mockSubscribeThread.mock.calls[0]![1]({
+      kind: "snapshot",
+      snapshot: { snapshotSequence: 8, thread: retainedDetail },
+    });
+    useStore.getState().syncServerThreadDetail(oldestDetail, otherEnvironmentId);
+
+    for (let index = 0; index < 32; index += 1) {
+      const threadId = index === 0 ? oldestThreadId : ThreadId.make("cached-thread-" + index);
+      const release = retainThreadDetailSubscription(environmentId, threadId);
+      mockSubscribeThread.mock.calls[index + 1]![1]({
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: 8,
+          thread: makeThreadDetail({ threadId, sessionStatus: "ready" }),
+        },
+      });
+      release();
+    }
+
+    const state = useStore.getState().environmentStateById;
+    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
+    expect(state[environmentId]?.threadShellById[oldestThreadId]).toBeDefined();
+    expect(state[environmentId]?.messageIdsByThreadId[oldestThreadId]).toBeUndefined();
+    expect(state[environmentId]?.messageIdsByThreadId[retainedThreadId]).toEqual([]);
+    expect(state[otherEnvironmentId]?.messageIdsByThreadId[oldestThreadId]).toEqual([]);
+
+    releaseRetained();
+    stop();
   });
 
   it("allows a larger idle cache before capacity eviction starts", async () => {

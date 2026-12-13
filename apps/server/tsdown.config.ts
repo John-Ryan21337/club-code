@@ -3,7 +3,11 @@ import { defineConfig } from "tsdown";
 const internalPackagePrefixes = ["@cafecode/", "effect-codex-app-server"];
 
 export default defineConfig({
-  entry: ["src/bin.ts", "src/launcher.ts"],
+  entry: {
+    bin: "src/bin.ts",
+    launcher: "src/launcher.ts",
+    "sqlite-worker": "src/persistence/sqliteWorker.ts",
+  },
   outDir: "dist",
   sourcemap: true,
   clean: true,

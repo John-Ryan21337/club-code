@@ -237,8 +237,7 @@ export function AddProviderInstanceDialog({
           <DialogHeader className="border-b border-border/70 bg-background">
             <DialogTitle>Add provider instance</DialogTitle>
             <DialogDescription>
-              Configure another Codex, Claude, OpenCode, or local LM Studio instance and make it
-              available to new chats.
+              Choose and configure a provider instance for chats.
             </DialogDescription>
             <div className="grid grid-cols-3 gap-2">
               {wizardSteps.map((step, index) => (

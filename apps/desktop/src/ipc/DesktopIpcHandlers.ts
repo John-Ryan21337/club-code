@@ -1,7 +1,12 @@
 import * as Effect from "effect/Effect";
+import { requestMicrophoneAccess } from "./methods/microphone.ts";
 
 import * as DesktopIpc from "./DesktopIpc.ts";
 import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
+import {
+  getSettingsProfileLibrary,
+  setSettingsProfileLibrary,
+} from "./methods/settingsProfiles.ts";
 import {
   getSavedEnvironmentRegistry,
   getSavedEnvironmentSecret,
@@ -62,6 +67,7 @@ import {
 
 export const installDesktopIpcHandlers = Effect.gen(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
+  yield* ipc.handleFromSender(requestMicrophoneAccess);
 
   yield* ipc.handleSync(getAppBranding);
   yield* ipc.handleSync(getLocalEnvironmentBootstrap);
@@ -71,6 +77,8 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
 
   yield* ipc.handle(getClientSettings);
   yield* ipc.handle(setClientSettings);
+  yield* ipc.handle(getSettingsProfileLibrary);
+  yield* ipc.handle(setSettingsProfileLibrary);
   yield* ipc.handle(setPowerSaveBlockerState);
   yield* ipc.handle(getSavedEnvironmentRegistry);
   yield* ipc.handle(setSavedEnvironmentRegistry);

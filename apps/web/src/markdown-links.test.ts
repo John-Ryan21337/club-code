@@ -5,38 +5,21 @@ import {
   resolveMarkdownFileLinkMeta,
   resolveMarkdownFileLinkTarget,
   resolveWorkspaceDownloadTarget,
-  rewriteMarkdownFileUriHref,
 } from "./markdown-links";
 
-describe("rewriteMarkdownFileUriHref", () => {
-  it("rewrites file uri hrefs into direct path hrefs", () => {
-    expect(rewriteMarkdownFileUriHref("file:///Users/julius/project/src/main.ts#L42")).toBe(
-      "/Users/julius/project/src/main.ts#L42",
-    );
-  });
-
-  it("preserves encoded octets so file paths are decoded only once later", () => {
-    expect(rewriteMarkdownFileUriHref("file:///Users/julius/project/file%2520name.md")).toBe(
-      "/Users/julius/project/file%2520name.md",
-    );
-  });
-
-  it("normalizes file uri hrefs for windows drive paths", () => {
-    expect(
-      rewriteMarkdownFileUriHref(
-        "file:///D:/Programme/t3code/apps/web/src/components/chat/OpenInPicker.tsx#L69",
-      ),
-    ).toBe("D:/Programme/t3code/apps/web/src/components/chat/OpenInPicker.tsx#L69");
-  });
-
-  it("unwraps angle-bracketed file uri hrefs", () => {
-    expect(
-      rewriteMarkdownFileUriHref(" <file:///D:/Programme/t3code/apps/web/src/markdown-links.ts> "),
-    ).toBe("D:/Programme/t3code/apps/web/src/markdown-links.ts");
-  });
-});
-
 describe("resolveMarkdownFileLinkTarget", () => {
+  it("maps line anchors in file URLs to editor line suffixes", () => {
+    expect(resolveMarkdownFileLinkTarget("file:///Users/julius/project/src/main.ts#L42")).toBe(
+      "/Users/julius/project/src/main.ts:42",
+    );
+  });
+
+  it("resolves angle-bracketed Windows file URLs with spaces", () => {
+    expect(resolveMarkdownFileLinkTarget(" <file:///M:/ExampleProject/Example report.pdf> ")).toBe(
+      "M:/ExampleProject/Example report.pdf",
+    );
+  });
+
   it("resolves absolute posix file paths", () => {
     expect(resolveMarkdownFileLinkTarget("/Users/julius/project/AGENTS.md")).toBe(
       "/Users/julius/project/AGENTS.md",
@@ -69,6 +52,8 @@ describe("resolveMarkdownFileLinkTarget", () => {
 
   it("ignores external urls", () => {
     expect(resolveMarkdownFileLinkTarget("https://example.com/docs")).toBeNull();
+    expect(resolveMarkdownFileLinkTarget("//example.com/docs/page.pdf")).toBeNull();
+    expect(resolveMarkdownFileLinkTarget("file://example.com/docs/page.pdf")).toBeNull();
   });
 
   it("does not double-decode file URLs", () => {
@@ -213,6 +198,17 @@ describe("markdown file link workspace policy", () => {
     expect(
       isPathInsideWorkspace("/Users/julius/project/file.ts:4:2", "/Users/julius/project"),
     ).toBe(true);
+  });
+
+  it("requires confirmation and suppresses downloads for decoded parent directory segments", () => {
+    const cwd = "M:/ExampleProject";
+    const meta = resolveMarkdownFileLinkMeta("M:/ExampleProject/%2E%2E/Example.pdf", cwd);
+
+    expect(meta).toMatchObject({
+      filePath: "M:/ExampleProject/../Example.pdf",
+      openPolicy: "confirm",
+    });
+    expect(resolveWorkspaceDownloadTarget(meta!.filePath, cwd)).toBeNull();
   });
 
   it("treats configured additional directories as direct-open workspace paths", () => {

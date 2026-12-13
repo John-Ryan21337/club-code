@@ -65,10 +65,12 @@ function isThreadDetailEvent(event: OrchestrationEvent): boolean {
     event.type === "thread.message-sent" ||
     event.type === "thread.message.assistant-repair-applied" ||
     event.type === "thread.proposed-plan-upserted" ||
-    event.type === "thread.activity-appended" ||
+    (event.type === "thread.activity-appended" &&
+      event.payload.activity.kind !== "agent.conversation.reply") ||
     event.type === "thread.turn-diff-completed" ||
     event.type === "thread.reverted" ||
     event.type === "thread.session-set" ||
+    event.type === "thread.session-terminal-reconciled" ||
     event.type === "thread.auto-nudge-configured" ||
     event.type === "thread.auto-nudge-stopped" ||
     event.type === "thread.auto-nudge-dispatched" ||

@@ -83,6 +83,7 @@ import { getPrimaryEnvironmentConnection } from "~/environments/runtime";
 import { useUiStateStore } from "~/uiStateStore";
 import { resolveServerConfigVersionMismatch } from "~/versionSkew";
 import { useServerConfig } from "~/rpc/serverState";
+import { RemotePilotSettings } from "~/remotePilot/RemotePilotSettings";
 import { SavedEnvironmentsSettings } from "./SavedEnvironmentsSettings";
 
 const accessTimestampFormatter = new Intl.DateTimeFormat(undefined, {
@@ -1812,6 +1813,7 @@ export function ConnectionsSettings() {
 
   return (
     <SettingsPageContainer>
+      <RemotePilotSettings isOwner={canManageLocalBackend} />
       <SavedEnvironmentsSettings />
       {canManageLocalBackend ? (
         <>

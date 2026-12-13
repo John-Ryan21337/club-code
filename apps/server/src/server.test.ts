@@ -36,6 +36,7 @@ import {
   EditorId,
   type ServerRuntimeLayerDiagnosticsInput,
   type ServerRuntimeLayerDiagnosticsResult,
+  type ServerProvider,
   DEFAULT_CLIENT_SETTINGS,
 } from "@cafecode/contracts";
 import { assert, it } from "@effect/vitest";
@@ -102,6 +103,10 @@ import {
   type ProviderRegistryShape,
 } from "./provider/Services/ProviderRegistry.ts";
 import { ProviderService, type ProviderServiceShape } from "./provider/Services/ProviderService.ts";
+import {
+  ProviderInstanceRegistry,
+  type ProviderInstanceRegistryShape,
+} from "./provider/Services/ProviderInstanceRegistry.ts";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "./provider/providerMaintenance.ts";
 import { ServerLifecycleEvents, type ServerLifecycleEventsShape } from "./serverLifecycleEvents.ts";
 import { ServerRuntimeStartup, type ServerRuntimeStartupShape } from "./serverRuntimeStartup.ts";
@@ -492,6 +497,7 @@ const buildAppUnderTest = (options?: {
   layers?: {
     keybindings?: Partial<KeybindingsShape>;
     providerRegistry?: Partial<ProviderRegistryShape>;
+    providerInstanceRegistry?: Partial<ProviderInstanceRegistryShape>;
     providerService?: Partial<ProviderServiceShape>;
     serverSettings?: Partial<ServerSettingsShape>;
     clientSettings?: Partial<ServerClientSettingsShape>;
@@ -704,19 +710,25 @@ const buildAppUnderTest = (options?: {
         ),
       ),
       Layer.provide(
-        Layer.mock(ProviderRegistry)({
-          getProviders: Effect.succeed([]),
-          refresh: () => Effect.succeed([]),
-          refreshInstance: () => Effect.succeed([]),
-          refreshInstanceAccountUsage: () => Effect.succeed([]),
-          getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
-            Effect.succeed(
-              makeManualOnlyProviderMaintenanceCapabilities({ provider, packageName: null }),
-            ),
-          setProviderMaintenanceActionState: () => Effect.succeed([]),
-          streamChanges: Stream.empty,
-          ...options?.layers?.providerRegistry,
-        }),
+        Layer.mergeAll(
+          Layer.mock(ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            refresh: () => Effect.succeed([]),
+            refreshInstance: () => Effect.succeed([]),
+            refreshInstanceAccountUsage: () => Effect.succeed([]),
+            getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({ provider, packageName: null }),
+              ),
+            setProviderMaintenanceActionState: () => Effect.succeed([]),
+            streamChanges: Stream.empty,
+            ...options?.layers?.providerRegistry,
+          }),
+          Layer.mock(ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(undefined),
+            ...options?.layers?.providerInstanceRegistry,
+          }),
+        ),
       ),
       Layer.provide(
         Layer.mock(ProviderService)({
@@ -1001,6 +1013,7 @@ const buildAppUnderTest = (options?: {
           getThreadShellById: () => Effect.succeed(Option.none()),
           getPostTerminalStaleSteerCandidateThreadIds: () => Effect.succeed([]),
           getThreadTurnActivityPage: () => Effect.die("unused"),
+          getThreadAgentConversations: () => Effect.die("unused"),
           getThreadTurnWorkLogPresence: () => Effect.die("unused"),
           getThreadDetailById: () => Effect.succeed(Option.none()),
           getThreadDetailSnapshotById: () => Effect.succeed(Option.none()),
@@ -1541,7 +1554,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(getHeader(response.headers, "x-frame-options"), "DENY");
       assert.equal(
         getHeader(response.headers, "permissions-policy"),
-        'camera=(self), fullscreen=(self "https://www.youtube-nocookie.com" "https://open.spotify.com"), geolocation=(), microphone=(), payment=(), usb=()',
+        'camera=(self), fullscreen=(self "https://www.youtube-nocookie.com" "https://open.spotify.com"), geolocation=(), microphone=(self), payment=(), usb=()',
       );
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
@@ -3906,7 +3919,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
-  it.effect("routes websocket rpc subscribeServerConfig emits provider status updates", () =>
+  it.effect("streams the latest provider registry when a status notification is outdated", () =>
     Effect.gen(function* () {
       const nextProviders = [
         {
@@ -3924,6 +3937,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         },
       ] as const;
 
+      const providers = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
       yield* buildAppUnderTest({
         layers: {
           keybindings: {
@@ -3934,8 +3948,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             streamChanges: Stream.empty,
           },
           providerRegistry: {
-            getProviders: Effect.succeed([]),
-            streamChanges: Stream.succeed(nextProviders),
+            getProviders: Ref.get(providers),
+            streamChanges: Stream.fromEffect(Ref.set(providers, nextProviders).pipe(Effect.as([]))),
           },
         },
       });
@@ -4723,6 +4737,23 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         ),
       );
       assert.deepEqual(replayResult, []);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("returns a bounded access-check result for an unknown provider instance", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest();
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const input = { instanceId: ProviderInstanceId.make("missing-claude"), model: "claude-test" };
+      const result = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverCheckProviderAccess](input)),
+      );
+      assert.deepStrictEqual(result, {
+        ...input,
+        status: "unverified",
+        checkedAt: result.checkedAt,
+      });
+      assert.isTrue(Number.isFinite(Date.parse(result.checkedAt)));
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -6009,6 +6040,83 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         worktreePath: "/tmp/bootstrap-worktree",
       });
       assertTrue(dispatchedCommands.every((command) => command.type !== "thread.delete"));
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("preserves created bootstrap resources when queued turn start is interrupted", () =>
+    Effect.gen(function* () {
+      const dispatchedCommands: Array<OrchestrationCommand> = [];
+      const createWorktree = vi.fn(() =>
+        Effect.succeed({
+          worktree: { refName: "bootstrap-interrupted", path: "/tmp/bootstrap-interrupted" },
+        }),
+      );
+      const removeWorktree = vi.fn(() => Effect.void);
+      yield* buildAppUnderTest({
+        layers: {
+          gitVcsDriver: { createWorktree, removeWorktree },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                // The engine owns a queued command even if its caller stops
+                // waiting for the receipt. Reproduce that interruption here.
+                dispatchedCommands.push(command);
+                if (command.type === "thread.turn.start") yield* Effect.interrupt;
+                return { sequence: dispatchedCommands.length };
+              }),
+            readEvents: () => Stream.empty,
+          },
+        },
+      });
+
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const result = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.dispatchCommand]({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-bootstrap-interrupted"),
+            threadId: ThreadId.make("thread-bootstrap-interrupted"),
+            message: {
+              messageId: MessageId.make("msg-bootstrap-interrupted"),
+              role: "user",
+              text: "hello",
+              attachments: [],
+            },
+            modelSelection: defaultModelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            bootstrap: {
+              createThread: {
+                projectId: defaultProjectId,
+                title: "Bootstrap Thread",
+                modelSelection: defaultModelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: "main",
+                worktreePath: null,
+                createdAt,
+              },
+              prepareWorktree: {
+                projectCwd: "/tmp/project",
+                baseBranch: "main",
+                branch: "bootstrap-interrupted",
+              },
+              runSetupScript: false,
+            },
+            createdAt,
+          }),
+        ).pipe(Effect.result),
+      );
+
+      assertTrue(result._tag === "Failure");
+      assertTrue(result.failure._tag === "OrchestrationDispatchCommandError");
+      assert.equal(createWorktree.mock.calls.length, 1);
+      assert.equal(removeWorktree.mock.calls.length, 0);
+      assert.deepEqual(
+        dispatchedCommands.map((command) => command.type),
+        ["thread.create", "thread.meta.update", "thread.turn.start"],
+      );
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

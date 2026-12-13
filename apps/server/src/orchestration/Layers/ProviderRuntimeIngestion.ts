@@ -1,7 +1,13 @@
+import { isRequestProjection, pendingRequestActivities } from "../providerPendingActivities.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import { createHash } from "node:crypto";
 import {
   ApprovalRequestId,
   type AssistantDeliveryMode,
   CommandId,
+  defaultInstanceIdForDriver,
+  EventId,
   MessageId,
   type OrchestrationEvent,
   type OrchestrationCommand,
@@ -28,9 +34,18 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as Schedule from "effect/Schedule";
 import { makeDrainableWorker } from "@cafecode/shared/DrainableWorker";
 
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import { readCodexSafetyBlock } from "../../provider/CodexSafetyBlock.ts";
+import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
+import {
+  UsageStatsRepository,
+  type UsageStatsRepositoryShape,
+} from "../../persistence/Services/UsageStats.ts";
+import { UsageStatsRepositoryLive } from "../../persistence/Layers/UsageStats.ts";
+import { localDayKey } from "../../usageStats/dayBuckets.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
 import { ProjectionStateRepositoryLive } from "../../persistence/Layers/ProjectionState.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
@@ -38,9 +53,21 @@ import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/Projectio
 import { isGitRepository } from "../../git/Utils.ts";
 import {
   PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
+  isProviderDaemonQuarantineGap,
   readProviderDaemonRuntimeEventCursor,
 } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
-import { recordProviderRuntimeIngestionCursor } from "../../providerDaemon/ProviderRuntimeIngestionProgress.ts";
+import { TERMINAL_OWNER_CHANGED } from "../terminalSessionReconciliation.ts";
+import { makeProviderReplayRecovery } from "../providerReplayRecovery.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
+import {
+  makeBufferedReplayBarrier,
+  preserveFailedProjection,
+  retryProjectionSql,
+} from "../providerProjectionDelivery.ts";
+import {
+  recordProviderRuntimeIngestionCursor,
+  recordProviderRuntimeIngestionGapSuspected,
+} from "../../providerDaemon/ProviderRuntimeIngestionProgress.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -49,16 +76,27 @@ import {
 } from "../Services/ProviderRuntimeIngestion.ts";
 import { RuntimeReceiptBus } from "../Services/RuntimeReceiptBus.ts";
 import {
+  assistantCompletionSourceThreadId,
   assistantCompletionTextFromRuntimeEvent,
+  assistantCompletionTextUnavailable,
   completedAssistantTextDelta,
   hasRenderableAssistantText,
+  isAuthoritativeCodexAssistantCompletion,
 } from "../providerAssistantCompletionText.ts";
+import {
+  canRestoreAssistantText,
+  hasSplitAssistantSegments,
+  selectHistoricalAssistantFinalText,
+} from "../providerAssistantFinalTextReconciliation.ts";
 import { AssistantStreamTextCommitment } from "../providerAssistantStreamCommitment.ts";
 import { classifyMatrixActivityObservation } from "../matrixActivityObservation.ts";
 import { sanitizeProviderToolData } from "@cafecode/shared/activityPayloadSanitizer";
 import { ServerSettingsService } from "../../serverSettings.ts";
 
-const providerTurnKey = (threadId: ThreadId, turnId: TurnId) => `${threadId}:${turnId}`;
+const providerTurnKey = (threadId: ThreadId, turnId: TurnId) =>
+  `${JSON.stringify(threadId)}:${turnId}`;
+const streamKey = (threadId: ThreadId, messageId: MessageId) =>
+  MessageId.make(JSON.stringify([threadId, messageId]));
 const providerRuntimeEventKey = (event: ProviderRuntimeEvent) =>
   `${event.provider}:${event.threadId}:${event.eventId}`;
 const providerCommandId = (
@@ -87,19 +125,20 @@ interface AssistantTurnSegmentState {
 }
 
 const TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY = 10_000;
-const TURN_MESSAGE_IDS_BY_TURN_TTL = Duration.minutes(120);
 const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY = 20_000;
-const BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_TTL = Duration.minutes(120);
 const BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY = 10_000;
-const BUFFERED_PROPOSED_PLAN_BY_ID_TTL = Duration.minutes(120);
 const PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY = 100_000;
 const PROCESSED_RUNTIME_EVENT_IDS_TTL = Duration.minutes(120);
 const PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL = 1_000;
+const RUNTIME_INGESTION_MAX_BATCH_SIZE = 64;
+const ACCOUNTING_RETRY_INTERVAL = Duration.millis(500);
+const ACCOUNTING_RETRY_LIMIT = 3;
+const ACCOUNTING_RETRY_BATCH_SIZE = 8;
+const MAX_PENDING_ACCOUNTING_OBSERVATIONS = 128;
+const USAGE_ACCOUNTING_GAP_PROJECTOR = "provider-usage-accounting-gap";
 const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 const STREAMED_MESSAGE_IDS_CACHE_CAPACITY = 20_000;
-const STREAMED_MESSAGE_IDS_TTL = Duration.minutes(120);
 const ASSISTANT_STREAM_COMMITMENT_CACHE_CAPACITY = 20_000;
-const ASSISTANT_STREAM_COMMITMENT_TTL = Duration.minutes(120);
 // When the user enables assistant streaming, keep the durable projection close
 // to the provider's live stream. We still coalesce a small amount to avoid
 // rewriting SQLite rows for every tiny token, but this threshold must stay low
@@ -125,7 +164,30 @@ type RuntimeIngestionInput =
   | {
       source: "domain";
       event: RuntimeIngestionDomainEvent;
-    };
+    }
+  | { source: "accounting-retry" }
+  | { source: "checkpoint" };
+
+interface PendingAccountingObservation {
+  readonly input: Parameters<UsageStatsRepositoryShape["recordAccountingSnapshot"]>[0];
+  readonly cursor: number | undefined;
+  retriesRemaining: number;
+}
+
+function nativeCodexCommandOutput(input: RuntimeIngestionInput) {
+  if (input.source !== "runtime") return undefined;
+  const { event } = input;
+  return event.provider === "codex" &&
+    event.type === "content.delta" &&
+    event.payload.streamKind === "command_output" &&
+    event.providerInstanceId &&
+    event.turnId &&
+    event.itemId &&
+    event.raw?.source === "codex.app-server.notification" &&
+    event.raw.method === "item/commandExecution/outputDelta"
+    ? event
+    : undefined;
+}
 
 function toTurnId(value: TurnId | string | undefined): TurnId | undefined {
   return value === undefined ? undefined : TurnId.make(String(value));
@@ -293,6 +355,11 @@ function assistantSegmentHasStableItemKey(event: ProviderRuntimeEvent): boolean 
 }
 
 function assistantSegmentChannelKeyFromEvent(event: ProviderRuntimeEvent): string {
+  const completionSourceThreadId = assistantCompletionSourceThreadId(event);
+  if (completionSourceThreadId !== undefined) {
+    return `${event.provider}:${completionSourceThreadId}`;
+  }
+
   const rawPayload = event.raw?.payload;
   if (typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)) {
     const providerThreadId = Reflect.get(rawPayload, "threadId");
@@ -449,6 +516,29 @@ function runtimeEventToActivities(
       : {};
   })();
   switch (event.type) {
+    case "turn.completed": {
+      const safetyBlock = event.provider === "codex" && readCodexSafetyBlock(event.raw?.payload);
+      if (!safetyBlock) return [];
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "error",
+          kind: "runtime.error",
+          summary: "Provider safety block",
+          payload: {
+            message: "Codex ended this task after a provider safety review.",
+            detail: [
+              "Review the preceding actions. Repeating the prompt does not clear this block.",
+              ...(safetyBlock.explanation ? [`Provider finding:\n${safetyBlock.explanation}`] : []),
+            ].join("\n\n"),
+          },
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
     case "request.opened": {
       if (event.payload.requestType === "tool_user_input") {
         return [];
@@ -472,6 +562,9 @@ function runtimeEventToActivities(
             requestId: toApprovalRequestId(event.requestId),
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
+            supportsSessionApproval:
+              event.payload.supportsSessionApproval ??
+              (event.provider === "codex" || event.provider === "opencode"),
             ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
           },
           turnId: toTurnId(event.turnId) ?? null,
@@ -505,15 +598,26 @@ function runtimeEventToActivities(
     }
 
     case "runtime.error": {
+      const safetyBlock = event.provider === "codex" && readCodexSafetyBlock(event.payload.detail);
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
           tone: "error",
           kind: "runtime.error",
-          summary: "Runtime error",
+          summary: safetyBlock ? "Provider safety block" : "Runtime error",
           payload: {
             message: truncateDetail(event.payload.message),
+            ...(safetyBlock
+              ? {
+                  detail: [
+                    "Codex ended this task after a provider safety review. Review the preceding actions. Repeating the prompt does not clear this block.",
+                    ...(safetyBlock.explanation
+                      ? [`Provider finding:\n${safetyBlock.explanation}`]
+                      : []),
+                  ].join("\n\n"),
+                }
+              : {}),
           },
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -523,7 +627,9 @@ function runtimeEventToActivities(
 
     case "runtime.warning": {
       const detail = event.payload.detail;
+      const safetyBlock = event.provider === "codex" && readCodexSafetyBlock(detail);
       const isRetrying =
+        !safetyBlock &&
         detail !== null &&
         typeof detail === "object" &&
         !Array.isArray(detail) &&
@@ -535,10 +641,22 @@ function runtimeEventToActivities(
           createdAt: event.createdAt,
           tone: "info",
           kind: "runtime.warning",
-          summary: isRetrying ? "Provider transport retrying" : "Runtime warning",
+          summary: safetyBlock
+            ? "Subagent safety block"
+            : isRetrying
+              ? "Provider transport retrying"
+              : "Runtime warning",
           payload: {
             message: truncateDetail(event.payload.message),
-            ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {}),
+            ...(safetyBlock
+              ? {
+                  detail:
+                    safetyBlock.explanation ??
+                    "Codex ended the subagent task after a provider safety review.",
+                }
+              : event.payload.detail !== undefined
+                ? { detail: event.payload.detail }
+                : {}),
             ...(isRetrying ? { retrying: true } : {}),
           },
           turnId: toTurnId(event.turnId) ?? null,
@@ -664,14 +782,16 @@ function runtimeEventToActivities(
     }
 
     case "task.completed": {
+      const unfinishedAtResume = event.payload.reason === "unfinished_at_resume";
       return [
         {
           id: event.eventId,
           createdAt: event.createdAt,
-          tone: event.payload.status === "failed" ? "error" : "info",
+          tone: event.payload.status === "failed" && !unfinishedAtResume ? "error" : "info",
           kind: "task.completed",
-          summary:
-            event.payload.status === "failed"
+          summary: unfinishedAtResume
+            ? "Task closed during session resume"
+            : event.payload.status === "failed"
               ? "Task failed"
               : event.payload.status === "stopped"
                 ? "Task stopped"
@@ -679,15 +799,24 @@ function runtimeEventToActivities(
           payload: {
             taskId: event.payload.taskId,
             status: event.payload.status,
+            ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+            ...(event.payload.taskType ? { taskType: event.payload.taskType } : {}),
+            ...(event.payload.durationMs !== undefined
+              ? { durationMs: event.payload.durationMs }
+              : {}),
             ...(event.payload.summary ? { detail: truncateDetail(event.payload.summary) } : {}),
             ...(event.payload.usage !== undefined ? { usage: event.payload.usage } : {}),
             // Pairs with the matching `task.started` attestation above; the
             // shared `toolId` is what lets a connector span the delegation.
-            observed: {
-              providerObserved: true,
-              activityType: "agent",
-              toolId: event.payload.taskId,
-            },
+            ...(unfinishedAtResume
+              ? {}
+              : {
+                  observed: {
+                    providerObserved: true,
+                    activityType: "agent",
+                    toolId: event.payload.taskId,
+                  },
+                }),
           },
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
@@ -781,6 +910,25 @@ function runtimeEventToActivities(
       ];
     }
 
+    case "model.rerouted": {
+      // A decode rate must not combine samples from two models. Keep only the
+      // boundary, without the provider's explanation or model identifiers.
+      const turnId = toTurnId(event.turnId);
+      if (!turnId) return [];
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: "model.rerouted",
+          summary: "Model changed",
+          payload: {},
+          turnId,
+          ...maybeSequence,
+        },
+      ];
+    }
+
     case "thread.token-usage.updated": {
       const payload = buildContextWindowActivityPayload(event);
       if (!payload) {
@@ -834,6 +982,23 @@ function runtimeEventToActivities(
     }
 
     case "item.completed": {
+      if (event.payload.itemType === "assistant_message" && event.payload.questions?.length) {
+        return [
+          {
+            id: event.eventId,
+            createdAt: event.createdAt,
+            tone: "info",
+            kind: "user-input.async-requested",
+            summary: "Optional questions",
+            payload: {
+              ...(event.itemId ? { itemId: event.itemId } : {}),
+              questions: event.payload.questions,
+            },
+            turnId: toTurnId(event.turnId) ?? null,
+            ...maybeSequence,
+          },
+        ];
+      }
       if (!isToolLifecycleItemType(event.payload.itemType)) {
         return [];
       }
@@ -905,18 +1070,88 @@ function runtimeEventToActivities(
 
 const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
+  const dispatchProjection = (command: OrchestrationCommand) =>
+    retryProjectionSql(Effect.suspend(() => orchestrationEngine.dispatch(command)));
+  const replayBarrier = makeBufferedReplayBarrier();
+  const sql = yield* SqlClient.SqlClient;
+  let replayGap = false;
+  const requestActivities = pendingRequestActivities(sql, orchestrationEngine, () => {
+    replayGap = true;
+  });
+  // This map holds only identifiers, never the raw notification.
+  const providerCoverage = (event: ProviderRuntimeEvent) => {
+    const providerCursor = readProviderDaemonRuntimeEventCursor(event);
+    return providerCursor === undefined ? {} : { providerCursor };
+  };
+  let replayCoverageThrough = 0;
+  const pendingChunks = new Map<
+    MessageId,
+    {
+      first: number;
+      last: number;
+      commandId: CommandId;
+      threadId: ThreadId;
+      messageId: MessageId;
+      turnId?: TurnId;
+      createdAt: string;
+    }
+  >();
+  const pendingPlans = new Map<string, { first: number; last: number }>();
+  const stagedPlans = new Map<string, { cursor: number; threadId: ThreadId }>();
+  const recovery = yield* makeProviderReplayRecovery;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
   const receiptBus = yield* RuntimeReceiptBus;
   const projectionStateRepository = yield* ProjectionStateRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   const serverSettingsService = yield* ServerSettingsService;
+  const usageStatsRepository = yield* UsageStatsRepository;
+  const pendingAccounting: PendingAccountingObservation[] = [];
+  let accountingGapLoaded = false;
+  let persistedAccountingGap: number | undefined;
+  let pendingAccountingGap: number | undefined;
+  let nextAccountingGapWarningAt = 0;
+  let scheduledAccountingRetry = false;
+  let checkpointScheduled = false;
+  let nextAccountingRetry = 0;
   let lastPersistedProviderDaemonCursor = 0;
   let pendingProviderDaemonCursor = 0;
   // Codex app-server owns goal continuation and emits the next turn itself.
   // This bounded set bridges the intentional gap between one turn completing
   // and the next goal turn starting, without manufacturing a Cafe prompt.
   const activeGoalThreadIds = new Set<string>();
+
+  const loadAccountingGap = Effect.gen(function* () {
+    if (accountingGapLoaded) return true;
+    const stored = yield* projectionStateRepository
+      .getByProjector({ projector: USAGE_ACCOUNTING_GAP_PROJECTOR })
+      .pipe(Effect.option);
+    if (Option.isNone(stored)) return false;
+    persistedAccountingGap = Option.map(stored.value, (state) => state.lastAppliedSequence).pipe(
+      Option.getOrUndefined,
+    );
+    accountingGapLoaded = true;
+    return true;
+  });
+
+  const persistAccountingGap = Effect.gen(function* () {
+    const cursor = pendingAccountingGap;
+    if (cursor === undefined) return true;
+    if (!(yield* loadAccountingGap)) return false;
+    if (persistedAccountingGap === undefined || cursor > persistedAccountingGap) {
+      const stored = yield* projectionStateRepository
+        .upsert({
+          projector: USAGE_ACCOUNTING_GAP_PROJECTOR,
+          lastAppliedSequence: cursor,
+          updatedAt: DateTime.formatIso(yield* DateTime.now),
+        })
+        .pipe(Effect.option);
+      if (Option.isNone(stored)) return false;
+      persistedAccountingGap = cursor;
+    }
+    pendingAccountingGap = undefined;
+    return true;
+  });
   // A user interrupt is a cancellation barrier, even if an in-flight Codex
   // goal-accounting notification still reports the goal as active. Upstream
   // Codex pauses active goals on interrupt and does not reinterpret the
@@ -925,26 +1160,30 @@ const make = Effect.gen(function* () {
   // reopen a turn the user explicitly stopped.
   const interruptedGoalThreadIds = new Set<string>();
 
-  const persistProviderDaemonCursor = (
-    cursor: number,
-    options?: { readonly force?: boolean },
-  ): Effect.Effect<void> =>
+  const admissibleProviderDaemonCursor = () => {
+    const pendingCursor = pendingAccounting.find((entry) => entry.cursor !== undefined)?.cursor;
+    const barrier = Math.min(
+      pendingCursor ?? Number.POSITIVE_INFINITY,
+      replayBarrier.firstPending(),
+    );
+    return Math.max(0, Math.min(pendingProviderDaemonCursor, barrier - 1));
+  };
+
+  const persistProviderDaemonCursor = (options?: {
+    readonly force?: boolean;
+  }): Effect.Effect<void> =>
     Effect.gen(function* () {
-      const normalizedCursor = Number.isFinite(cursor) ? Math.max(0, Math.trunc(cursor)) : 0;
-      if (normalizedCursor <= lastPersistedProviderDaemonCursor) {
+      const cursorToPersist = admissibleProviderDaemonCursor();
+      if (cursorToPersist <= lastPersistedProviderDaemonCursor) return;
+      if (
+        options?.force !== true &&
+        cursorToPersist - lastPersistedProviderDaemonCursor <
+          PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL
+      )
         return;
-      }
-
-      pendingProviderDaemonCursor = Math.max(pendingProviderDaemonCursor, normalizedCursor);
-      const shouldPersist =
-        options?.force === true ||
-        pendingProviderDaemonCursor - lastPersistedProviderDaemonCursor >=
-          PROVIDER_DAEMON_RUNTIME_CURSOR_PERSIST_INTERVAL;
-      if (!shouldPersist) {
-        return;
-      }
-
-      const cursorToPersist = pendingProviderDaemonCursor;
+      // Record intentionally discarded accounting observations before journal
+      // retention can prune them behind the canonical cursor.
+      if (!(yield* persistAccountingGap)) return;
       yield* projectionStateRepository
         .upsert({
           projector: PROVIDER_DAEMON_RUNTIME_CURSOR_PROJECTOR,
@@ -955,7 +1194,11 @@ const make = Effect.gen(function* () {
           Effect.tap(() =>
             Effect.sync(() => {
               lastPersistedProviderDaemonCursor = cursorToPersist;
-            }),
+            }).pipe(
+              Effect.andThen(
+                sql`DELETE FROM provider_assistant_projection_cursors WHERE through_cursor<=${cursorToPersist}`,
+              ),
+            ),
           ),
           Effect.catchCause((cause) =>
             Effect.logWarning("provider runtime ingestion cursor persist failed", {
@@ -968,23 +1211,159 @@ const make = Effect.gen(function* () {
     });
 
   yield* Effect.addFinalizer(() =>
-    persistProviderDaemonCursor(pendingProviderDaemonCursor, { force: true }),
+    persistAccountingGap.pipe(Effect.andThen(persistProviderDaemonCursor({ force: true }))),
   );
 
+  const observeProviderDaemonCursor = (cursor: number) =>
+    Effect.gen(function* () {
+      pendingProviderDaemonCursor = Math.max(pendingProviderDaemonCursor, cursor);
+      // Diagnostics report consumption. Retention uses only the durable,
+      // buffer-aware checkpoint, which may legitimately lag this cursor.
+      recordProviderRuntimeIngestionCursor(cursor);
+      yield* persistProviderDaemonCursor();
+    });
+
+  const tryAccountingObservation = (observation: PendingAccountingObservation) =>
+    Effect.gen(function* () {
+      if (!(yield* loadAccountingGap) || !(yield* persistAccountingGap)) return false;
+      const gap = persistedAccountingGap;
+      // Overlap replay cannot restore the original collection setting for
+      // discarded revisions or establish a fresh baseline from before the gap.
+      if (gap !== undefined && observation.cursor !== undefined && observation.cursor <= gap)
+        return true;
+
+      const { input } = observation;
+      const result = yield* usageStatsRepository
+        .recordAccountingSnapshot(gap === undefined ? input : { ...input, gapThrough: gap })
+        .pipe(
+          Effect.as("written" as const),
+          Effect.catchTag("UsageAccountingObservationRejected", ({ reason }) =>
+            Effect.as(
+              Effect.logWarning(
+                reason === "capacity"
+                  ? "usage stats: accounting ledger reached its safe token limit"
+                  : "usage stats: rejected invalid accounting observation",
+              ),
+              "rejected" as const,
+            ),
+          ),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.succeed("deferred" as const),
+          ),
+        );
+      return result !== "deferred";
+    });
+
+  const discardPendingAccounting = (cursor?: number) =>
+    Effect.gen(function* () {
+      let through = Math.max(pendingAccountingGap ?? 0, cursor ?? 0);
+      for (const observation of pendingAccounting) {
+        through = Math.max(through, observation.cursor ?? 0);
+      }
+      pendingAccountingGap = through;
+      pendingAccounting.length = 0;
+      recordProviderRuntimeIngestionGapSuspected();
+      const now = Date.now();
+      if (now >= nextAccountingGapWarningAt) {
+        nextAccountingGapWarningAt = now + 5_000;
+        yield* Effect.logWarning(
+          "usage stats: accounting observations skipped after a storage failure",
+        );
+      }
+    });
+
+  const admitUsageAccounting = (
+    event: Extract<ProviderRuntimeEvent, { type: "thread.usage-accounting.updated" }>,
+  ) =>
+    Effect.gen(function* () {
+      const cursor = readProviderDaemonRuntimeEventCursor(event);
+      if (pendingAccounting.length >= MAX_PENDING_ACCOUNTING_OBSERVATIONS) {
+        yield* discardPendingAccounting(cursor);
+        return;
+      }
+
+      // Snapshot the collection choice before the first write. A retry of a
+      // disabled observation must advance the watermark without charging it.
+      const enabled = yield* serverSettingsService.getSettings.pipe(
+        Effect.map((settings) => settings.usageStatsEnabled),
+        Effect.catch(() =>
+          Effect.as(
+            Effect.logWarning(
+              "usage stats: settings unavailable; recording accounting watermark only",
+            ),
+            false,
+          ),
+        ),
+      );
+      const observation = {
+        cursor,
+        input: {
+          day: localDayKey(Date.parse(event.createdAt)),
+          provider: event.provider,
+          enabled,
+          snapshot: event.payload,
+        },
+        retriesRemaining: ACCOUNTING_RETRY_LIMIT,
+      };
+
+      // Establish the replay barrier before yielding to SQLite. Later samples
+      // wait behind this one so they cannot count across a failed watermark.
+      pendingAccounting.push(observation);
+      if (pendingAccounting.length !== 1 || Date.now() < nextAccountingRetry) return;
+      if (yield* tryAccountingObservation(observation)) {
+        pendingAccounting.shift();
+      } else {
+        yield* Effect.logWarning("usage stats: accounting write deferred");
+      }
+    });
+
+  const retryUsageAccounting = Effect.gen(function* () {
+    const beforeRetry = admissibleProviderDaemonCursor();
+    for (let index = 0; index < ACCOUNTING_RETRY_BATCH_SIZE; index++) {
+      const observation = pendingAccounting[0];
+      if (observation === undefined) break;
+      if (!(yield* tryAccountingObservation(observation))) {
+        observation.retriesRemaining = Math.max(0, observation.retriesRemaining - 1);
+        if (observation.retriesRemaining === 0) {
+          nextAccountingRetry = Date.now() + 5_000;
+          yield* discardPendingAccounting();
+        }
+        break;
+      }
+      pendingAccounting.shift();
+    }
+    const afterRetry = admissibleProviderDaemonCursor();
+    if (afterRetry > beforeRetry) {
+      recordProviderRuntimeIngestionCursor(afterRetry);
+      yield* persistProviderDaemonCursor({ force: true });
+    } else if (pendingAccountingGap !== undefined) {
+      yield* persistAccountingGap;
+    }
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        scheduledAccountingRetry = false;
+      }),
+    ),
+  );
+
+  // Approval waits can span hours. The segment identity, accumulated digest
+  // and unpublished bytes must all survive together until lifecycle cleanup.
+  // Capacity bounds still apply independently of elapsed wall time.
   const turnMessageIdsByTurnKey = yield* Cache.make<string, Set<MessageId>>({
     capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
-    timeToLive: TURN_MESSAGE_IDS_BY_TURN_TTL,
     lookup: () => Effect.succeed(new Set<MessageId>()),
   });
 
   const bufferedAssistantTextByMessageId = yield* Cache.make<MessageId, string>({
     capacity: BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_CACHE_CAPACITY,
-    timeToLive: BUFFERED_MESSAGE_TEXT_BY_MESSAGE_ID_TTL,
+    // An uncommitted buffer owns a replay barrier until a write or explicit cancellation.
     lookup: () => Effect.succeed(""),
   });
   const streamedAssistantMessageIds = yield* Cache.make<MessageId, true>({
     capacity: STREAMED_MESSAGE_IDS_CACHE_CAPACITY,
-    timeToLive: STREAMED_MESSAGE_IDS_TTL,
     lookup: () => Effect.succeed(true),
   });
   const assistantStreamCommitmentsByMessageId = yield* Cache.make<
@@ -992,23 +1371,25 @@ const make = Effect.gen(function* () {
     AssistantStreamTextCommitment
   >({
     capacity: ASSISTANT_STREAM_COMMITMENT_CACHE_CAPACITY,
-    timeToLive: ASSISTANT_STREAM_COMMITMENT_TTL,
     lookup: () => Effect.succeed(new AssistantStreamTextCommitment()),
   });
 
   const assistantSegmentStateByTurnKey = yield* Cache.make<string, AssistantTurnSegmentState>({
     capacity: TURN_MESSAGE_IDS_BY_TURN_CACHE_CAPACITY,
-    timeToLive: TURN_MESSAGE_IDS_BY_TURN_TTL,
     lookup: () =>
       Effect.die(
         new Error("assistant segment state should be read through getOption before initialization"),
       ),
   });
 
-  const bufferedProposedPlanById = yield* Cache.make<string, { text: string; createdAt: string }>({
+  const bufferedProposedPlanById = yield* Cache.make<
+    string,
+    { text: string; createdAt: string; threadId: ThreadId }
+  >({
     capacity: BUFFERED_PROPOSED_PLAN_BY_ID_CACHE_CAPACITY,
-    timeToLive: BUFFERED_PROPOSED_PLAN_BY_ID_TTL,
-    lookup: () => Effect.succeed({ text: "", createdAt: "" }),
+    // Uncommitted deltas may wait on an approval indefinitely. A spill
+    // evicts text explicitly after it becomes durable.
+    lookup: () => Effect.die(new Error("plan buffer requires explicit initialization")),
   });
   const processedRuntimeEventIds = yield* Cache.make<string, true>({
     capacity: PROCESSED_RUNTIME_EVENT_IDS_CACHE_CAPACITY,
@@ -1019,13 +1400,13 @@ const make = Effect.gen(function* () {
   const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
       .getThreadDetailById(threadId)
-      .pipe(Effect.map(Option.getOrUndefined));
+      .pipe(retryProjectionSql, Effect.map(Option.getOrUndefined));
   });
 
   const resolveThreadShell = Effect.fn("resolveThreadShell")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
       .getThreadShellById(threadId)
-      .pipe(Effect.map(Option.getOrUndefined));
+      .pipe(retryProjectionSql, Effect.map(Option.getOrUndefined));
   });
 
   const rememberAssistantMessageId = (threadId: ThreadId, turnId: TurnId, messageId: MessageId) =>
@@ -1274,7 +1655,6 @@ const make = Effect.gen(function* () {
           }
 
           // Safety valve: flush full buffered text as an assistant delta to cap memory.
-          yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
           return nextText;
         }),
       ),
@@ -1283,6 +1663,11 @@ const make = Effect.gen(function* () {
   const appendStreamingAssistantText = (messageId: MessageId, delta: string) =>
     Effect.gen(function* () {
       const alreadyStreamed = yield* Cache.getOption(streamedAssistantMessageIds, messageId);
+      const existingText = yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId);
+      const nextText = Option.match(existingText, {
+        onNone: () => delta,
+        onSome: (text) => `${text}${delta}`,
+      });
       if (Option.isNone(alreadyStreamed)) {
         // Match the Codex CLI's perceived responsiveness by projecting the
         // first assistant bytes immediately, then coalesce following deltas
@@ -1291,21 +1676,15 @@ const make = Effect.gen(function* () {
         // terminal stream; persisting each one rewrites the accumulated
         // message row repeatedly and turns long answers into quadratic I/O.
         yield* Cache.set(streamedAssistantMessageIds, messageId, true);
-        return delta;
+        // Streaming may have just been enabled with older bytes still pending.
+        return nextText;
       }
-
-      const existingText = yield* Cache.getOption(bufferedAssistantTextByMessageId, messageId);
-      const nextText = Option.match(existingText, {
-        onNone: () => delta,
-        onSome: (text) => `${text}${delta}`,
-      });
       if (
         nextText.length >= STREAMING_ASSISTANT_DELTA_FLUSH_CHARS ||
         nextText.length > MAX_BUFFERED_ASSISTANT_CHARS ||
         delta.includes("\n") ||
         STREAMING_ASSISTANT_PUNCTUATION_FLUSH_REGEX.test(delta)
       ) {
-        yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
         return nextText;
       }
 
@@ -1313,17 +1692,20 @@ const make = Effect.gen(function* () {
       return "";
     });
 
-  const takeBufferedAssistantText = (messageId: MessageId) =>
+  const readBufferedAssistantText = (messageId: MessageId) =>
     Cache.getOption(bufferedAssistantTextByMessageId, messageId).pipe(
-      Effect.flatMap((existingText) =>
-        Cache.invalidate(bufferedAssistantTextByMessageId, messageId).pipe(
-          Effect.as(Option.getOrElse(existingText, () => "")),
-        ),
-      ),
+      Effect.map(Option.getOrElse(() => "")),
     );
 
   const clearBufferedAssistantText = (messageId: MessageId) =>
-    Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
+    Cache.invalidate(bufferedAssistantTextByMessageId, messageId).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          pendingChunks.delete(messageId);
+          replayBarrier.release(messageId);
+        }),
+      ),
+    );
 
   const recordAssistantStreamText = (messageId: MessageId, delta: string) =>
     Cache.getOption(assistantStreamCommitmentsByMessageId, messageId).pipe(
@@ -1345,11 +1727,31 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const appendBufferedProposedPlan = (planId: string, delta: string, createdAt: string) =>
-    Cache.getOption(bufferedProposedPlanById, planId).pipe(
-      Effect.flatMap((existingEntry) => {
-        const existing = Option.getOrUndefined(existingEntry);
+  const takeBufferedProposedPlan = (planId: string) =>
+    Effect.gen(function* () {
+      const cached = Option.getOrUndefined(
+        yield* Cache.getOption(bufferedProposedPlanById, planId),
+      );
+      if (cached || !stagedPlans.has(planId)) return cached;
+      const [stored] = yield* sql<{ text: string; createdAt: string; threadId: ThreadId }>`
+        SELECT thread_id AS threadId, markdown AS text, created_at AS createdAt FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
+        Effect.mapError(toPersistenceSqlError("provider.pendingPlan:read")),
+        retryProjectionSql,
+        Effect.orDie,
+      );
+      return stored;
+    });
+
+  const appendBufferedProposedPlan = (
+    threadId: ThreadId,
+    planId: string,
+    delta: string,
+    createdAt: string,
+  ) =>
+    takeBufferedProposedPlan(planId).pipe(
+      Effect.flatMap((existing) => {
         return Cache.set(bufferedProposedPlanById, planId, {
+          threadId,
           text: `${existing?.text ?? ""}${delta}`,
           createdAt:
             existing?.createdAt && existing.createdAt.length > 0 ? existing.createdAt : createdAt,
@@ -1357,17 +1759,62 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const takeBufferedProposedPlan = (planId: string) =>
-    Cache.getOption(bufferedProposedPlanById, planId).pipe(
-      Effect.flatMap((existingEntry) =>
-        Cache.invalidate(bufferedProposedPlanById, planId).pipe(
-          Effect.as(Option.getOrUndefined(existingEntry)),
-        ),
-      ),
-    );
-
   const clearBufferedProposedPlan = (planId: string) =>
-    Cache.invalidate(bufferedProposedPlanById, planId);
+    Effect.gen(function* () {
+      if (stagedPlans.has(planId)) {
+        yield* sql`DELETE FROM provider_pending_plans WHERE plan_id=${planId}`.pipe(
+          Effect.mapError(toPersistenceSqlError("provider.pendingPlan:delete")),
+          retryProjectionSql,
+          Effect.orDie,
+        );
+        stagedPlans.delete(planId);
+      }
+      yield* Cache.invalidate(bufferedProposedPlanById, planId);
+      pendingPlans.delete(planId);
+      replayBarrier.release("plan:" + planId);
+    });
+
+  // Even one quiet partial answer must not pin a busy journal. Spill only
+  // after sustained interleaving, serialized with the normal completion path.
+  const releaseOldBuffers = (cursor: number) =>
+    Effect.gen(function* () {
+      const through = cursor - 128;
+      if (through < replayBarrier.firstPending()) return;
+      for (const [key, chunk] of pendingChunks) {
+        if (chunk.first > through) break;
+        const delta = yield* readBufferedAssistantText(key);
+        if (delta.length) {
+          yield* dispatchProjection({
+            type: "thread.message.assistant.delta",
+            commandId: chunk.commandId,
+            providerCursor: chunk.last,
+            threadId: chunk.threadId,
+            messageId: chunk.messageId,
+            ...(chunk.turnId ? { turnId: chunk.turnId } : {}),
+            createdAt: chunk.createdAt,
+            delta,
+          });
+        }
+        yield* clearBufferedAssistantText(key);
+      }
+      for (const [id, range] of pendingPlans) {
+        if (range.first > through) break;
+        const plan = yield* takeBufferedProposedPlan(id);
+        if (!plan) continue;
+        if (stagedPlans.size >= 256 && !stagedPlans.has(id)) break;
+        yield* sql`INSERT INTO provider_pending_plans(plan_id,thread_id,through_cursor,markdown,created_at)
+        VALUES(${id},${plan.threadId},${range.last},${plan.text},${plan.createdAt})
+        ON CONFLICT(plan_id) DO UPDATE SET through_cursor=excluded.through_cursor,markdown=excluded.markdown
+        WHERE excluded.through_cursor>provider_pending_plans.through_cursor`.pipe(
+          Effect.mapError(toPersistenceSqlError("provider.pendingPlan:stage")),
+          retryProjectionSql,
+        );
+        stagedPlans.set(id, { cursor: range.last, threadId: plan.threadId });
+        yield* Cache.invalidate(bufferedProposedPlanById, id);
+        pendingPlans.delete(id);
+        replayBarrier.release("plan:" + id);
+      }
+    });
 
   const clearAssistantMessageState = (messageId: MessageId) =>
     Effect.all(
@@ -1388,20 +1835,25 @@ const make = Effect.gen(function* () {
     commandTag: string;
   }) =>
     Effect.gen(function* () {
-      const bufferedText = yield* takeBufferedAssistantText(input.messageId);
+      const bufferedText = yield* readBufferedAssistantText(
+        streamKey(input.threadId, input.messageId),
+      );
       if (!hasRenderableAssistantText(bufferedText)) {
+        yield* clearBufferedAssistantText(streamKey(input.threadId, input.messageId));
         return false;
       }
 
-      yield* orchestrationEngine.dispatch({
+      yield* dispatchProjection({
         type: "thread.message.assistant.delta",
         commandId: providerCommandId(input.event, input.commandTag, input.messageId),
+        ...providerCoverage(input.event),
         threadId: input.threadId,
         messageId: input.messageId,
         delta: bufferedText,
         ...(input.turnId ? { turnId: input.turnId } : {}),
         createdAt: input.createdAt,
       });
+      yield* clearBufferedAssistantText(streamKey(input.threadId, input.messageId));
       return true;
     });
 
@@ -1448,21 +1900,79 @@ const make = Effect.gen(function* () {
     finalDeltaCommandTag: string;
     fallbackText?: string;
     projectedText?: string;
+    projectedStreaming?: boolean;
     hasProjectedMessage?: boolean;
+    authoritativeFinalText?: string;
   }) =>
     Effect.gen(function* () {
-      const bufferedText = yield* takeBufferedAssistantText(input.messageId);
+      const bufferedText = yield* readBufferedAssistantText(
+        streamKey(input.threadId, input.messageId),
+      );
+      if (input.authoritativeFinalText !== undefined) {
+        if (
+          !canRestoreAssistantText(
+            `${input.projectedText ?? ""}${bufferedText}`,
+            input.authoritativeFinalText,
+          )
+        ) {
+          yield* Effect.logWarning("provider.assistantCompletion/textMismatch", {
+            provider: input.event.provider,
+            reason: "completion-diverged-from-observed-text",
+          });
+          return undefined;
+        }
+
+        const expectedAssistantProjection =
+          input.projectedText !== undefined && input.projectedStreaming !== undefined
+            ? { text: input.projectedText, streaming: input.projectedStreaming }
+            : null;
+        yield* dispatchProjection({
+          type: "thread.message.assistant.complete",
+          commandId: providerCommandId(input.event, "assistant-complete-exact", input.messageId),
+          ...providerCoverage(input.event),
+          threadId: input.threadId,
+          messageId: input.messageId,
+          finalText: input.authoritativeFinalText,
+          ...(input.turnId ? { turnId: input.turnId, expectedAssistantProjection } : {}),
+          createdAt: input.createdAt,
+        });
+        yield* clearAssistantMessageState(streamKey(input.threadId, input.messageId));
+        return true;
+      }
+
       const streamCommitment = yield* Cache.getOption(
         assistantStreamCommitmentsByMessageId,
-        input.messageId,
+        streamKey(input.threadId, input.messageId),
       );
       const streamObserved = Option.isSome(streamCommitment);
-      const canonicalFinalText = streamObserved
-        ? hasRenderableAssistantText(input.fallbackText) &&
-          streamCommitment.value.matchesPrefixOf(input.fallbackText!)
-          ? input.fallbackText
-          : undefined
-        : input.fallbackText;
+      const fallbackText = input.fallbackText;
+      const fallbackPreservesObservedText =
+        fallbackText !== undefined &&
+        (streamObserved
+          ? streamCommitment.value.matchesPrefixOf(fallbackText)
+          : fallbackText.startsWith(`${input.projectedText ?? ""}${bufferedText}`));
+      const canonicalFinalText = fallbackPreservesObservedText ? fallbackText : undefined;
+      if (
+        streamObserved &&
+        hasRenderableAssistantText(fallbackText) &&
+        canonicalFinalText === undefined
+      ) {
+        // A lossy provider mapping (even trimming a final newline) can make an
+        // otherwise authoritative completion fail this exact-text boundary.
+        // Keep the strict commitment check and make the refusal observable
+        // without retaining provider text, digests or conversation identities.
+        // This is completion-only, not per-token work; consuming the commitment
+        // below and canonical-event deduplication bound repeated observations.
+        yield* Effect.logWarning("provider.assistantCompletion/textMismatch", {
+          provider: input.event.provider,
+          reason:
+            fallbackText!.length < streamCommitment.value.codeUnitLength
+              ? "completion-shorter-than-stream"
+              : "completion-prefix-mismatch",
+          streamedCodeUnits: streamCommitment.value.codeUnitLength,
+          completionCodeUnits: fallbackText!.length,
+        });
+      }
       const text = completedAssistantTextDelta({
         bufferedText,
         fallbackText: input.fallbackText,
@@ -1473,21 +1983,25 @@ const make = Effect.gen(function* () {
       const hasCanonicalFinalText = hasRenderableAssistantText(canonicalFinalText);
 
       if (hasRenderableText) {
-        yield* orchestrationEngine.dispatch({
+        yield* dispatchProjection({
           type: "thread.message.assistant.delta",
           commandId: providerCommandId(input.event, input.finalDeltaCommandTag, input.messageId),
+          ...providerCoverage(input.event),
           threadId: input.threadId,
           messageId: input.messageId,
           delta: text,
           ...(input.turnId ? { turnId: input.turnId } : {}),
           createdAt: input.createdAt,
         });
+        yield* clearBufferedAssistantText(streamKey(input.threadId, input.messageId));
       }
 
-      if (input.hasProjectedMessage || hasRenderableText || hasCanonicalFinalText) {
-        yield* orchestrationEngine.dispatch({
+      const completed = input.hasProjectedMessage || hasRenderableText || hasCanonicalFinalText;
+      if (completed) {
+        yield* dispatchProjection({
           type: "thread.message.assistant.complete",
           commandId: providerCommandId(input.event, input.commandTag, input.messageId),
+          ...providerCoverage(input.event),
           threadId: input.threadId,
           messageId: input.messageId,
           ...(canonicalFinalText !== undefined ? { finalText: canonicalFinalText } : {}),
@@ -1495,7 +2009,8 @@ const make = Effect.gen(function* () {
           createdAt: input.createdAt,
         });
       }
-      yield* clearAssistantMessageState(input.messageId);
+      yield* clearAssistantMessageState(streamKey(input.threadId, input.messageId));
+      return completed;
     });
 
   const finalizeActiveAssistantSegmentForTurn = (input: {
@@ -1599,11 +2114,12 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const planMarkdown = normalizeProposedPlanMarkdown(input.planMarkdown);
       if (!planMarkdown) {
+        yield* clearBufferedProposedPlan(input.planId);
         return;
       }
 
       const existingPlan = findProposedPlanById(input.threadProposedPlans, input.planId);
-      yield* orchestrationEngine.dispatch({
+      yield* dispatchProjection({
         type: "thread.proposed-plan.upsert",
         commandId: providerCommandId(input.event, "proposed-plan-upsert", input.planId),
         threadId: input.threadId,
@@ -1640,6 +2156,7 @@ const make = Effect.gen(function* () {
       const fallbackMarkdown = normalizeProposedPlanMarkdown(input.fallbackMarkdown);
       const planMarkdown = bufferedMarkdown ?? fallbackMarkdown;
       if (!planMarkdown) {
+        yield* clearBufferedProposedPlan(input.planId);
         return;
       }
 
@@ -1659,26 +2176,34 @@ const make = Effect.gen(function* () {
       yield* clearBufferedProposedPlan(input.planId);
     });
 
-  const clearTurnStateForSession = (threadId: ThreadId) =>
+  const clearTurnStateForSession = (threadId: ThreadId, onlyTurn?: TurnId) =>
     Effect.gen(function* () {
-      const prefix = `${threadId}:`;
-      const proposedPlanPrefix = `plan:${threadId}:`;
+      const prefix = `${JSON.stringify(threadId)}:`;
+      const matchesTurn = (key: string) =>
+        onlyTurn ? key === providerTurnKey(threadId, onlyTurn) : key.startsWith(prefix);
       const turnKeys = Array.from(yield* Cache.keys(turnMessageIdsByTurnKey));
       const assistantSegmentKeys = Array.from(yield* Cache.keys(assistantSegmentStateByTurnKey));
-      const proposedPlanKeys = Array.from(yield* Cache.keys(bufferedProposedPlanById));
+      const proposedPlanKeys = new Set([
+        ...(yield* Cache.keys(bufferedProposedPlanById)),
+        ...stagedPlans.keys(),
+      ]);
       yield* Effect.forEach(
         turnKeys,
         (key) =>
           Effect.gen(function* () {
-            if (!key.startsWith(prefix)) {
+            if (!matchesTurn(key)) {
               return;
             }
 
             const messageIds = yield* Cache.getOption(turnMessageIdsByTurnKey, key);
             if (Option.isSome(messageIds)) {
-              yield* Effect.forEach(messageIds.value, clearAssistantMessageState, {
-                concurrency: 1,
-              }).pipe(Effect.asVoid);
+              yield* Effect.forEach(
+                messageIds.value,
+                (id) => clearAssistantMessageState(streamKey(threadId, id)),
+                {
+                  concurrency: 1,
+                },
+              ).pipe(Effect.asVoid);
             }
 
             yield* Cache.invalidate(turnMessageIdsByTurnKey, key);
@@ -1688,19 +2213,16 @@ const make = Effect.gen(function* () {
       yield* Effect.forEach(
         assistantSegmentKeys,
         (key) =>
-          key.startsWith(prefix)
-            ? Cache.invalidate(assistantSegmentStateByTurnKey, key)
-            : Effect.void,
+          matchesTurn(key) ? Cache.invalidate(assistantSegmentStateByTurnKey, key) : Effect.void,
         { concurrency: 1 },
       ).pipe(Effect.asVoid);
-      yield* Effect.forEach(
-        proposedPlanKeys,
-        (key) =>
-          key.startsWith(proposedPlanPrefix)
-            ? Cache.invalidate(bufferedProposedPlanById, key)
-            : Effect.void,
-        { concurrency: 1 },
-      ).pipe(Effect.asVoid);
+      for (const key of proposedPlanKeys) {
+        if (onlyTurn && key !== proposedPlanIdForTurn(threadId, onlyTurn)) continue;
+        const owner =
+          stagedPlans.get(key)?.threadId ??
+          Option.getOrUndefined(yield* Cache.getOption(bufferedProposedPlanById, key))?.threadId;
+        if (owner === threadId) yield* clearBufferedProposedPlan(key);
+      }
     });
 
   const getSourceProposedPlanReferenceForPendingTurnStart = Effect.fn(
@@ -1725,27 +2247,44 @@ const make = Effect.gen(function* () {
     } as const;
   });
 
-  const getExpectedProviderTurnIdForThread = Effect.fn("getExpectedProviderTurnIdForThread")(
-    function* (threadId: ThreadId) {
-      const sessions = yield* providerService.listSessions();
-      const session = sessions.find((entry) => entry.threadId === threadId);
-      return session?.activeTurnId;
-    },
-  );
-
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (threadId: ThreadId, eventTurnId: TurnId | undefined) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(threadId);
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
+  const runtimeOwnsEventTurn = Effect.fn("runtimeOwnsEventTurn")(function* (
+    event: ProviderRuntimeEvent,
+    eventTurnId: TurnId | undefined,
+    projectedSession: OrchestrationThread["session"],
+  ) {
+    if (eventTurnId === undefined) return false;
+    const defaultInstanceId = defaultInstanceIdForDriver(event.provider);
+    const instanceId =
+      event.providerInstanceId ??
+      (projectedSession?.providerName === event.provider
+        ? projectedSession.providerInstanceId
+        : undefined) ??
+      defaultInstanceId;
+    return yield* providerService.listSessionsInventory().pipe(
+      Effect.map(
+        ({ available, sessions }) =>
+          available &&
+          sessions.some(
+            (session) =>
+              session.threadId === event.threadId &&
+              session.provider === event.provider &&
+              (session.providerInstanceId ?? defaultInstanceId) === instanceId &&
+              sameId(session.activeTurnId, eventTurnId),
+          ),
+      ),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.logWarning("provider runtime ingestion could not verify live turn ownership", {
+              eventId: event.eventId,
+              eventType: event.type,
+              threadId: event.threadId,
+              projectedActiveTurnId: projectedSession?.activeTurnId ?? null,
+              eventTurnId,
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(false)),
+      ),
+    );
   });
 
   const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
@@ -1761,7 +2300,7 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      yield* orchestrationEngine.dispatch({
+      yield* dispatchProjection({
         type: "thread.proposed-plan.upsert",
         commandId: CommandId.make(
           `provider:source-proposed-plan-implemented:${implementationThreadId}:${crypto.randomUUID()}`,
@@ -1781,6 +2320,31 @@ const make = Effect.gen(function* () {
   type DeferredTerminalTurnSessionSet = {
     current: Extract<OrchestrationCommand, { readonly type: "thread.session.set" }> | null;
   };
+
+  const dispatchSessionProjection = (
+    command: NonNullable<DeferredTerminalTurnSessionSet["current"]>,
+  ) =>
+    dispatchProjection(command).pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (command.expectedTerminalOwner && command.session.status === "interrupted") {
+            interruptedGoalThreadIds.add(command.threadId);
+          }
+        }),
+      ),
+      Effect.catchIf(
+        (error) =>
+          command.expectedTerminalOwner !== undefined &&
+          ((error._tag === "OrchestrationCommandInvariantError" &&
+            error.detail === TERMINAL_OWNER_CHANGED) ||
+            (error._tag === "OrchestrationCommandPreviouslyRejectedError" &&
+              error.detail.endsWith(TERMINAL_OWNER_CHANGED))),
+        () =>
+          Effect.sync(() => {
+            replayGap = true;
+          }),
+      ),
+    );
 
   const processRuntimeEventInto = (
     event: ProviderRuntimeEvent,
@@ -1803,6 +2367,74 @@ const make = Effect.gen(function* () {
       const now = event.createdAt;
       const eventTurnId = toTurnId(event.turnId);
       const activeTurnId = thread.session?.activeTurnId ?? null;
+      const currentTurnId = activeTurnId ?? thread.latestTurn?.turnId;
+      const supersededTurn =
+        eventTurnId !== undefined && currentTurnId != null && !sameId(eventTurnId, currentTurnId);
+
+      const session = thread.session;
+      if (
+        session &&
+        (event.type === "session.exited" ||
+          event.type === "turn.aborted" ||
+          event.type === "turn.completed")
+      ) {
+        const defaultId = defaultInstanceIdForDriver(event.provider);
+        const expectedInstanceId = session.providerInstanceId ?? defaultId;
+        const eventInstanceId =
+          event.providerInstanceId ??
+          (event.type === "turn.completed" ? expectedInstanceId : defaultId);
+        if (session.providerName !== event.provider || eventInstanceId !== expectedInstanceId) {
+          replayGap = true;
+          return;
+        }
+      }
+      if (event.type === "session.exited" || event.type === "turn.aborted") {
+        if (
+          event.type === "session.exited" &&
+          activeTurnId &&
+          eventTurnId &&
+          eventTurnId !== activeTurnId
+        )
+          return;
+        if (!eventTurnId || (event.type === "session.exited" && activeTurnId === null)) {
+          // A bare exit can arrive from a retired process after its successor
+          // becomes ready. Only an absent or terminal live session corroborates it.
+          const inventory = yield* providerService.listSessionsInventory();
+          if (
+            !inventory.available ||
+            inventory.sessions.some(
+              (live) =>
+                live.threadId === thread.id &&
+                (live.activeTurnId != null ||
+                  live.status === "running" ||
+                  live.status === "connecting" ||
+                  (live.status === "ready" &&
+                    (event.type === "session.exited" ||
+                      !(Date.parse(live.createdAt) < Date.parse(now))))),
+            )
+          ) {
+            replayGap = true;
+            return;
+          }
+
+          // Inventory does not freeze projection writes from the command reactor.
+          const currentThread = yield* resolveThreadShell(thread.id);
+          const currentSession = currentThread?.session;
+          if (
+            !currentThread ||
+            currentSession?.updatedAt !== session?.updatedAt ||
+            currentSession?.providerName !== session?.providerName ||
+            currentSession?.providerInstanceId !== session?.providerInstanceId ||
+            currentSession?.status !== session?.status ||
+            currentSession?.activeTurnId !== session?.activeTurnId ||
+            currentThread.latestTurn?.turnId !== thread.latestTurn?.turnId ||
+            currentThread.latestTurn?.state !== thread.latestTurn?.state
+          ) {
+            replayGap = true;
+            return;
+          }
+        }
+      }
 
       if (event.type === "thread.goal.updated" || event.type === "thread.goal.cleared") {
         const goalIsActive =
@@ -1812,7 +2444,7 @@ const make = Effect.gen(function* () {
         } else {
           activeGoalThreadIds.delete(thread.id);
         }
-        yield* orchestrationEngine.dispatch({
+        yield* dispatchProjection({
           type: "thread.goal.sync",
           commandId: providerCommandId(event, "thread-goal-sync"),
           threadId: thread.id,
@@ -1830,7 +2462,7 @@ const make = Effect.gen(function* () {
                 ? ("ready" as const)
                 : null;
           if (nextStatus !== null) {
-            yield* orchestrationEngine.dispatch({
+            yield* dispatchProjection({
               type: "thread.session.set",
               commandId: providerCommandId(event, "thread-goal-session-state"),
               threadId: thread.id,
@@ -1847,15 +2479,15 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const completedTurnState =
-        event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
-      if (
-        event.type === "turn.aborted" ||
-        completedTurnState === "interrupted" ||
-        completedTurnState === "cancelled"
-      ) {
-        interruptedGoalThreadIds.add(thread.id);
-      }
+      // The latest turn can be stale after a concurrent start correction.
+      // With no active pointer, require exact live proof to override history.
+      const conflictingTerminal =
+        supersededTurn && (event.type === "turn.aborted" || event.type === "turn.completed");
+      const ownsUntrackedTurn =
+        conflictingTerminal &&
+        activeTurnId === null &&
+        (yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session));
+      if (conflictingTerminal && !ownsUntrackedTurn && activeTurnId === null) replayGap = true;
 
       const activeGoalContinuationExpected =
         activeGoalThreadIds.has(thread.id) && !interruptedGoalThreadIds.has(thread.id);
@@ -1886,29 +2518,17 @@ const make = Effect.gen(function* () {
         conflictsWithActiveTurn &&
         eventTurnId !== undefined &&
         (event.type === "turn.started" || runtimeEventCarriesActiveTurnWork(event));
-      const providerRuntimeActiveTurnIdForConflict = conflictingEventCanRepairActiveTurn
-        ? yield* getExpectedProviderTurnIdForThread(thread.id).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning(
-                "provider runtime ingestion could not read runtime active turn for conflicting provider event",
-                {
-                  eventId: event.eventId,
-                  eventType: event.type,
-                  threadId: thread.id,
-                  projectedActiveTurnId: activeTurnId,
-                  eventTurnId,
-                  cause: Cause.pretty(cause),
-                },
-              ).pipe(Effect.as(undefined)),
-            ),
-          )
-        : undefined;
-      const providerRuntimeOwnsConflictingTurn = sameId(
-        providerRuntimeActiveTurnIdForConflict,
-        eventTurnId,
-      );
+      // Use a fresh exact-turn check only where the live runtime needs to prove
+      // ownership. A conflict check can also authorize plan attribution for
+      // this event. Later events must establish ownership again.
+      const providerRuntimeOwnsConflictingTurn = conflictingEventCanRepairActiveTurn
+        ? yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session)
+        : false;
 
       const shouldApplyThreadLifecycle = (() => {
+        if (conflictingTerminal && !ownsUntrackedTurn) {
+          return false;
+        }
         if (!STRICT_PROVIDER_LIFECYCLE_GUARD) {
           return true;
         }
@@ -1932,12 +2552,6 @@ const make = Effect.gen(function* () {
             // ACKs are not provider lifecycle truth.
             return !conflictsWithActiveTurn || providerRuntimeOwnsConflictingTurn;
           case "turn.aborted":
-            if (conflictsWithActiveTurn) {
-              return false;
-            }
-            if (activeTurnId !== null && eventTurnId !== undefined) {
-              return sameId(activeTurnId, eventTurnId);
-            }
             return true;
           case "turn.completed":
             if (conflictsWithActiveTurn || missingTurnForActiveTurn) {
@@ -1959,9 +2573,16 @@ const make = Effect.gen(function* () {
         // history, not fresh user intent.
         interruptedGoalThreadIds.delete(thread.id);
       }
+      const pendingSourcePlan =
+        event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId !== undefined
+          ? yield* getSourceProposedPlanReferenceForPendingTurnStart(thread.id)
+          : null;
       const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" && shouldApplyThreadLifecycle
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(thread.id, eventTurnId)
+        pendingSourcePlan !== null &&
+        (conflictingEventCanRepairActiveTurn
+          ? providerRuntimeOwnsConflictingTurn
+          : yield* runtimeOwnsEventTurn(event, eventTurnId, thread.session))
+          ? pendingSourcePlan
           : null;
       const sessionRelevantThreadState =
         event.type === "thread.state.changed" &&
@@ -1993,6 +2614,27 @@ const make = Effect.gen(function* () {
         (thread.session?.status !== "running" ||
           (thread.session?.lastError ?? null) !== null ||
           providerRuntimeOwnsConflictingTurn);
+
+      if (event.type === "turn.aborted" || event.type === "session.exited") {
+        const interruptedTurn = eventTurnId ?? activeTurnId;
+        if (interruptedTurn) {
+          const ids = yield* getAssistantMessageIdsForTurn(thread.id, interruptedTurn);
+          for (const messageId of ids) {
+            const detailed = yield* getLoadedThreadDetail();
+            yield* finalizeAssistantMessage({
+              event,
+              threadId: thread.id,
+              messageId,
+              turnId: interruptedTurn,
+              createdAt: now,
+              commandTag: "assistant-complete-on-interruption",
+              finalDeltaCommandTag: "assistant-delta-on-interruption",
+              hasProjectedMessage:
+                detailed !== null && findMessageById(detailed.messages, messageId) !== undefined,
+            });
+          }
+        }
+      }
 
       if (
         event.type === "session.started" ||
@@ -2133,6 +2775,11 @@ const make = Effect.gen(function* () {
             );
           }
 
+          const providerInstanceId =
+            event.providerInstanceId ??
+            (thread.session?.providerName === event.provider
+              ? thread.session.providerInstanceId
+              : undefined);
           const sessionSetCommand = {
             type: "thread.session.set",
             commandId: providerCommandId(event, "thread-session-set"),
@@ -2141,15 +2788,23 @@ const make = Effect.gen(function* () {
               threadId: thread.id,
               status,
               providerName: event.provider,
-              ...(event.providerInstanceId !== undefined
-                ? { providerInstanceId: event.providerInstanceId }
-                : {}),
+              ...(providerInstanceId !== undefined ? { providerInstanceId } : {}),
               runtimeMode: thread.session?.runtimeMode ?? "full-access",
               activeTurnId: nextActiveTurnId,
               lastError,
               updatedAt: now,
             },
             ...(terminalTurnRecovery ? { terminalTurnRecovery } : {}),
+            ...(event.type === "session.exited" ||
+            event.type === "turn.aborted" ||
+            event.type === "turn.completed"
+              ? {
+                  expectedTerminalOwner: {
+                    session: thread.session,
+                    latestTurnId: thread.latestTurn?.turnId ?? null,
+                  },
+                }
+              : {}),
             createdAt: now,
           } satisfies Extract<OrchestrationCommand, { readonly type: "thread.session.set" }>;
 
@@ -2161,7 +2816,7 @@ const make = Effect.gen(function* () {
             // of completion ingestion. This is event ordering, not a timer.
             deferredCompletedTurnSessionSet.current = sessionSetCommand;
           } else {
-            yield* orchestrationEngine.dispatch(sessionSetCommand);
+            yield* dispatchSessionProjection(sessionSetCommand);
           }
         }
       }
@@ -2192,48 +2847,77 @@ const make = Effect.gen(function* () {
           yield* rememberAssistantMessageId(thread.id, turnId, assistantMessageId);
         }
 
+        const bufferKey = streamKey(thread.id, assistantMessageId);
+        const delivery = readProviderDaemonRuntimeEventCursor(event);
+        if (delivery !== undefined && delivery <= replayCoverageThrough) {
+          const covered = yield* sql`SELECT 1 FROM provider_assistant_projection_cursors
+            WHERE thread_id=${thread.id} AND message_id=${assistantMessageId} AND through_cursor>=${delivery}`.pipe(
+            Effect.mapError(toPersistenceSqlError("provider.assistantCoverage:read")),
+            retryProjectionSql,
+          );
+          if (covered.length) return;
+        }
         const assistantDeliveryMode: AssistantDeliveryMode = yield* Effect.map(
           serverSettingsService.getSettings,
           (settings) => (settings.enableAssistantStreaming ? "streaming" : "buffered"),
         );
         if (assistantDeliveryMode === "buffered") {
-          const spillChunk = yield* appendBufferedAssistantText(assistantMessageId, assistantDelta);
+          const spillChunk = yield* appendBufferedAssistantText(bufferKey, assistantDelta);
           if (spillChunk.length > 0) {
-            yield* orchestrationEngine.dispatch({
+            yield* dispatchProjection({
               type: "thread.message.assistant.delta",
               commandId: providerCommandId(
                 event,
                 "assistant-delta-buffer-spill",
                 assistantMessageId,
               ),
+              ...providerCoverage(event),
               threadId: thread.id,
               messageId: assistantMessageId,
               delta: spillChunk,
               ...(turnId ? { turnId } : {}),
               createdAt: now,
             });
+            yield* clearBufferedAssistantText(bufferKey);
           }
         } else {
-          const streamingChunk = yield* appendStreamingAssistantText(
-            assistantMessageId,
-            assistantDelta,
-          );
+          const streamingChunk = yield* appendStreamingAssistantText(bufferKey, assistantDelta);
           if (streamingChunk.length > 0) {
-            yield* orchestrationEngine.dispatch({
+            yield* dispatchProjection({
               type: "thread.message.assistant.delta",
               commandId: providerCommandId(event, "assistant-delta", assistantMessageId),
+              ...providerCoverage(event),
               threadId: thread.id,
               messageId: assistantMessageId,
               delta: streamingChunk,
               ...(turnId ? { turnId } : {}),
               createdAt: now,
             });
+            yield* clearBufferedAssistantText(bufferKey);
+          }
+        }
+        const cursor = readProviderDaemonRuntimeEventCursor(event);
+        if (cursor !== undefined) {
+          if (Option.isSome(yield* Cache.getOption(bufferedAssistantTextByMessageId, bufferKey))) {
+            replayBarrier.hold(bufferKey, cursor);
+            pendingChunks.set(bufferKey, {
+              first: pendingChunks.get(bufferKey)?.first ?? cursor,
+              last: cursor,
+              commandId: providerCommandId(event, "assistant-pressure-spill", assistantMessageId),
+              threadId: thread.id,
+              messageId: assistantMessageId,
+              ...(turnId ? { turnId } : {}),
+              createdAt: now,
+            });
+          } else {
+            pendingChunks.delete(bufferKey);
+            replayBarrier.release(bufferKey);
           }
         }
         // Record the provider stream only after its buffer/update dispatch has
         // succeeded. Completion can then consolidate against what this worker
         // actually accepted, independent of SQL projection lag.
-        yield* recordAssistantStreamText(assistantMessageId, assistantDelta);
+        yield* recordAssistantStreamText(bufferKey, assistantDelta);
       }
 
       const pauseForUserTurnId =
@@ -2276,11 +2960,23 @@ const make = Effect.gen(function* () {
 
       if (proposedPlanDelta && proposedPlanDelta.length > 0) {
         const planId = proposedPlanIdFromEvent(event, thread.id);
-        yield* appendBufferedProposedPlan(planId, proposedPlanDelta, now);
+        const cursor = readProviderDaemonRuntimeEventCursor(event);
+        if (cursor === undefined || cursor > (stagedPlans.get(planId)?.cursor ?? 0)) {
+          yield* appendBufferedProposedPlan(thread.id, planId, proposedPlanDelta, now);
+          if (cursor !== undefined) {
+            pendingPlans.set(planId, {
+              first: pendingPlans.get(planId)?.first ?? cursor,
+              last: cursor,
+            });
+            replayBarrier.hold("plan:" + planId, cursor);
+          }
+        }
       }
 
       const assistantCompletion =
-        event.type === "item.completed" && event.payload.itemType === "assistant_message"
+        event.type === "item.completed" &&
+        event.payload.itemType === "assistant_message" &&
+        !assistantCompletionTextUnavailable(event)
           ? {
               messageId: MessageId.make(
                 `assistant:${event.itemId ?? event.turnId ?? event.eventId}`,
@@ -2297,7 +2993,18 @@ const make = Effect.gen(function* () {
             }
           : undefined;
 
-      if (assistantCompletion) {
+      let childReply: OrchestrationThreadActivity | undefined;
+      const sessionProviderInstanceId = thread.session?.providerInstanceId;
+      const matchesSessionProvider =
+        thread.session?.providerName === event.provider &&
+        sessionProviderInstanceId !== undefined &&
+        sessionProviderInstanceId === event.providerInstanceId;
+      if (
+        assistantCompletion &&
+        (event.providerInstanceId === undefined ||
+          sessionProviderInstanceId === undefined ||
+          matchesSessionProvider)
+      ) {
         const detailedThread = yield* getLoadedThreadDetail();
         const messages = detailedThread?.messages ?? [];
         const turnId = toTurnId(event.turnId);
@@ -2319,18 +3026,51 @@ const make = Effect.gen(function* () {
             text: assistantCompletion.fallbackText,
             excludeMessageId: assistantMessageId,
           });
-        const shouldSkipRedundantCompletion =
-          Option.isNone(activeAssistantMessageId) &&
+        const matchesMessageTurn =
+          existingAssistantMessage === undefined ||
+          (existingAssistantMessage.role === "assistant" &&
+            existingAssistantMessage.turnId === (turnId ?? null));
+        const splitSegments =
           turnId !== undefined &&
-          existingAssistantMessage !== undefined &&
-          (assistantCompletion.fallbackText?.trim().length ?? 0) === 0;
+          hasSplitAssistantSegments(messages, turnId, assistantCompletion.messageId);
+        const earlierCodexTurn =
+          event.provider === "codex" &&
+          turnId !== undefined &&
+          existingAssistantMessage?.streaming !== false &&
+          !eventMatchesTrackedActiveTurn &&
+          Option.isNone(activeAssistantMessageId) &&
+          !isCodexSnapshotBackfillEvent(event)
+            ? yield* projectionTurnRepository.getByTurnId({ threadId: thread.id, turnId })
+            : Option.none();
+        const isHistorical =
+          existingAssistantMessage?.streaming === false ||
+          (Option.isSome(earlierCodexTurn) && earlierCodexTurn.value.state !== "running");
+        const historicalFinal =
+          isHistorical && turnId && matchesSessionProvider
+            ? selectHistoricalAssistantFinalText({
+                event,
+                threadId: thread.id,
+                turnId,
+                provider: event.provider,
+                providerInstanceId: sessionProviderInstanceId,
+                message: existingAssistantMessage,
+                hasSplitSegments: splitSegments,
+              })
+            : undefined;
+        const liveFinalText =
+          !isHistorical &&
+          !splitSegments &&
+          isAuthoritativeCodexAssistantCompletion(event, assistantMessageId)
+            ? assistantCompletion.fallbackText
+            : undefined;
+        const authoritativeFinalText = historicalFinal?.finalText ?? liveFinalText;
+        const shouldFinalize =
+          matchesMessageTurn &&
+          !shouldSkipDuplicateSnapshotCompletion &&
+          (!isHistorical || historicalFinal !== undefined);
 
-        if (!shouldSkipRedundantCompletion && !shouldSkipDuplicateSnapshotCompletion) {
-          if (turnId && Option.isNone(activeAssistantMessageId)) {
-            yield* rememberAssistantMessageId(thread.id, turnId, assistantMessageId);
-          }
-
-          yield* finalizeAssistantMessage({
+        if (shouldFinalize) {
+          const completed = yield* finalizeAssistantMessage({
             event,
             threadId: thread.id,
             messageId: assistantMessageId,
@@ -2340,28 +3080,43 @@ const make = Effect.gen(function* () {
             finalDeltaCommandTag: "assistant-delta-finalize",
             hasProjectedMessage: existingAssistantMessage !== undefined,
             ...(existingAssistantMessage !== undefined
-              ? { projectedText: existingAssistantMessage.text }
+              ? {
+                  projectedText: existingAssistantMessage.text,
+                  projectedStreaming: existingAssistantMessage.streaming,
+                }
               : {}),
             ...(assistantCompletion.fallbackText !== undefined
               ? { fallbackText: assistantCompletion.fallbackText }
               : {}),
+            ...(authoritativeFinalText === undefined ? {} : { authoritativeFinalText }),
           });
 
-          if (turnId) {
-            yield* forgetAssistantMessageId(thread.id, turnId, assistantMessageId);
+          const childId = event.providerRefs?.childProviderThreadId;
+          if (completed && turnId && event.provider === "codex" && childId) {
+            // Store a reference to the exact finalized reply under its existing
+            // parent turn. The transcript remains in the message projection.
+            const reference = createHash("sha256")
+              .update(JSON.stringify([thread.id, childId, assistantMessageId]))
+              .digest("hex");
+            childReply = {
+              id: EventId.make("agent-reply:" + reference),
+              tone: "info",
+              kind: "agent.conversation.reply",
+              summary: "Agent reply",
+              payload: { childId, messageId: assistantMessageId },
+              turnId,
+              createdAt: event.createdAt,
+            };
           }
-        }
-
-        if (turnId) {
-          const state = yield* getAssistantSegmentStateForEvent(thread.id, turnId, event);
-          if (
-            Option.isSome(state) &&
-            state.value.baseKey === assistantSegmentBaseKeyFromEvent(event)
-          ) {
-            yield* setAssistantSegmentStateForEvent(thread.id, turnId, event, {
-              ...state.value,
-              activeMessageId: null,
-            });
+          if (turnId && completed !== undefined) {
+            yield* forgetAssistantMessageId(thread.id, turnId, assistantMessageId);
+            const state = yield* getAssistantSegmentStateForEvent(thread.id, turnId, event);
+            if (Option.isSome(state) && state.value.activeMessageId === assistantMessageId) {
+              yield* setAssistantSegmentStateForEvent(thread.id, turnId, event, {
+                ...state.value,
+                activeMessageId: null,
+              });
+            }
           }
         }
       }
@@ -2446,7 +3201,10 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "turn.aborted" || event.type === "session.exited") {
-        yield* clearTurnStateForSession(thread.id);
+        yield* clearTurnStateForSession(
+          thread.id,
+          event.type === "turn.aborted" ? eventTurnId : undefined,
+        );
       }
 
       if (event.type === "runtime.error") {
@@ -2457,7 +3215,7 @@ const make = Effect.gen(function* () {
           : activeTurnId === null || eventTurnId === undefined || sameId(activeTurnId, eventTurnId);
 
         if (shouldApplyRuntimeError) {
-          yield* orchestrationEngine.dispatch({
+          yield* dispatchProjection({
             type: "thread.session.set",
             commandId: providerCommandId(event, "runtime-error-session-set"),
             threadId: thread.id,
@@ -2479,7 +3237,7 @@ const make = Effect.gen(function* () {
       }
 
       if (event.type === "thread.metadata.updated" && event.payload.name) {
-        yield* orchestrationEngine.dispatch({
+        yield* dispatchProjection({
           type: "thread.meta.update",
           commandId: providerCommandId(event, "thread-meta-update"),
           threadId: thread.id,
@@ -2507,7 +3265,7 @@ const make = Effect.gen(function* () {
             const assistantMessageId = MessageId.make(
               `assistant:${event.itemId ?? event.turnId ?? event.eventId}`,
             );
-            yield* orchestrationEngine.dispatch({
+            yield* dispatchProjection({
               type: "thread.turn.diff.complete",
               commandId: providerCommandId(event, "thread-turn-diff-complete"),
               threadId: thread.id,
@@ -2524,42 +3282,46 @@ const make = Effect.gen(function* () {
         }
       }
 
-      const activities = runtimeEventToActivities(event);
+      const workLogActivities = runtimeEventToActivities(event);
+      const activities = childReply ? [...workLogActivities, childReply] : workLogActivities;
       // Work-log appends are derived, best-effort projections of this runtime
       // event, and they are the last work an event performs. Isolating each
       // dispatch keeps one failing append from discarding the remaining ones
       // and from aborting the event before it can be marked processed.
-      yield* Effect.forEach(activities, (activity) =>
-        orchestrationEngine
-          .dispatch({
-            type: "thread.activity.append",
-            commandId: providerCommandId(event, "thread-activity-append", activity.id),
-            threadId: thread.id,
-            activity,
-            createdAt: activity.createdAt,
-          })
-          .pipe(
-            // A transient SQLITE_BUSY should not cost the work log an entry: retry
-            // briefly before giving up, since the event is marked processed
-            // afterwards and replay will not deliver it again.
-            Effect.retry({ times: 2 }),
-            Effect.catchCause((cause) =>
-              // Interruption is the one cause that must still unwind: the fiber
-              // owning this ingestion is being torn down, so there is nothing
-              // left to release.
-              Cause.hasInterruptsOnly(cause)
-                ? Effect.failCause(cause)
-                : Effect.logWarning("provider runtime ingestion failed to append activity", {
-                    eventId: event.eventId,
-                    eventType: event.type,
-                    threadId: thread.id,
-                    activityId: activity.id,
-                    activityKind: activity.kind,
-                    cause: Cause.pretty(cause),
-                  }),
-            ),
+      yield* Effect.forEach(activities, (activity) => {
+        const command = {
+          type: "thread.activity.append",
+          commandId:
+            activity === childReply
+              ? CommandId.make(childReply.id)
+              : providerCommandId(event, "thread-activity-append", activity.id),
+          threadId: thread.id,
+          activity,
+          createdAt: activity.createdAt,
+        } as const;
+        if (isRequestProjection(command)) return requestActivities.append(command);
+        return dispatchProjection(command).pipe(
+          // A transient SQLITE_BUSY should not cost the work log an entry: retry
+          // briefly before giving up, since the event is marked processed
+          // afterwards and replay will not deliver it again.
+          Effect.retry({ times: 2 }),
+          Effect.catchCause((cause) =>
+            // Interruption is the one cause that must still unwind: the fiber
+            // owning this ingestion is being torn down, so there is nothing
+            // left to release.
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("provider runtime ingestion failed to append activity", {
+                  eventId: event.eventId,
+                  eventType: event.type,
+                  threadId: thread.id,
+                  activityId: activity.id,
+                  activityKind: activity.kind,
+                  cause: Cause.pretty(cause),
+                }),
           ),
-      ).pipe(Effect.asVoid);
+        );
+      }).pipe(Effect.asVoid);
     });
 
   /**
@@ -2580,8 +3342,8 @@ const make = Effect.gen(function* () {
         deferredCompletedTurnSessionSet.current = null;
         return command === null
           ? Effect.void
-          : orchestrationEngine.dispatch(command).pipe(
-              Effect.catchCause((cause) =>
+          : dispatchSessionProjection(command).pipe(
+              Effect.tapCause((cause) =>
                 Effect.logWarning(
                   "provider runtime ingestion failed to write the terminal turn session",
                   {
@@ -2593,6 +3355,7 @@ const make = Effect.gen(function* () {
                   },
                 ),
               ),
+              Effect.orDie,
             );
       });
       return processRuntimeEventInto(event, deferredCompletedTurnSessionSet).pipe(
@@ -2629,8 +3392,20 @@ const make = Effect.gen(function* () {
       }
     });
 
-  const processRuntimeEventOnce = (event: ProviderRuntimeEvent) =>
+  const processRuntimeEventOnce = (
+    event: ProviderRuntimeEvent,
+    projectionIsNoop?: Effect.Effect<boolean, ProjectionRepositoryError>,
+  ) =>
     Effect.gen(function* () {
+      if (isProviderDaemonQuarantineGap(event)) {
+        replayGap = true;
+        recordProviderRuntimeIngestionGapSuspected();
+        const cursor = readProviderDaemonRuntimeEventCursor(event);
+        if (cursor !== undefined) yield* observeProviderDaemonCursor(cursor);
+        return;
+      }
+      const deliveryCursor = readProviderDaemonRuntimeEventCursor(event);
+      if (deliveryCursor !== undefined) yield* releaseOldBuffers(deliveryCursor);
       const eventKey = providerRuntimeEventKey(event);
       const publishTurnIngestionQuiesced = () => {
         const turnId = toTurnId(event.turnId);
@@ -2660,8 +3435,7 @@ const make = Effect.gen(function* () {
           // A reconnect can replay an event that this process already applied.
           // It is still valid cursor progress: advancing it prevents the overlap
           // window from looking like backend ingestion lag indefinitely.
-          recordProviderRuntimeIngestionCursor(replayedProviderDaemonCursor);
-          yield* persistProviderDaemonCursor(replayedProviderDaemonCursor);
+          yield* observeProviderDaemonCursor(replayedProviderDaemonCursor);
         }
         yield* Effect.logDebug("skipping replayed provider runtime event").pipe(
           Effect.annotateLogs({
@@ -2674,7 +3448,11 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      yield* processRuntimeEvent(event);
+      if (event.type === "thread.usage-accounting.updated") {
+        yield* admitUsageAccounting(event);
+      } else if (projectionIsNoop === undefined || !(yield* projectionIsNoop)) {
+        yield* processRuntimeEvent(event);
+      }
       // Deterministic command IDs protect durable projections. This process-local
       // mark also protects buffered assistant/proposed-plan state that can be
       // mutated before an orchestration command is dispatched.
@@ -2684,36 +3462,180 @@ const make = Effect.gen(function* () {
         // Record only after the canonical event has been fully processed. The
         // diagnostics cursor therefore never outruns chat/orchestration state,
         // while the durable checkpoint can remain intentionally batched.
-        recordProviderRuntimeIngestionCursor(providerDaemonCursor);
-        yield* persistProviderDaemonCursor(providerDaemonCursor);
+        yield* observeProviderDaemonCursor(providerDaemonCursor);
       }
       yield* publishTurnIngestionQuiesced();
     });
 
-  const processInput = (input: RuntimeIngestionInput) =>
-    input.source === "runtime"
-      ? processRuntimeEventOnce(input.event)
-      : processDomainEvent(input.event);
+  const processInputSafely = (
+    input: RuntimeIngestionInput,
+    projectionIsNoop?: Effect.Effect<boolean, ProjectionRepositoryError>,
+  ) =>
+    input.source === "checkpoint"
+      ? persistProviderDaemonCursor({ force: true }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              checkpointScheduled = false;
+            }),
+          ),
+        )
+      : input.source === "accounting-retry"
+        ? retryUsageAccounting
+        : (input.source === "runtime"
+            ? processRuntimeEventOnce(input.event, projectionIsNoop)
+            : processDomainEvent(input.event)
+          ).pipe(
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) {
+                return Effect.failCause(cause);
+              }
+              if (input.source === "runtime") {
+                const cursor = readProviderDaemonRuntimeEventCursor(input.event);
+                if (cursor !== undefined) {
+                  const event = input.event;
+                  return Effect.gen(function* () {
+                    recordProviderRuntimeIngestionGapSuspected();
+                    yield* Effect.logWarning("provider projection isolated for recovery", {
+                      cursor,
+                      eventType: event.type,
+                    });
+                    yield* preserveFailedProjection(sql, cursor, event);
+                    replayGap = true;
+                    // An earlier read or flush can fail before we reach the normal activity append.
+                    // Retry only the idempotent display command, never a provider callback.
+                    if (
+                      event.type === "request.opened" ||
+                      event.type === "request.resolved" ||
+                      event.type === "user-input.requested" ||
+                      event.type === "user-input.resolved"
+                    ) {
+                      for (const activity of runtimeEventToActivities(event)) {
+                        const command = {
+                          type: "thread.activity.append",
+                          commandId: providerCommandId(
+                            event,
+                            "thread-activity-append",
+                            activity.id,
+                          ),
+                          threadId: event.threadId,
+                          activity,
+                          createdAt: activity.createdAt,
+                        } as const;
+                        if (isRequestProjection(command)) yield* requestActivities.append(command);
+                      }
+                    }
+                    yield* Cache.set(
+                      processedRuntimeEventIds,
+                      providerRuntimeEventKey(event),
+                      true,
+                    );
+                    yield* observeProviderDaemonCursor(cursor);
+                  });
+                }
+              }
+              return Effect.logWarning("provider runtime ingestion failed to process event", {
+                source: input.source,
+                eventId: input.event.eventId,
+                eventType: input.event.type,
+                cause: Cause.pretty(cause),
+              });
+            }),
+          );
 
-  const processInputSafely = (input: RuntimeIngestionInput) =>
-    processInput(input).pipe(
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.failCause(cause);
+  const makeBatchProcessor = (inputs: ReadonlyArray<RuntimeIngestionInput>) => {
+    const stableProjectionSequence = orchestrationEngine.stableProjectionSequence;
+    let groupEnd = 0;
+    let projectionIsNoop: Effect.Effect<boolean, ProjectionRepositoryError> | undefined;
+    return (input: RuntimeIngestionInput, index: number) => {
+      if (index >= groupEnd) {
+        groupEnd = index + 1;
+        projectionIsNoop = undefined;
+        const first = nativeCodexCommandOutput(input);
+        if (first !== undefined && stableProjectionSequence !== undefined) {
+          for (; groupEnd < inputs.length; groupEnd += 1) {
+            const candidate = inputs[groupEnd]!;
+            const next = nativeCodexCommandOutput(candidate);
+            if (
+              next === undefined ||
+              next.threadId !== first.threadId ||
+              next.turnId !== first.turnId ||
+              next.itemId !== first.itemId ||
+              next.providerInstanceId !== first.providerInstanceId
+            ) {
+              break;
+            }
+          }
+          if (groupEnd > index + 1) {
+            let provenSequence: number | false | undefined;
+            // Command output has no chat or work-log projection. It can still
+            // repair lifecycle state, so read the normal shell once for this
+            // contiguous group and only reuse a healthy exact-turn result.
+            // Keep the proof local to already-dequeued records and acquire it
+            // when the first non-duplicate record reaches projection. Check
+            // for intervening commands, including any writer still in flight.
+            // Direct stopped-runtime reconciliation clears the active turn;
+            // these deltas cannot restart a session with no active turn.
+            projectionIsNoop = Effect.gen(function* () {
+              if (provenSequence === false) return false;
+              const sequence = yield* stableProjectionSequence;
+              if (
+                sequence === undefined ||
+                (provenSequence !== undefined && provenSequence !== sequence)
+              ) {
+                provenSequence = false;
+                return false;
+              }
+              if (provenSequence === sequence) return true;
+              const thread = yield* resolveThreadShell(first.threadId);
+              const session = thread?.session;
+              const healthy =
+                session?.status === "running" &&
+                session.lastError === null &&
+                session.providerName === first.provider &&
+                session.providerInstanceId === first.providerInstanceId &&
+                session.activeTurnId === first.turnId;
+              provenSequence =
+                healthy && (yield* stableProjectionSequence) === sequence ? sequence : false;
+              return provenSequence !== false;
+            });
+          }
         }
-        return Effect.logWarning("provider runtime ingestion failed to process event", {
-          source: input.source,
-          eventId: input.event.eventId,
-          eventType: input.event.type,
-          cause: Cause.pretty(cause),
-        });
-      }),
-    );
+      }
+      return processInputSafely(input, projectionIsNoop);
+    };
+  };
 
-  const worker = yield* makeDrainableWorker(processInputSafely);
+  const worker = yield* makeDrainableWorker(processInputSafely, {
+    name: "provider-runtime-ingestion",
+    capacity: 96,
+    batch: { maxSize: RUNTIME_INGESTION_MAX_BATCH_SIZE, makeProcessor: makeBatchProcessor },
+  });
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
+      const [coverage] = yield* sql<{
+        through: number;
+      }>`SELECT COALESCE(MAX(through_cursor),0) AS through FROM provider_assistant_projection_cursors`.pipe(
+        Effect.mapError(toPersistenceSqlError("provider.assistantCoverage:hydrate")),
+        retryProjectionSql,
+        Effect.orDie,
+      );
+      replayCoverageThrough = coverage?.through ?? 0;
+      yield* Effect.forkScoped(requestActivities.monitor);
+      const pending = yield* sql<{
+        planId: string;
+        threadId: ThreadId;
+        cursor: number;
+      }>`
+        SELECT plan_id AS "planId", thread_id AS "threadId", through_cursor AS "cursor"
+        FROM provider_pending_plans LIMIT 256`.pipe(
+        Effect.mapError(toPersistenceSqlError("provider.pendingPlan:hydrate")),
+        retryProjectionSql,
+        Effect.orDie,
+      );
+      for (const plan of pending) {
+        stagedPlans.set(plan.planId, { cursor: plan.cursor, threadId: plan.threadId });
+      }
       // Rehydrate the bounded process-local continuation index from the
       // message-free command read model. Loading thread detail on every token
       // event would put a SQLite query on the provider streaming hot path.
@@ -2734,11 +3656,59 @@ const make = Effect.gen(function* () {
           }),
         ),
       );
+      if (providerService.persistentRuntimeJournal) {
+        const takeGap = () => {
+          const pending = replayGap;
+          replayGap = false;
+          return pending;
+        };
+        yield* recovery
+          .monitor(() => pendingProviderDaemonCursor, takeGap)
+          .pipe(
+            Effect.tapError(() =>
+              Effect.logWarning("provider replay recovery waiting for storage"),
+            ),
+            Effect.retry({ schedule: Schedule.spaced("30 seconds") }),
+            Effect.forkScoped,
+          );
+      }
+      // An idle tail must be acknowledged too. Serialize with projection so
+      // checkpoint writes cannot race each other or an in-flight buffer flush.
+      yield* Effect.forever(
+        Effect.gen(function* () {
+          yield* Effect.sleep(1_000);
+          if (
+            !checkpointScheduled &&
+            admissibleProviderDaemonCursor() > lastPersistedProviderDaemonCursor
+          ) {
+            checkpointScheduled = true;
+            yield* worker.enqueue({ source: "checkpoint" });
+          }
+        }),
+      ).pipe(Effect.forkScoped);
+      const canonicalEvents = providerService.subscribeCanonicalEvents
+        ? yield* providerService.subscribeCanonicalEvents()
+        : providerService.streamEvents;
       yield* Effect.forkScoped(
-        Stream.runForEach(providerService.streamEvents, (event) =>
-          worker.enqueue({ source: "runtime", event }),
-        ),
+        Stream.runForEach(canonicalEvents, (event) => worker.enqueue({ source: "runtime", event })),
       );
+      yield* Effect.forever(
+        Effect.sleep(ACCOUNTING_RETRY_INTERVAL).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (
+                scheduledAccountingRetry ||
+                (pendingAccounting.length === 0 && pendingAccountingGap === undefined) ||
+                Date.now() < nextAccountingRetry
+              ) {
+                return Effect.void;
+              }
+              scheduledAccountingRetry = true;
+              return worker.enqueue({ source: "accounting-retry" });
+            }),
+          ),
+        ),
+      ).pipe(Effect.forkScoped);
       yield* Effect.forkScoped(
         Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
           if (
@@ -2762,4 +3732,9 @@ const make = Effect.gen(function* () {
 export const ProviderRuntimeIngestionLive = Layer.effect(
   ProviderRuntimeIngestionService,
   make,
-).pipe(Layer.provide(ProjectionTurnRepositoryLive), Layer.provide(ProjectionStateRepositoryLive));
+).pipe(
+  Layer.provide(ProjectionTurnRepositoryLive),
+  Layer.provide(ProjectionThreadMessageRepositoryLive),
+  Layer.provide(ProjectionStateRepositoryLive),
+  Layer.provide(UsageStatsRepositoryLive),
+);

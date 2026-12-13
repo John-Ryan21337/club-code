@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
-import * as Semaphore from "effect/Semaphore";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 
 import type * as Electron from "electron";
 import type {
@@ -24,7 +24,10 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopIpc from "../ipc/DesktopIpc.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
-import { installTrustedMainFrameCameraPermission } from "./DesktopCameraPermission.ts";
+import {
+  installTrustedMainFrameCameraPermission,
+  revokeTrustedMicrophoneAccess,
+} from "./DesktopCameraPermission.ts";
 import { installTrustedFrameAudioCapture } from "./DesktopDisplayMediaCapture.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 
@@ -137,6 +140,7 @@ export interface DesktopWindowShape {
   readonly activate: Effect.Effect<void, DesktopWindowError>;
   readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
   readonly handleBackendReady: Effect.Effect<void, DesktopWindowError>;
+  readonly invalidateLocalEnvironmentBootstrap: Effect.Effect<void>;
   readonly dispatchMenuAction: (action: string) => Effect.Effect<void, DesktopWindowError>;
   readonly syncAppearance: Effect.Effect<void>;
   readonly getWindowOpacityState: Effect.Effect<DesktopWindowOpacityState>;
@@ -393,11 +397,24 @@ const make = Effect.gen(function* () {
     });
     window.maximize();
     yield* opacityMutex.withPermits(1)(prepareWindowOpacity(window));
-    yield* desktopIpc.trustWebContents(window.webContents, rendererUrl);
+    const webContents = window.webContents;
+    yield* desktopIpc.trustWebContents(webContents, rendererUrl);
     const removeMediaPermissions = installDesktopMediaPermissionBoundaries(
-      () => installTrustedFrameAudioCapture(window.webContents, rendererOrigin),
-      () => installTrustedMainFrameCameraPermission(window.webContents, rendererOrigin),
+      () => installTrustedFrameAudioCapture(webContents, rendererOrigin),
+      () =>
+        installTrustedMainFrameCameraPermission(
+          webContents,
+          rendererOrigin,
+          () => !window.isDestroyed() && window.isVisible() && window.isFocused(),
+        ),
     );
+    // A grant authorizes the current foreground document only. Returning focus
+    // or navigating back must require another explicit voice-start action.
+    const revokeMicrophoneGrant = () => revokeTrustedMicrophoneAccess(webContents);
+    window.on("blur", revokeMicrophoneGrant);
+    window.on("hide", revokeMicrophoneGrant);
+    webContents.on("did-start-navigation", revokeMicrophoneGrant);
+    webContents.on("render-process-gone", revokeMicrophoneGrant);
 
     window.webContents.on("context-menu", (event, params) => {
       event.preventDefault();
@@ -513,6 +530,13 @@ const make = Effect.gen(function* () {
     }
 
     window.on("closed", () => {
+      window.removeListener("blur", revokeMicrophoneGrant);
+      window.removeListener("hide", revokeMicrophoneGrant);
+      // Electron can destroy WebContents before the window emits "closed".
+      if (!webContents.isDestroyed()) {
+        webContents.removeListener("did-start-navigation", revokeMicrophoneGrant);
+        webContents.removeListener("render-process-gone", revokeMicrophoneGrant);
+      }
       removeMediaPermissions();
       void runPromise(electronWindow.clearMain(Option.some(window)));
     });
@@ -568,6 +592,23 @@ const make = Effect.gen(function* () {
       yield* logWindowInfo("backend ready", { source: "http" });
       yield* createMainIfBackendReady;
     }).pipe(Effect.withSpan("desktop.window.handleBackendReady")),
+    invalidateLocalEnvironmentBootstrap: Effect.gen(function* () {
+      const main = Option.getOrUndefined(yield* electronWindow.main);
+      if (!main || main.isDestroyed()) {
+        return;
+      }
+      // A closing renderer may disappear during a backend restart. Its
+      // replacement reads from the current configuration on demand.
+      yield* Effect.try({
+        try: () => {
+          const contents = main.webContents;
+          if (!contents.isDestroyed()) {
+            contents.send(IpcChannels.LOCAL_ENVIRONMENT_BOOTSTRAP_CHANGED_CHANNEL);
+          }
+        },
+        catch: (cause) => cause,
+      }).pipe(Effect.ignore);
+    }).pipe(Effect.withSpan("desktop.window.invalidateLocalEnvironmentBootstrap")),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action) {
       yield* Effect.annotateCurrentSpan({ action });
       const existingWindow = yield* electronWindow.focusedMainOrFirst;

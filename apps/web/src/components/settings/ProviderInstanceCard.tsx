@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import {
+  GROK_API_DRIVER_KIND,
+  GROK_API_KEY_NAME,
   isProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceDefaultOption,
@@ -43,6 +45,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { DraftInput } from "../ui/draft-input";
+import { Input } from "../ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { ScrollArea } from "../ui/scroll-area";
@@ -52,6 +55,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { DriverOption } from "./providerDriverMeta";
 import { ProviderSettingsForm } from "./ProviderSettingsForm";
 import { ProviderModelsSection } from "./ProviderModelsSection";
+import { ProviderAccessCheck } from "./ProviderAccessCheck";
+import { ensureLocalApi } from "../../localApi";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { isLmStudioProviderInstance } from "../../providerInstances";
@@ -403,6 +408,64 @@ function ProviderEnvironmentSection(props: {
       )}
       <span className="text-xs text-muted-foreground">
         Sensitive values are stored separately and are not returned to the app after saving.
+      </span>
+    </div>
+  );
+}
+
+function GrokApiKeySection(props: {
+  readonly instanceId: ProviderInstanceId;
+  readonly stored: boolean;
+  readonly onChange: (environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const inputId = `provider-instance-${props.instanceId}-xai-key`;
+  const key = draft.trim();
+  return (
+    <div className="grid gap-2">
+      <label htmlFor={inputId} className="text-xs font-medium text-foreground">
+        xAI API key
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          id={inputId}
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={512}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder={props.stored ? "Key saved" : "Enter API key"}
+          className="flex-1"
+        />
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={key.length === 0}
+          onClick={() => {
+            props.onChange([{ name: GROK_API_KEY_NAME, value: key, sensitive: true }]);
+            setDraft("");
+          }}
+        >
+          Save key
+        </Button>
+        {props.stored ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              props.onChange([]);
+              setDraft("");
+            }}
+          >
+            Remove key
+          </Button>
+        ) : null}
+      </div>
+      <span className="text-xs text-muted-foreground">
+        Club Code stores this key for this instance.
       </span>
     </div>
   );
@@ -772,6 +835,7 @@ export function ProviderInstanceCard({
   const updateCommand = versionAdvisory?.updateCommand ?? null;
   const FallbackIconComponent = driverOption?.icon;
   const isLmStudioLocal = isLmStudioProviderInstance(instance);
+  const isGrokApi = instance.driver === GROK_API_DRIVER_KIND;
   const displayName =
     instance.displayName?.trim() ||
     (isLmStudioLocal ? LM_STUDIO_LOCAL_DISPLAY_NAME : driverOption?.label) ||
@@ -953,7 +1017,7 @@ export function ProviderInstanceCard({
 
   const authRowNode = (
     <p className="flex min-w-0 flex-wrap items-center gap-x-1 text-xs text-muted-foreground/80">
-      {hasAuthenticatedEmail ? (
+      {hasAuthenticatedEmail && instance.driver !== "claudeAgent" ? (
         <>
           <span>Authenticated as</span>
           <ProviderAuthEmail email={authEmail} />
@@ -1208,7 +1272,15 @@ export function ProviderInstanceCard({
           </DialogHeader>
           <DialogPanel className="px-0 pb-4">
             <div className="space-y-0">
-              {driverOption !== undefined ? (
+              {instance.driver === "claudeAgent" ? (
+                <ProviderAccessCheck
+                  instanceId={instanceId}
+                  instance={instance}
+                  models={modelsForDisplay}
+                  checkAccess={(input) => ensureLocalApi().server.checkProviderAccess(input)}
+                />
+              ) : null}
+              {driverOption !== undefined && !isGrokApi ? (
                 <div className="border-t border-border/60 px-4 py-3 sm:px-5 first:border-t-0">
                   <ProviderInstanceDefaultsSection
                     instanceId={instanceId}
@@ -1247,10 +1319,22 @@ export function ProviderInstanceCard({
               </div>
 
               <div className="border-t border-border/60 px-4 py-3 sm:px-5">
-                <ProviderEnvironmentSection
-                  environment={instance.environment ?? []}
-                  onChange={updateEnvironment}
-                />
+                {isGrokApi ? (
+                  <GrokApiKeySection
+                    instanceId={instanceId}
+                    stored={
+                      instance.environment?.some(
+                        (variable) => variable.name === GROK_API_KEY_NAME && variable.valueRedacted,
+                      ) ?? false
+                    }
+                    onChange={updateEnvironment}
+                  />
+                ) : (
+                  <ProviderEnvironmentSection
+                    environment={instance.environment ?? []}
+                    onChange={updateEnvironment}
+                  />
+                )}
               </div>
 
               {driverOption ? (
@@ -1263,7 +1347,7 @@ export function ProviderInstanceCard({
                 />
               ) : null}
 
-              {driverOption !== undefined ? (
+              {driverOption !== undefined && !isGrokApi ? (
                 <ProviderModelsSection
                   instanceId={instanceId}
                   driverKind={driverKind}
@@ -1278,7 +1362,7 @@ export function ProviderInstanceCard({
                   onFavoriteModelsChange={onFavoriteModelsChange}
                   onModelOrderChange={onModelOrderChange}
                 />
-              ) : (
+              ) : driverOption === undefined ? (
                 <div className="border-t border-border/60 px-4 py-3 sm:px-5">
                   <p className="text-xs text-muted-foreground">
                     This instance uses a driver (
@@ -1287,7 +1371,7 @@ export function ProviderInstanceCard({
                     edited from this surface.
                   </p>
                 </div>
-              )}
+              ) : null}
             </div>
           </DialogPanel>
         </DialogPopup>

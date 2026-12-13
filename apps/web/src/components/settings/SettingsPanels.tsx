@@ -14,6 +14,7 @@ import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } f
 import {
   defaultInstanceIdForDriver,
   type DesktopSourceUpdateState,
+  isChatOnlyProviderKind,
   isRetiredProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
@@ -251,9 +252,9 @@ function withoutProviderInstanceFavorites(
   return favorites.filter((favorite) => favorite.provider !== instanceId);
 }
 
-const PROVIDER_SETTINGS = DRIVER_OPTIONS.map((definition) => ({
-  provider: definition.value,
-}));
+const PROVIDER_SETTINGS = DRIVER_OPTIONS.filter(
+  (definition) => !isChatOnlyProviderKind(definition.value),
+).map((definition) => ({ provider: definition.value }));
 
 function ProviderLastChecked({ lastCheckedAt }: { lastCheckedAt: string | null }) {
   useRelativeTimeTick();
@@ -433,6 +434,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.showSidebarAttribution !== DEFAULT_UNIFIED_SETTINGS.showSidebarAttribution
         ? ["Sidebar attribution"]
         : []),
+      ...(settings.promptSuggestionsEnabled ? ["Suggested next prompt"] : []),
       ...(settings.showComposerThreadAutomationControls !==
       DEFAULT_UNIFIED_SETTINGS.showComposerThreadAutomationControls
         ? ["Prompt automation controls"]
@@ -588,6 +590,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.showSidebarMascot,
       settings.showSidebarAttribution,
       settings.showComposerThreadAutomationControls,
+      settings.promptSuggestionsEnabled,
       settings.sidebarBrandImage,
       settings.sidebarStarSpeed,
       settings.workflowObservatoryEnabled,
@@ -652,6 +655,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       showSidebarAttribution: DEFAULT_UNIFIED_SETTINGS.showSidebarAttribution,
       showComposerThreadAutomationControls:
         DEFAULT_UNIFIED_SETTINGS.showComposerThreadAutomationControls,
+      promptSuggestionsEnabled: DEFAULT_UNIFIED_SETTINGS.promptSuggestionsEnabled,
       brandWordmarkPrefix: DEFAULT_UNIFIED_SETTINGS.brandWordmarkPrefix,
       sidebarBrandImage: DEFAULT_UNIFIED_SETTINGS.sidebarBrandImage,
       sidebarBrandImageDataUrl: "",
@@ -708,7 +712,9 @@ export function TextGenerationModelSettingsRow() {
   const textGenModel = textGenerationModelSelection.model;
   const textGenModelOptions = textGenerationModelSelection.options;
   const gitModelInstanceEntries = sortProviderInstanceEntries(
-    deriveProviderInstanceEntries(serverProviders),
+    deriveProviderInstanceEntries(serverProviders).filter(
+      (entry) => !isChatOnlyProviderKind(entry.driverKind),
+    ),
   );
   const textGenInstanceEntry = gitModelInstanceEntries.find(
     (entry) => entry.instanceId === textGenInstanceId,
@@ -1216,6 +1222,28 @@ export function AppearanceSettingsPanel() {
                 updateSettings({ showComposerThreadAutomationControls: Boolean(checked) })
               }
               aria-label="Show prompt automation controls"
+            />
+          }
+        />
+
+        <SettingsRow
+          title="Suggested next prompt"
+          description="Suggest a follow-up after Claude replies. Uses extra Claude quota. Codex suggestions will remain unavailable until native support is ready."
+          resetAction={
+            settings.promptSuggestionsEnabled ? (
+              <SettingResetButton
+                label="suggested next prompt"
+                onClick={() => updateSettings({ promptSuggestionsEnabled: false })}
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.promptSuggestionsEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ promptSuggestionsEnabled: Boolean(checked) })
+              }
+              aria-label="Suggested next prompt"
             />
           }
         />
@@ -2310,7 +2338,7 @@ export function ProviderSettingsPanel() {
                   </Button>
                 }
               />
-              <TooltipPopup side="top">Add Codex, Claude, OpenCode, or LM Studio</TooltipPopup>
+              <TooltipPopup side="top">Add a provider instance</TooltipPopup>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger

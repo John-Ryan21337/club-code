@@ -22,6 +22,7 @@ type RpcInput<TTag extends RpcTag> = Parameters<RpcMethod<TTag>>[0];
 
 interface StreamSubscriptionOptions {
   readonly onResubscribe?: () => void;
+  readonly onStreamEnd?: () => void;
   readonly retryNonTransportErrors?: boolean;
 }
 
@@ -110,6 +111,9 @@ export interface WsRpcClient {
     >;
   };
   readonly server: {
+    readonly suggestNextPrompt: RpcUnaryMethod<typeof WS_METHODS.serverSuggestNextPrompt>;
+    readonly codexExperimental: RpcUnaryMethod<typeof WS_METHODS.codexExperimental>;
+    readonly codexThreadAttachments: RpcUnaryMethod<typeof WS_METHODS.codexThreadAttachments>;
     readonly getConfig: RpcUnaryNoArgMethod<typeof WS_METHODS.serverGetConfig>;
     readonly interpretAtmosphereCommand: RpcUnaryMethod<
       typeof WS_METHODS.serverInterpretAtmosphereCommand
@@ -132,6 +136,7 @@ export interface WsRpcClient {
       typeof WS_METHODS.serverConsumeProviderRateLimitResetCredit
     >;
     readonly loginProvider: RpcUnaryMethod<typeof WS_METHODS.serverLoginProvider>;
+    readonly checkProviderAccess: RpcUnaryMethod<typeof WS_METHODS.serverCheckProviderAccess>;
     readonly updateProvider: RpcUnaryMethod<typeof WS_METHODS.serverUpdateProvider>;
     readonly restartProviderRuntime: RpcUnaryMethod<typeof WS_METHODS.serverRestartProviderRuntime>;
     readonly openSystemPromptFile: RpcUnaryNoArgMethod<
@@ -186,6 +191,9 @@ export interface WsRpcClient {
     >;
     readonly getDeletedShellSnapshot: RpcUnaryNoArgMethod<
       typeof ORCHESTRATION_WS_METHODS.getDeletedShellSnapshot
+    >;
+    readonly getThreadAgentConversations: RpcUnaryMethod<
+      typeof ORCHESTRATION_WS_METHODS.getThreadAgentConversations
     >;
     readonly getThreadTurnActivityPage: RpcUnaryMethod<
       typeof ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage
@@ -313,6 +321,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.gitPreparePullRequestThread](input)),
     },
     server: {
+      suggestNextPrompt: (input) =>
+        transport.request((client) => client[WS_METHODS.serverSuggestNextPrompt](input)),
+      codexExperimental: (input) =>
+        transport.request((client) => client[WS_METHODS.codexExperimental](input)),
+      codexThreadAttachments: (input) =>
+        transport.request((client) => client[WS_METHODS.codexThreadAttachments](input)),
       getConfig: () => transport.request((client) => client[WS_METHODS.serverGetConfig]({})),
       interpretAtmosphereCommand: (input) =>
         transport.request((client) => client[WS_METHODS.serverInterpretAtmosphereCommand](input)),
@@ -324,6 +338,8 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         ),
       loginProvider: (input) =>
         transport.request((client) => client[WS_METHODS.serverLoginProvider](input)),
+      checkProviderAccess: (input) =>
+        transport.request((client) => client[WS_METHODS.serverCheckProviderAccess](input)),
       updateProvider: (input) =>
         transport.request((client) => client[WS_METHODS.serverUpdateProvider](input)),
       restartProviderRuntime: (input) =>
@@ -416,6 +432,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         ),
       getDeletedShellSnapshot: () =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.getDeletedShellSnapshot]({})),
+      getThreadAgentConversations: (input) =>
+        transport.request((client) =>
+          client[ORCHESTRATION_WS_METHODS.getThreadAgentConversations](input),
+        ),
       getThreadTurnActivityPage: (input) =>
         transport.request((client) =>
           client[ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage](input),

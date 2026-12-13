@@ -14,16 +14,30 @@
  */
 import {
   defaultInstanceIdForDriver,
+  isChatOnlyProviderKind,
   PROVIDER_DISPLAY_NAMES,
   type ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
   type ServerProvider,
   type ServerProviderModel,
   type ServerProviderState,
 } from "@cafecode/contracts";
 
 import { formatProviderDriverKindLabel } from "./providerModels";
+
+export function needsSupervisedChatMode(
+  provider: ProviderDriverKind,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+): boolean {
+  return (
+    isChatOnlyProviderKind(provider) &&
+    (runtimeMode !== "approval-required" || interactionMode !== "default")
+  );
+}
 
 /**
  * UI-facing projection of one configured provider instance. Carries the

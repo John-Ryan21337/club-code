@@ -1,3 +1,5 @@
+import { withCodexAttachmentOwner } from "./provider/CodexThreadAttachments.ts";
+import { suggestNextPrompt } from "./textGeneration/PromptSuggestions.ts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -7,10 +9,12 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 import * as Stream from "effect/Stream";
 import { type AuthAccessStreamEvent, AuthSessionId } from "@cafecode/contracts/auth";
 import {
+  CodexExperimentalError,
+  CodexThreadAttachmentsError,
   DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL,
   AgentBrowserRpcError,
   ClientSettingsError,
@@ -62,6 +66,7 @@ import { ProviderRegistry } from "./provider/Services/ProviderRegistry.ts";
 import { ProviderService } from "./provider/Services/ProviderService.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderLoginLauncher from "./provider/providerLoginLauncher.ts";
+import { checkProviderAccess } from "./provider/providerAccessPreflight.ts";
 import { ServerLifecycleEvents } from "./serverLifecycleEvents.ts";
 import { UsageStatsService } from "./usageStats/Services/UsageStatsService.ts";
 import { ServerRuntimeStartup } from "./serverRuntimeStartup.ts";
@@ -422,6 +427,7 @@ const makeWsRpcLayer = (
           const bootstrap = command.bootstrap;
           const { bootstrap: _bootstrap, ...finalTurnStartCommand } = command;
           let createdThread = false;
+          let createdWorktree: { readonly cwd: string; readonly path: string } | null = null;
           let targetProjectId = bootstrap?.createThread?.projectId;
           let targetProjectCwd = bootstrap?.prepareWorktree?.projectCwd;
           let targetWorktreePath = bootstrap?.createThread?.worktreePath ?? null;
@@ -436,6 +442,29 @@ const makeWsRpcLayer = (
                   })
                   .pipe(Effect.ignoreCause({ log: true }))
               : Effect.void;
+
+          const cleanupCreatedResources = () =>
+            Effect.gen(function* () {
+              if (createdWorktree) {
+                const worktree = createdWorktree;
+                yield* gitWorkflow
+                  .removeWorktree({
+                    cwd: worktree.cwd,
+                    path: worktree.path,
+                    force: false,
+                  })
+                  .pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("failed to remove unused bootstrap worktree", {
+                        threadId: command.threadId,
+                        worktreePath: worktree.path,
+                        cause,
+                      }),
+                    ),
+                  );
+              }
+              yield* cleanupCreatedThread();
+            });
 
           const recordSetupScriptLaunchFailure = (input: {
             readonly error: unknown;
@@ -519,6 +548,10 @@ const makeWsRpcLayer = (
                 path: null,
               });
               targetWorktreePath = worktree.worktree.path;
+              createdWorktree = {
+                cwd: bootstrap.prepareWorktree.projectCwd,
+                path: worktree.worktree.path,
+              };
               yield* orchestrationEngine.dispatch({
                 type: "thread.meta.update",
                 commandId: serverCommandId("bootstrap-thread-meta-update"),
@@ -538,9 +571,12 @@ const makeWsRpcLayer = (
             Effect.catchCause((cause) => {
               const dispatchError = toBootstrapDispatchCommandCauseError(cause);
               if (Cause.hasInterruptsOnly(cause)) {
+                // The queued command can still be accepted after its caller is interrupted.
                 return Effect.fail(dispatchError);
               }
-              return cleanupCreatedThread().pipe(Effect.flatMap(() => Effect.fail(dispatchError)));
+              return cleanupCreatedResources().pipe(
+                Effect.flatMap(() => Effect.fail(dispatchError)),
+              );
             }),
           );
         });
@@ -695,6 +731,60 @@ const makeWsRpcLayer = (
           .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
 
       return WsRpcGroup.of({
+        [WS_METHODS.codexExperimental]: (input) =>
+          Effect.gen(function* () {
+            if (!providerService.codexExperimental)
+              return yield* Effect.fail(
+                new CodexExperimentalError({
+                  detail: "Codex experimental controls are unavailable.",
+                }),
+              );
+            return yield* withCodexAttachmentOwner({
+              sessionId: currentSessionId,
+              listSessions: sessions.listActive(),
+              operation: providerService.codexExperimental(input),
+              onInvalidated:
+                input.action.kind === "voiceStart" || input.action.kind === "voiceRenew"
+                  ? providerService
+                      .codexExperimental({
+                        ...input,
+                        action: { kind: "voiceStop", sessionKey: input.action.sessionKey },
+                      })
+                      .pipe(Effect.timeout("5 seconds"), Effect.ignore, Effect.asVoid)
+                  : Effect.void,
+            });
+          }).pipe(
+            Effect.timeout("25 seconds"),
+            Effect.mapError(
+              () =>
+                new CodexExperimentalError({
+                  detail:
+                    "The experimental Codex operation failed. Check the owner session and provider settings.",
+                }),
+            ),
+          ),
+        [WS_METHODS.codexThreadAttachments]: (input) =>
+          Effect.gen(function* () {
+            if (!providerService.codexThreadAttachments) {
+              return yield* Effect.fail(
+                new CodexThreadAttachmentsError({ detail: "Thread attachments are unavailable." }),
+              );
+            }
+            return yield* withCodexAttachmentOwner({
+              sessionId: currentSessionId,
+              listSessions: sessions.listActive(),
+              operation: providerService.codexThreadAttachments(input),
+            });
+          }).pipe(
+            Effect.timeout("15 seconds"),
+            Effect.mapError(
+              () =>
+                new CodexThreadAttachmentsError({
+                  detail:
+                    "Could not read or change Codex attachments. Check the session and attachment limits.",
+                }),
+            ),
+          ),
         [WS_METHODS.serverInterpretAtmosphereCommand]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverInterpretAtmosphereCommand,
@@ -705,6 +795,17 @@ const makeWsRpcLayer = (
             }),
             { "rpc.aggregate": "atmosphere" },
           ),
+        [WS_METHODS.serverSuggestNextPrompt]: (input) =>
+          suggestNextPrompt({
+            ...input,
+            cwd: config.cwd,
+            textGeneration,
+            enabled: clientSettings.getSettings.pipe(
+              Effect.map((settings) => settings.promptSuggestionsEnabled),
+            ),
+            readShell: () => projectionSnapshotQuery.getThreadShellById(input.threadId),
+            readThread: () => projectionSnapshotQuery.getThreadDetailById(input.threadId),
+          }),
         [WS_METHODS.agentBrowserGrant]: (input) =>
           observeRpcEffect(
             WS_METHODS.agentBrowserGrant,
@@ -991,6 +1092,19 @@ const makeWsRpcLayer = (
             ),
             { "rpc.aggregate": "orchestration" },
           ),
+        [ORCHESTRATION_WS_METHODS.getThreadAgentConversations]: (input) =>
+          observeRpcEffect(
+            ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+            projectionSnapshotQuery.getThreadAgentConversations(input).pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestrationGetSnapshotError({
+                    message: "Could not load agent conversations.",
+                  }),
+              ),
+            ),
+            { "rpc.aggregate": "orchestration" },
+          ),
         [ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage]: (input) =>
           observeRpcEffect(
             ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage,
@@ -1117,6 +1231,10 @@ const makeWsRpcLayer = (
             ).pipe(Effect.map((providers) => ({ providers }))),
             { "rpc.aggregate": "server" },
           ),
+        [WS_METHODS.serverCheckProviderAccess]: (input) =>
+          observeRpcEffect(WS_METHODS.serverCheckProviderAccess, checkProviderAccess(input), {
+            "rpc.aggregate": "server",
+          }),
         [WS_METHODS.serverConsumeProviderRateLimitResetCredit]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverConsumeProviderRateLimitResetCredit,
@@ -1630,12 +1748,16 @@ const makeWsRpcLayer = (
                 })),
               );
               const providerStatuses = providerRegistry.streamChanges.pipe(
+                Stream.debounce(Duration.millis(PROVIDER_STATUS_DEBOUNCE_MS)),
+                // A refresh can finish writing its cache after another refresh
+                // has advanced the registry. Sample the current snapshot when
+                // publishing the coalesced change.
+                Stream.mapEffect(() => providerRegistry.getProviders),
                 Stream.map((providers) => ({
                   version: 1 as const,
                   type: "providerStatuses" as const,
                   payload: { providers },
                 })),
-                Stream.debounce(Duration.millis(PROVIDER_STATUS_DEBOUNCE_MS)),
               );
               const settingsUpdates = serverSettings.streamChanges.pipe(
                 Stream.map((settings) => redactServerSettingsForClient(settings)),

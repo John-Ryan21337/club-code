@@ -63,6 +63,8 @@ import type {
   ServerProcessResourceHistoryResult,
   ServerProviderLoginInput,
   ServerProviderLoginResult,
+  ServerProviderAccessInput,
+  ServerProviderAccessResult,
   ServerProviderUpdateInput,
   ServerProviderRuntimeRestartInput,
   ServerProviderRuntimeRestartResult,
@@ -85,6 +87,8 @@ import type {
   ClientOrchestrationCommand,
   OrchestrationShellSnapshot,
   OrchestrationShellStreamItem,
+  GetThreadAgentConversationsInput,
+  GetThreadAgentConversationsResult,
   OrchestrationThreadTurnActivityPage,
   OrchestrationThreadTurnActivityPageInput,
   OrchestrationThreadTurnWorkLogPresenceInput,
@@ -566,11 +570,14 @@ export type DesktopCompletionSpeechSynthesizeResult =
   typeof DesktopCompletionSpeechSynthesizeResultSchema.Type;
 
 export interface DesktopBridge {
+  requestMicrophoneAccess?: () => Promise<boolean>;
   getAppBranding: () => DesktopAppBranding | null;
   getLocalEnvironmentBootstrap: () => DesktopEnvironmentBootstrap | null;
   getDebugEndpointState: () => Promise<DesktopDebugEndpointState>;
   publishDebugSnapshot: (snapshot: DesktopRendererDebugSnapshot) => Promise<void>;
   getClientSettings: () => Promise<ClientSettings | null>;
+  getSettingsProfileLibrary?: () => Promise<string | null>;
+  setSettingsProfileLibrary?: (document: string) => Promise<void>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   setPowerSaveBlockerState: (state: DesktopPowerSaveBlockerState) => Promise<void>;
   getSavedEnvironmentRegistry: () => Promise<readonly PersistedSavedEnvironmentRecord[]>;
@@ -687,6 +694,7 @@ export interface LocalApi {
       readonly instanceId?: ProviderInstanceId;
     }) => Promise<ServerProviderUpdatedPayload>;
     loginProvider: (input: ServerProviderLoginInput) => Promise<ServerProviderLoginResult>;
+    checkProviderAccess: (input: ServerProviderAccessInput) => Promise<ServerProviderAccessResult>;
     updateProvider: (input: ServerProviderUpdateInput) => Promise<ServerProviderUpdatedPayload>;
     restartProviderRuntime: (
       input: ServerProviderRuntimeRestartInput,
@@ -794,6 +802,9 @@ export interface EnvironmentApi {
     dispatchCommand: (command: ClientOrchestrationCommand) => Promise<{ sequence: number }>;
     getArchivedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
     getDeletedShellSnapshot: () => Promise<OrchestrationShellSnapshot>;
+    getThreadAgentConversations: (
+      input: GetThreadAgentConversationsInput,
+    ) => Promise<GetThreadAgentConversationsResult>;
     getThreadTurnActivityPage: (
       input: OrchestrationThreadTurnActivityPageInput,
     ) => Promise<OrchestrationThreadTurnActivityPage>;

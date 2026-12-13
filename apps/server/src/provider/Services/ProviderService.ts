@@ -11,7 +11,12 @@
  *
  * @module ProviderService
  */
+import type * as Scope from "effect/Scope";
 import type {
+  CodexExperimentalInput,
+  CodexExperimentalResult,
+  CodexThreadAttachmentsInput,
+  CodexThreadAttachmentsResult,
   AgentBrowserCompleteInput,
   AgentBrowserCompleteResult,
   AgentBrowserGrantInput,
@@ -58,6 +63,14 @@ export interface ProviderThreadReadResult {
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
+  /** This remote bridge supports ordered, durable replay and quarantine receipts. */
+  readonly persistentRuntimeJournal?: boolean;
+  readonly codexExperimental?: (
+    input: CodexExperimentalInput,
+  ) => Effect.Effect<CodexExperimentalResult, ProviderServiceError>;
+  readonly codexThreadAttachments?: (
+    input: CodexThreadAttachmentsInput,
+  ) => Effect.Effect<CodexThreadAttachmentsResult, ProviderServiceError>;
   /** Process-local agent browser grant and request broker controls. */
   readonly grantAgentBrowser?: (
     input: AgentBrowserGrantInput,
@@ -217,6 +230,15 @@ export interface ProviderServiceShape {
    * Fan-out is owned by ProviderService (not by a standalone event-bus service).
    */
   readonly streamEvents: Stream.Stream<ProviderRuntimeEvent>;
+
+  /** Acquire the canonical consumer before remote replay starts. Ancillary
+   * observers must use streamEvents; only ingestion or the durable journal
+   * owns this activation boundary. Local adapters do not need a replay gate. */
+  readonly subscribeCanonicalEvents?: () => Effect.Effect<
+    Stream.Stream<ProviderRuntimeEvent>,
+    never,
+    Scope.Scope
+  >;
 }
 
 /**

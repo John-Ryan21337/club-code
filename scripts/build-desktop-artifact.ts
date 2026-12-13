@@ -629,6 +629,45 @@ const ensureManagedWindowsNodeArchive = Effect.fn("ensureManagedWindowsNodeArchi
   return archivePath;
 });
 
+export function makeWindowsArchiveExtractionCommand(
+  archivePath: string,
+  destinationPath: string,
+  verbose: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const expandArchiveCommand = [
+    "$ErrorActionPreference = 'Stop';",
+    "Expand-Archive",
+    "-LiteralPath",
+    quotePowerShellString(archivePath),
+    "-DestinationPath",
+    quotePowerShellString(destinationPath),
+    "-Force",
+  ].join(" ");
+  // Let Windows PowerShell initialize its own module paths after a PowerShell 7 launch.
+  const windowsPowerShellEnv = Object.fromEntries(
+    Object.entries(env).filter(([key]) => key.toLowerCase() !== "psmodulepath"),
+  );
+  return ChildProcess.make(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      expandArchiveCommand,
+    ],
+    {
+      ...commandOutputOptions(verbose),
+      env: windowsPowerShellEnv,
+      extendEnv: false,
+      shell: false,
+      stdin: "ignore",
+    },
+  );
+}
+
 const extractManagedWindowsNodeArchive = Effect.fn("extractManagedWindowsNodeArchive")(function* (
   archive: ManagedWindowsNodeArchive,
   archivePath: string,
@@ -649,23 +688,7 @@ const extractManagedWindowsNodeArchive = Effect.fn("extractManagedWindowsNodeArc
 
   yield* Effect.log(`[desktop-artifact] Extracting managed Node runtime ${archive.fileName}...`);
   if (process.platform === "win32") {
-    const expandArchiveCommand = [
-      "Expand-Archive",
-      "-LiteralPath",
-      quotePowerShellString(archivePath),
-      "-DestinationPath",
-      quotePowerShellString(cacheDir),
-      "-Force",
-    ].join(" ");
-    yield* runCommand(
-      ChildProcess.make(
-        "powershell.exe",
-        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", expandArchiveCommand],
-        {
-          ...commandOutputOptions(verbose),
-        },
-      ),
-    );
+    yield* runCommand(makeWindowsArchiveExtractionCommand(archivePath, cacheDir, verbose));
   } else {
     yield* runCommand(
       ChildProcess.make("unzip", ["-q", archivePath, "-d", cacheDir], {
@@ -844,6 +867,8 @@ export function resolveMacDesktopBuildConfig(
       extendInfo: {
         NSCameraUsageDescription:
           "Club Code uses your camera only when you choose to capture a photo for a chat prompt.",
+        NSMicrophoneUsageDescription:
+          "Club Code uses your microphone only when you start an experimental Codex voice session.",
       },
       ...(signed
         ? {

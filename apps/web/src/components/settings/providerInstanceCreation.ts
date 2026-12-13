@@ -3,7 +3,7 @@ import type {
   ProviderInstanceConfig,
   ProviderInstanceId,
 } from "@cafecode/contracts";
-import { DEFAULT_LM_STUDIO_BASE_URL } from "@cafecode/contracts";
+import { DEFAULT_LM_STUDIO_BASE_URL, GROK_API_DRIVER_KIND } from "@cafecode/contracts";
 
 import { normalizeProviderAccentColor } from "../../providerInstances";
 
@@ -54,7 +54,7 @@ export function buildProviderCreationConfig(input: {
     : { ...input.config };
   return {
     driver: input.driver,
-    enabled: true,
+    enabled: input.driver !== GROK_API_DRIVER_KIND,
     ...(requestedLabel.length > 0
       ? { displayName: requestedLabel }
       : lmStudio

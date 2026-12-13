@@ -19,6 +19,11 @@ import {
   ThreadStatusLabel,
 } from "./ThreadStatusIndicators";
 import { ProjectFavicon } from "./ProjectFavicon";
+import {
+  SidebarThreadDragProvider,
+  SidebarThreadDropTarget,
+  useSidebarThreadDragSource,
+} from "./SidebarThreadDrag";
 import { autoAnimate } from "@formkit/auto-animate";
 import React, { useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -186,6 +191,8 @@ import {
 } from "./Sidebar.logic";
 import { sortThreads } from "../lib/threadSort";
 import { SidebarUpdatePill } from "./sidebar/SidebarUpdatePill";
+import { TaskAtriumLauncher } from "./atrium/TaskAtriumLauncher";
+import { SidebarAgentConversations } from "./sidebar/SidebarAgentConversations";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useIsPhysicalMobile } from "~/hooks/useMediaQuery";
 import { CommandDialogTrigger } from "./ui/command";
@@ -496,6 +503,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
+  const threadDragProps = useSidebarThreadDragSource(threadRef, renamingThreadKey === threadKey);
   const lastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
   // For grouped projects, the thread may belong to a different environment
@@ -689,6 +697,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         size="sm"
         isActive={isActive}
         data-testid={`thread-row-${thread.id}`}
+        {...threadDragProps}
         className={`${resolveThreadRowClassName({
           isActive,
           isSelected,
@@ -933,32 +942,34 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
         renderedThreads.map((thread) => {
           const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
           return (
-            <SidebarThreadRow
-              key={threadKey}
-              thread={thread}
-              projectCwd={projectCwd}
-              orderedProjectThreadKeys={orderedProjectThreadKeys}
-              isActive={activeRouteThreadKey === threadKey}
-              jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
-              appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
-              renamingThreadKey={renamingThreadKey}
-              renamingTitle={renamingTitle}
-              setRenamingTitle={setRenamingTitle}
-              renamingInputRef={renamingInputRef}
-              renamingCommittedRef={renamingCommittedRef}
-              confirmingArchiveThreadKey={confirmingArchiveThreadKey}
-              setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
-              confirmArchiveButtonRefs={confirmArchiveButtonRefs}
-              handleThreadClick={handleThreadClick}
-              navigateToThread={navigateToThread}
-              handleMultiSelectContextMenu={handleMultiSelectContextMenu}
-              handleThreadContextMenu={handleThreadContextMenu}
-              clearSelection={clearSelection}
-              commitRename={commitRename}
-              cancelRename={cancelRename}
-              attemptArchiveThread={attemptArchiveThread}
-              openPrLink={openPrLink}
-            />
+            <React.Fragment key={threadKey}>
+              <SidebarThreadRow
+                thread={thread}
+                projectCwd={projectCwd}
+                orderedProjectThreadKeys={orderedProjectThreadKeys}
+                isActive={activeRouteThreadKey === threadKey}
+                jumpLabel={threadJumpLabelByKey.get(threadKey) ?? null}
+                appSettingsConfirmThreadArchive={appSettingsConfirmThreadArchive}
+                renamingThreadKey={renamingThreadKey}
+                renamingTitle={renamingTitle}
+                setRenamingTitle={setRenamingTitle}
+                renamingInputRef={renamingInputRef}
+                renamingCommittedRef={renamingCommittedRef}
+                confirmingArchiveThreadKey={confirmingArchiveThreadKey}
+                setConfirmingArchiveThreadKey={setConfirmingArchiveThreadKey}
+                confirmArchiveButtonRefs={confirmArchiveButtonRefs}
+                handleThreadClick={handleThreadClick}
+                navigateToThread={navigateToThread}
+                handleMultiSelectContextMenu={handleMultiSelectContextMenu}
+                handleThreadContextMenu={handleThreadContextMenu}
+                clearSelection={clearSelection}
+                commitRename={commitRename}
+                cancelRename={cancelRename}
+                attemptArchiveThread={attemptArchiveThread}
+                openPrLink={openPrLink}
+              />
+              {activeRouteThreadKey === threadKey && <SidebarAgentConversations thread={thread} />}
+            </React.Fragment>
           );
         })}
 
@@ -2499,7 +2510,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
   return (
     <>
-      <div className="group/project-header relative">
+      <SidebarThreadDropTarget
+        projectRefs={project.memberProjectRefs}
+        className="group/project-header relative"
+        onMoved={() => {
+          useUiStateStore.getState().setProjectExpanded(project.projectKey, true);
+          expandThreadListForProject(project.projectKey);
+        }}
+      >
         <SidebarMenuButton
           ref={isManualProjectSorting ? dragHandleProps?.setActivatorNodeRef : undefined}
           size="sm"
@@ -2567,7 +2585,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             {newThreadShortcutLabel ? `New thread (${newThreadShortcutLabel})` : "New thread"}
           </TooltipPopup>
         </Tooltip>
-      </div>
+      </SidebarThreadDropTarget>
 
       <SidebarProjectThreadList
         projectKey={project.projectKey}
@@ -3240,6 +3258,7 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter() {
         </>
       ) : null}
       <SidebarMenu className="group-data-[collapsible=icon]:items-center">
+        <TaskAtriumLauncher />
         <SidebarMenuItem
           className={cn("flex items-center gap-1", open ? "w-full" : "justify-center")}
         >
@@ -4324,54 +4343,56 @@ export default function Sidebar() {
       ) : (
         <>
           <div className="flex min-h-0 flex-1 flex-col group-data-[collapsible=icon]:hidden">
-            <SidebarProjectsContent
-              allProjects={allProjects}
-              meetingPrivacyEnabled={meetingPrivacyEnabled}
-              primaryEnvironmentBootstrapped={primaryEnvironmentBootstrapped}
-              bootstrappedEnvironmentIds={bootstrappedEnvironmentIdSet}
-              showArm64IntelBuildWarning={showArm64IntelBuildWarning}
-              arm64IntelBuildWarningDescription={arm64IntelBuildWarningDescription}
-              desktopUpdateButtonAction={desktopUpdateButtonAction}
-              desktopUpdateButtonDisabled={desktopUpdateButtonDisabled}
-              handleDesktopUpdateButtonClick={handleDesktopUpdateButtonClick}
-              desktopDebugEnabled={desktopDebugEnabled}
-              projectSortOrder={sidebarProjectSortOrder}
-              threadSortOrder={sidebarThreadSortOrder}
-              projectGroupingMode={sidebarProjectGroupingMode}
-              threadPreviewCount={sidebarThreadPreviewCount}
-              updateSettings={updateSettings}
-              openAddProject={handleOpenAddProject}
-              showAddProjectHint={showAddProjectHint}
-              onDismissAddProjectHint={dismissAddProjectHint}
-              isManualProjectSorting={isManualProjectSorting}
-              projectDnDSensors={projectDnDSensors}
-              projectCollisionDetection={projectCollisionDetection}
-              handleProjectDragStart={handleProjectDragStart}
-              handleProjectDragEnd={handleProjectDragEnd}
-              handleProjectDragCancel={handleProjectDragCancel}
-              handleNewThread={handleNewThread}
-              archiveThread={archiveThread}
-              deleteThread={deleteThread}
-              sortedProjects={sortedProjects}
-              expandedThreadListsByProject={expandedThreadListsByProject}
-              activeRouteProjectKey={activeRouteProjectKey}
-              routeThreadKey={routeThreadKey}
-              newThreadShortcutLabel={newThreadShortcutLabel}
-              commandPaletteShortcutLabel={commandPaletteShortcutLabel}
-              threadJumpLabelByKey={visibleThreadJumpLabelByKey}
-              attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
-              expandThreadListForProject={expandThreadListForProject}
-              collapseThreadListForProject={collapseThreadListForProject}
-              dragInProgressRef={dragInProgressRef}
-              suppressProjectClickAfterDragRef={suppressProjectClickAfterDragRef}
-              suppressProjectClickForContextMenuRef={suppressProjectClickForContextMenuRef}
-              attachProjectListAutoAnimateRef={attachProjectListAutoAnimateRef}
-              projectsLength={projects.length}
-              showSidebarSearch={showSidebarSearch}
-              showSidebarMascot={showSidebarMascot}
-              sidebarBrandImage={sidebarBrandImage}
-              showSidebarAttribution={showSidebarAttribution}
-            />
+            <SidebarThreadDragProvider>
+              <SidebarProjectsContent
+                allProjects={allProjects}
+                meetingPrivacyEnabled={meetingPrivacyEnabled}
+                primaryEnvironmentBootstrapped={primaryEnvironmentBootstrapped}
+                bootstrappedEnvironmentIds={bootstrappedEnvironmentIdSet}
+                showArm64IntelBuildWarning={showArm64IntelBuildWarning}
+                arm64IntelBuildWarningDescription={arm64IntelBuildWarningDescription}
+                desktopUpdateButtonAction={desktopUpdateButtonAction}
+                desktopUpdateButtonDisabled={desktopUpdateButtonDisabled}
+                handleDesktopUpdateButtonClick={handleDesktopUpdateButtonClick}
+                desktopDebugEnabled={desktopDebugEnabled}
+                projectSortOrder={sidebarProjectSortOrder}
+                threadSortOrder={sidebarThreadSortOrder}
+                projectGroupingMode={sidebarProjectGroupingMode}
+                threadPreviewCount={sidebarThreadPreviewCount}
+                updateSettings={updateSettings}
+                openAddProject={handleOpenAddProject}
+                showAddProjectHint={showAddProjectHint}
+                onDismissAddProjectHint={dismissAddProjectHint}
+                isManualProjectSorting={isManualProjectSorting}
+                projectDnDSensors={projectDnDSensors}
+                projectCollisionDetection={projectCollisionDetection}
+                handleProjectDragStart={handleProjectDragStart}
+                handleProjectDragEnd={handleProjectDragEnd}
+                handleProjectDragCancel={handleProjectDragCancel}
+                handleNewThread={handleNewThread}
+                archiveThread={archiveThread}
+                deleteThread={deleteThread}
+                sortedProjects={sortedProjects}
+                expandedThreadListsByProject={expandedThreadListsByProject}
+                activeRouteProjectKey={activeRouteProjectKey}
+                routeThreadKey={routeThreadKey}
+                newThreadShortcutLabel={newThreadShortcutLabel}
+                commandPaletteShortcutLabel={commandPaletteShortcutLabel}
+                threadJumpLabelByKey={visibleThreadJumpLabelByKey}
+                attachThreadListAutoAnimateRef={attachThreadListAutoAnimateRef}
+                expandThreadListForProject={expandThreadListForProject}
+                collapseThreadListForProject={collapseThreadListForProject}
+                dragInProgressRef={dragInProgressRef}
+                suppressProjectClickAfterDragRef={suppressProjectClickAfterDragRef}
+                suppressProjectClickForContextMenuRef={suppressProjectClickForContextMenuRef}
+                attachProjectListAutoAnimateRef={attachProjectListAutoAnimateRef}
+                projectsLength={projects.length}
+                showSidebarSearch={showSidebarSearch}
+                showSidebarMascot={showSidebarMascot}
+                sidebarBrandImage={sidebarBrandImage}
+                showSidebarAttribution={showSidebarAttribution}
+              />
+            </SidebarThreadDragProvider>
 
             <SidebarSeparator />
           </div>

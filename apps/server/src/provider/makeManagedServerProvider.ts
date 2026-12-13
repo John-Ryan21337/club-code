@@ -17,7 +17,7 @@ import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as Semaphore from "effect/Semaphore";
+import * as Semaphore from "@cafecode/shared/InterruptSafeSemaphore";
 
 import type { ServerProviderShape } from "./Services/ServerProvider.ts";
 import { ServerSettingsError } from "@cafecode/contracts";
@@ -180,6 +180,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  readonly enrichExplicitRefresh?: (
+    snapshot: ServerProvider,
+  ) => Effect.Effect<
+    Pick<ServerProvider, "models" | "modelCatalogSource"> | undefined,
+    ServerSettingsError
+  >;
   readonly refreshAccountUsage?: (input: {
     readonly settings: Settings;
     readonly snapshot: ServerProvider;
@@ -283,6 +289,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const fullRefreshSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
     scope,
   );
+  const explicitRefreshSingleFlight = input.enrichExplicitRefresh
+    ? yield* makeSingleFlight<ServerProvider, ServerSettingsError>(scope)
+    : fullRefreshSingleFlight;
   const accountUsageSingleFlight = yield* makeSingleFlight<ServerProvider, ServerSettingsError>(
     scope,
   );
@@ -522,6 +531,33 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     return yield* fullRefreshSingleFlight.run(externallyAdmittedOperation);
   });
 
+  const enrichExplicitRefresh = input.enrichExplicitRefresh;
+  const refreshSnapshotExplicitly = enrichExplicitRefresh
+    ? Effect.gen(function* () {
+        const healthInFlight = yield* fullRefreshSingleFlight.current;
+        const health = healthInFlight ? Deferred.await(healthInFlight) : refreshSnapshot();
+        return yield* explicitRefreshSingleFlight.run(
+          health.pipe(
+            Effect.andThen(
+              snapshotMutationSemaphore.withPermits(1)(
+                Effect.gen(function* () {
+                  const state = yield* Ref.get(snapshotStateRef);
+                  const catalog = yield* enrichExplicitRefresh(state.snapshot);
+                  if (!catalog) return (yield* Ref.get(snapshotStateRef)).snapshot;
+                  const snapshot = yield* Ref.modify(snapshotStateRef, (current) => {
+                    const snapshot = { ...current.snapshot, ...catalog };
+                    return [snapshot, { ...current, snapshot }];
+                  });
+                  yield* PubSub.publish(changesPubSub, snapshot);
+                  return snapshot;
+                }),
+              ),
+            ),
+          ),
+        );
+      })
+    : undefined;
+
   const applyAccountUsageBase = Effect.fn("applyAccountUsage")(function* () {
     if (!input.refreshAccountUsage) {
       return yield* Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
@@ -737,6 +773,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       Effect.orDie,
     ),
     refresh: refreshSnapshot().pipe(Effect.tapError(Effect.logError), Effect.orDie),
+    ...(refreshSnapshotExplicitly
+      ? {
+          refreshExplicit: refreshSnapshotExplicitly.pipe(
+            Effect.tapError(Effect.logError),
+            Effect.orDie,
+          ),
+        }
+      : {}),
     ...(input.refreshAccountUsage
       ? {
           refreshAccountUsage: (options?: { readonly force?: boolean }) =>

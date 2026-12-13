@@ -8,12 +8,20 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
-import { type CodexSettings, type ModelSelection } from "@cafecode/contracts";
+import { type CodexSettings, type ModelSelection, ProviderInstanceId } from "@cafecode/contracts";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cafecode/shared/git";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import { expandHomePath } from "../pathExpansion.ts";
+import { CODEX_LMSTUDIO_ROOT_ARGS } from "../provider/codexLmStudioLaunch.ts";
+import {
+  codexRequestedReasoningEffort,
+  codexRequestedServiceTier,
+  resolveCodexReasoningEffort,
+  resolveCodexServiceTier,
+  type CodexModelCatalog,
+} from "../provider/CodexModelCatalog.ts";
 import { TextGenerationError } from "@cafecode/contracts";
 import {
   type BranchNameGenerationInput,
@@ -34,14 +42,17 @@ import {
   sanitizeThreadTitle,
   toJsonSchemaObject,
 } from "./TextGenerationUtils.ts";
-import {
-  getModelSelectionBooleanOptionValue,
-  getModelSelectionStringOptionValue,
-} from "@cafecode/shared/model";
 
 const CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT = "low";
 const CODEX_TIMEOUT_MS = 180_000;
 const encodeJsonString = Schema.encodeEffect(Schema.UnknownFromJsonString);
+
+interface CodexTextGenerationOptions {
+  readonly instanceId?: ProviderInstanceId;
+  readonly loadNativeModelCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
+  readonly getPersistentEffortFallbackCatalog?: Effect.Effect<CodexModelCatalog | undefined>;
+}
+
 /**
  * Build a Codex text-generation closure bound to a specific `CodexSettings`
  * payload. See `makeCodexAdapter` for the overall per-instance rationale.
@@ -49,6 +60,11 @@ const encodeJsonString = Schema.encodeEffect(Schema.UnknownFromJsonString);
 export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(function* (
   codexConfig: CodexSettings,
   environment: NodeJS.ProcessEnv = process.env,
+  {
+    instanceId = ProviderInstanceId.make("codex"),
+    loadNativeModelCatalog = Effect.succeed(undefined),
+    getPersistentEffortFallbackCatalog = Effect.succeed(undefined),
+  }: CodexTextGenerationOptions = {},
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -187,13 +203,36 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     const outputPath = yield* writeTempFile(operation, "codex-output", "");
 
     const runCodexCommand = Effect.fn("runCodexJson.runCodexCommand")(function* () {
-      const reasoningEffort =
-        getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
-        CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT;
+      const requestedTier = codexRequestedServiceTier(modelSelection, instanceId);
+      const requestedEffort = codexRequestedReasoningEffort(modelSelection, instanceId);
+      const needsPersistentCatalog = !codexConfig.ossMode && requestedEffort === "persistent";
+      const nativeCatalog =
+        !codexConfig.ossMode &&
+        ((requestedTier === "priority" && codexConfig.allowPaidUsage) || needsPersistentCatalog)
+          ? yield* loadNativeModelCatalog
+          : undefined;
+      const useFastMode =
+        resolveCodexServiceTier(modelSelection, requestedTier, codexConfig, nativeCatalog) ===
+        "priority";
+      const effortCatalog =
+        nativeCatalog ??
+        (needsPersistentCatalog ? yield* getPersistentEffortFallbackCatalog : undefined);
+      const reasoningEffort = resolveCodexReasoningEffort(
+        requestedEffort,
+        modelSelection.model,
+        codexConfig,
+        effortCatalog,
+        CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT,
+      );
       const command = ChildProcess.make(
         codexConfig.binaryPath || "codex",
         [
-          ...(codexConfig.ossMode ? ["--oss", "--local-provider", "lmstudio"] : []),
+          // Root LM Studio selection; `--oss` alone leaves exec's embedded
+          // app-server on `openai` (modelProviderMismatch).
+          ...(codexConfig.ossMode ? CODEX_LMSTUDIO_ROOT_ARGS : []),
+          ...(!codexConfig.ossMode && codexConfig.modelProvider !== "openai"
+            ? ["-c", `model_provider="${codexConfig.modelProvider}"`]
+            : []),
           "exec",
           "--ephemeral",
           "--skip-git-repo-check",
@@ -201,11 +240,15 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "read-only",
           "--model",
           modelSelection.model,
-          "--config",
-          `model_reasoning_effort="${reasoningEffort}"`,
-          ...(getModelSelectionBooleanOptionValue(modelSelection, "fastMode") === true
-            ? ["--config", `service_tier="fast"`]
-            : []),
+          ...(reasoningEffort === null
+            ? []
+            : [
+                "--config",
+                `model_reasoning_effort="${reasoningEffort ?? CODEX_GIT_TEXT_GENERATION_REASONING_EFFORT}"`,
+              ]),
+          // Codex Fast (`service_tier="fast"`) is a paid route; honor the
+          // selection only when the instance's `allowPaidUsage` setting is on.
+          ...(useFastMode ? ["--config", `service_tier="fast"`] : []),
           "--output-schema",
           schemaPath,
           "--output-last-message",

@@ -1,4 +1,7 @@
+import * as Stream from "effect/Stream";
+import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
+import * as Context from "effect/Context";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -6,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -25,6 +29,33 @@ const encoder = new TextEncoder();
 const encodeJsonl = (value: unknown) => encoder.encode(`${encodeUnknownJsonString(value)}\n`);
 
 it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
+  it.effect("passes lossless notification delivery through to the protocol", () =>
+    Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const client = yield* CodexClient.make(stdio, { losslessNotifications: true });
+      const pending = yield* client.raw.request("test/barrier").pipe(Effect.forkScoped);
+      yield* Queue.take(output);
+      const notifications = Array.from({ length: 2050 }, (_, index) => ({
+        method: "test/delta",
+        params: { index },
+      }));
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          [...notifications, { id: 1, result: {} }]
+            .map((message) => encodeUnknownJsonString(message))
+            .join("\n") + "\n",
+        ),
+      );
+      yield* Fiber.join(pending);
+      const received = yield* client.raw.notifications.pipe(
+        Stream.take(notifications.length),
+        Stream.runCollect,
+      );
+      assert.deepEqual(Array.from(received), notifications);
+    }).pipe(Effect.scoped),
+  );
+
   const makeHandle = () =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -35,6 +66,71 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       });
       return yield* spawner.spawn(command);
     });
+
+  it.effect("propagates pressure to native stdout and drains the ordered tail before EOF", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const recordCount = 256;
+      const child = yield* spawner.spawn(
+        ChildProcess.make(
+          process.execPath,
+          [
+            "-e",
+            `
+            const lines = require("node:readline").createInterface({ input: process.stdin });
+            const write = (value) => new Promise((resolve) =>
+              process.stdout.write(JSON.stringify(value) + "\\n", resolve)
+            );
+            lines.once("line", async (line) => {
+              const request = JSON.parse(line);
+              process.stderr.write("started" + "\\n");
+              let written = 0;
+              for (; written < ${recordCount}; written += 1) {
+                await write({
+                  method: written % 32 === 0 ? "thread/realtime/sdp" : "test/delta",
+                  params: { index: written, text: "x".repeat(16384) },
+                });
+              }
+              await write({ id: request.id, result: { accepted: true } });
+              await write({ method: "test/terminal", params: { index: written } });
+              process.exit(0);
+            });
+          `,
+          ],
+          { shell: false },
+        ),
+      );
+      const client = yield* CodexClient.layerChildProcess(child, {
+        losslessNotifications: true,
+        notificationQueueCapacity: 2,
+      }).pipe(
+        Layer.build,
+        Effect.map((context) => Context.get(context, CodexClient.CodexAppServerClient)),
+      );
+      const pending = yield* client.raw.request("test/burst").pipe(Effect.forkScoped);
+      const progress = yield* child.stderr.pipe(
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.take(1),
+        Stream.runCollect,
+      );
+      assert.deepEqual(progress, ["started"]);
+      const exit = yield* child.exitCode.pipe(Effect.forkScoped);
+      yield* TestClock.withLive(Effect.sleep("200 millis"));
+      assert.equal(exit.pollUnsafe(), undefined);
+      assert.equal(pending.pollUnsafe(), undefined);
+
+      const received = yield* Stream.runCollect(client.raw.notifications);
+      assert.deepEqual(yield* Fiber.join(pending), { accepted: true });
+      assert.equal(yield* Fiber.join(exit), 0);
+      assert.deepEqual(
+        received.map(({ params }) => (params as { index: number }).index),
+        Array.from({ length: recordCount + 1 }, (_, index) => index),
+      );
+      assert.equal(received.filter(({ method }) => method === "thread/realtime/sdp").length, 8);
+      assert.equal(received.at(-1)?.method, "test/terminal");
+    }).pipe(Effect.scoped),
+  );
 
   it.effect("initializes, handles typed server requests, and reads account and skills data", () =>
     Effect.gen(function* () {

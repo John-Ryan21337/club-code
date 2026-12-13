@@ -25,8 +25,10 @@ import { HttpClient } from "effect/unstable/http";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import { compareSemverVersions, parseSemver } from "@cafecode/shared/semver";
 import { approvedProviderCliVersion } from "@cafecode/shared/providerCompatibility";
+import { applyPaidUsagePolicyToProviderModels } from "@cafecode/shared/model";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
+import { makeClaudeAccessChecker, probeClaudeAccess } from "../ClaudeAccessPreflight.ts";
 import { ServerConfig } from "../../config.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeClaudeAdapter } from "../Layers/ClaudeAdapter.ts";
@@ -141,6 +143,11 @@ const withInstanceIdentity =
     readonly accentColor: string | undefined;
     readonly continuationGroupKey: string;
     readonly authActions: ServerProvider["authActions"] | undefined;
+    // Operator's per-instance `allowPaidUsage` setting. Off strips the Fast
+    // mode descriptor from the advertised models and publishes
+    // `paidUsagePolicy: "blocked"`; `ClaudeAdapter` and Claude text generation
+    // independently send `fastMode: false` for the same setting.
+    readonly allowPaidUsage: boolean;
   }) =>
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
@@ -150,6 +157,11 @@ const withInstanceIdentity =
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     ...(input.authActions ? { authActions: input.authActions } : {}),
     continuation: { groupKey: input.continuationGroupKey },
+    paidUsagePolicy: input.allowPaidUsage ? "allowed" : "blocked",
+    models: applyPaidUsagePolicyToProviderModels(
+      snapshot.models,
+      input.allowPaidUsage ? "allowed" : "blocked",
+    ),
     // The renderer chooses between a non-interrupting `thread.turn.steer`
     // and a per-thread follow-up that waits for a safe boundary from this
     // public snapshot,
@@ -189,6 +201,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
       const httpClient = yield* HttpClient.HttpClient;
       const eventLoggers = yield* ProviderEventLoggers;
       const processEnv = mergeProviderInstanceEnvironment(environment);
@@ -248,6 +261,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         displayName,
         accentColor,
         continuationGroupKey,
+        allowPaidUsage: effectiveConfig.allowPaidUsage,
         authActions:
           effectiveConfig.runtimeSource === "bundled" && process.platform === "win32"
             ? { login: true }
@@ -322,9 +336,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         // cannot interrupt or pause agents.
         refreshAccountUsage: ({ settings, snapshot }) =>
           supportsClaudeAccountUsage(snapshot)
-            ? probeClaudeAccountUsage(settings, snapshot.auth, effectiveEnvironment).pipe(
-                Effect.provideService(Path.Path, path),
-              )
+            ? probeClaudeAccountUsage(
+                settings,
+                snapshot.auth,
+                effectiveEnvironment,
+                undefined,
+                snapshot.accountRateLimits,
+              ).pipe(Effect.provideService(Path.Path, path))
             : Effect.succeed(undefined),
         enrichSnapshot: ({ snapshot, publishSnapshot }) =>
           enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenanceCapabilities).pipe(
@@ -347,7 +365,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
 
       yield* Ref.set(snapshotRefreshRef, snapshot.refresh);
 
+      const checkAccess = makeClaudeAccessChecker({
+        instanceId,
+        probe: (model) =>
+          probeClaudeAccess(effectiveConfig, model, effectiveEnvironment).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+      });
+
       return {
+        checkAccess,
         instanceId,
         driverKind: DRIVER_KIND,
         continuationIdentity: {

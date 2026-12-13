@@ -1,6 +1,17 @@
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/unstable/rpc/Rpc";
 import * as RpcGroup from "effect/unstable/rpc/RpcGroup";
+import { ThreadId, TurnId } from "./baseSchemas.ts";
+import {
+  CodexExperimentalInput,
+  CodexExperimentalResult,
+  CodexExperimentalError,
+} from "./codexExperimental.ts";
+import {
+  CodexThreadAttachmentsInput,
+  CodexThreadAttachmentsResult,
+  CodexThreadAttachmentsError,
+} from "./codexThreadAttachments.ts";
 
 import { ExternalLauncherError, LaunchEditorInput, LaunchTerminalInput } from "./editor.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
@@ -58,6 +69,8 @@ import {
 import {
   ServerConfigStreamEvent,
   ServerConfig,
+  ServerProviderAccessInput,
+  ServerProviderAccessResult,
   ServerProviderLoginError,
   ServerProviderLoginInput,
   ServerProviderLoginResult,
@@ -185,7 +198,10 @@ export const WS_METHODS = {
 
   // Server meta
   serverGetConfig: "server.getConfig",
+  codexThreadAttachments: "codex.threadAttachments",
+  codexExperimental: "codex.experimental",
   serverRefreshProviders: "server.refreshProviders",
+  serverCheckProviderAccess: "server.checkProviderAccess",
   serverConsumeProviderRateLimitResetCredit: "server.consumeProviderRateLimitResetCredit",
   serverLoginProvider: "server.loginProvider",
   serverUpdateProvider: "server.updateProvider",
@@ -205,6 +221,7 @@ export const WS_METHODS = {
   serverGetRuntimeLayerDiagnostics: "server.getRuntimeLayerDiagnostics",
   serverSignalProcess: "server.signalProcess",
   serverInterpretAtmosphereCommand: "server.interpretAtmosphereCommand",
+  serverSuggestNextPrompt: "server.suggestNextPrompt",
   hardwareLightingGetStatus: "hardwareLighting.getStatus",
   hardwareLightingRefresh: "hardwareLighting.refresh",
   hardwareLightingApplyFrame: "hardwareLighting.applyFrame",
@@ -254,6 +271,14 @@ export const WsServerInterpretAtmosphereCommandRpc = Rpc.make(
   },
 );
 
+export const WsServerSuggestNextPromptRpc = Rpc.make(WS_METHODS.serverSuggestNextPrompt, {
+  payload: Schema.Struct({ threadId: ThreadId, turnId: TurnId }),
+  success: Schema.Struct({
+    suggestion: Schema.NullOr(Schema.String.check(Schema.isMaxLength(500))),
+  }),
+  error: TextGenerationError,
+});
+
 export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProviders, {
   payload: Schema.Struct({
     /**
@@ -276,6 +301,11 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
     force: Schema.optional(Schema.Boolean),
   }),
   success: ServerProviderUpdatedPayload,
+});
+
+export const WsServerCheckProviderAccessRpc = Rpc.make(WS_METHODS.serverCheckProviderAccess, {
+  payload: ServerProviderAccessInput,
+  success: ServerProviderAccessResult,
 });
 
 /**
@@ -635,6 +665,15 @@ export const WsOrchestrationRepairThreadAssistantMessagesRpc = Rpc.make(
   },
 );
 
+export const WsOrchestrationGetThreadAgentConversationsRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.getThreadAgentConversations,
+  {
+    payload: OrchestrationRpcSchemas.getThreadAgentConversations.input,
+    success: OrchestrationRpcSchemas.getThreadAgentConversations.output,
+    error: OrchestrationGetSnapshotError,
+  },
+);
+
 export const WsOrchestrationGetThreadTurnActivityPageRpc = Rpc.make(
   ORCHESTRATION_WS_METHODS.getThreadTurnActivityPage,
   {
@@ -725,13 +764,25 @@ export const WsSubscribeUsageStatsRpc = Rpc.make(WS_METHODS.subscribeUsageStats,
 });
 
 export const WsRpcGroup = RpcGroup.make(
+  Rpc.make(WS_METHODS.codexExperimental, {
+    payload: CodexExperimentalInput,
+    success: CodexExperimentalResult,
+    error: CodexExperimentalError,
+  }),
+  Rpc.make(WS_METHODS.codexThreadAttachments, {
+    payload: CodexThreadAttachmentsInput,
+    success: CodexThreadAttachmentsResult,
+    error: CodexThreadAttachmentsError,
+  }),
   WsAgentBrowserGrantRpc,
   WsAgentBrowserRevokeRpc,
   WsAgentBrowserPollRpc,
   WsAgentBrowserCompleteRpc,
   WsServerGetConfigRpc,
   WsServerInterpretAtmosphereCommandRpc,
+  WsServerSuggestNextPromptRpc,
   WsServerRefreshProvidersRpc,
+  WsServerCheckProviderAccessRpc,
   WsServerConsumeProviderRateLimitResetCreditRpc,
   WsServerLoginProviderRpc,
   WsServerUpdateProviderRpc,
@@ -790,6 +841,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationHardDeleteThreadRpc,
   WsOrchestrationRepairAssistantMessageFromProviderJournalRpc,
   WsOrchestrationRepairThreadAssistantMessagesRpc,
+  WsOrchestrationGetThreadAgentConversationsRpc,
   WsOrchestrationGetThreadTurnActivityPageRpc,
   WsOrchestrationGetThreadTurnWorkLogPresenceRpc,
   WsOrchestrationSubscribeShellRpc,

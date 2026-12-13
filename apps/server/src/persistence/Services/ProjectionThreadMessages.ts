@@ -56,6 +56,17 @@ export const DeleteProjectionThreadMessagesInput = Schema.Struct({
 });
 export type DeleteProjectionThreadMessagesInput = typeof DeleteProjectionThreadMessagesInput.Type;
 
+export const AppendStreamingProjectionThreadMessageDeltaInput = Schema.Struct({
+  messageId: MessageId,
+  threadId: ThreadId,
+  turnId: Schema.NullOr(TurnId),
+  deltaText: Schema.String,
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+});
+export type AppendStreamingProjectionThreadMessageDeltaInput =
+  typeof AppendStreamingProjectionThreadMessageDeltaInput.Type;
+
 export const CloseStreamingProjectionThreadMessagesByTurnInput = Schema.Struct({
   threadId: ThreadId,
   turnId: TurnId,
@@ -76,6 +87,15 @@ export interface ProjectionThreadMessageRepositoryShape {
   readonly upsert: (
     message: ProjectionThreadMessage,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
+
+  /**
+   * Append assistant text in SQLite for a streaming event without an
+   * attachment update. The caller checks the turn lifecycle. A false result
+   * leaves the row untouched so the caller can use the full projection path.
+   */
+  readonly tryAppendStreamingDelta: (
+    input: AppendStreamingProjectionThreadMessageDeltaInput,
+  ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**
    * Read a projected thread message by id.
