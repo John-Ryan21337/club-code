@@ -1244,6 +1244,12 @@ const ThreadSessionReconcileTerminalCommand = Schema.Struct({
   expectedSessionUpdatedAt: IsoDateTime,
   completedAt: IsoDateTime,
   state: ReconciledTerminalTurnState,
+  expectedCodexInterruption: Schema.optionalKey(
+    Schema.Struct({
+      runtimeRevision: Schema.String,
+      journalThrough: NonNegativeInt,
+    }),
+  ),
 });
 
 const ThreadManualFollowUpAcceptCommand = Schema.Struct({

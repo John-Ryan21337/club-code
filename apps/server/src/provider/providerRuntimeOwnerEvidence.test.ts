@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  hasExitedProviderRuntimeOwner,
   hasLiveProviderRuntimeOwner,
   PROVIDER_RUNTIME_OWNER_MAX_HEARTBEAT_AGE_MS,
 } from "./providerRuntimeOwnerEvidence.ts";
@@ -43,6 +44,19 @@ describe("provider runtime owner evidence", () => {
   it("rejects a fresh-looking lease whose owner process does not exist", () => {
     const now = Date.now();
     expect(hasLiveProviderRuntimeOwner(ownerPayload({ pid: 2_147_483_647 }), now)).toBe(false);
+  });
+
+  it("does not treat a stale or missing lease as proof of an exited owner", () => {
+    const now = Date.now();
+    const stale = ownerPayload({
+      startedAtMs: now - PROVIDER_RUNTIME_OWNER_MAX_HEARTBEAT_AGE_MS - 2_000,
+      heartbeatAtMs: now - PROVIDER_RUNTIME_OWNER_MAX_HEARTBEAT_AGE_MS - 1_000,
+    });
+    expect(hasExitedProviderRuntimeOwner(stale, now)).toBe(false);
+    expect(hasExitedProviderRuntimeOwner(null, now)).toBe(false);
+    expect(hasExitedProviderRuntimeOwner({ ...stale, runtimeOwnerPid: 2_147_483_647 }, now)).toBe(
+      true,
+    );
   });
 
   it("rejects malformed owner metadata before probing a PID", () => {

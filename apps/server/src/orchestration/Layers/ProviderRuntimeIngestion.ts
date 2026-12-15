@@ -57,6 +57,7 @@ import {
   readProviderDaemonRuntimeEventCursor,
 } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
 import { TERMINAL_OWNER_CHANGED } from "../terminalSessionReconciliation.ts";
+import { makeCodexInterruptionRecovery } from "../codexInterruptionRecovery.ts";
 import { makeProviderReplayRecovery } from "../providerReplayRecovery.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
@@ -1099,6 +1100,7 @@ const make = Effect.gen(function* () {
   const pendingPlans = new Map<string, { first: number; last: number }>();
   const stagedPlans = new Map<string, { cursor: number; threadId: ThreadId }>();
   const recovery = yield* makeProviderReplayRecovery;
+  const codexRecovery = yield* makeCodexInterruptionRecovery;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
   const receiptBus = yield* RuntimeReceiptBus;
@@ -3672,6 +3674,15 @@ const make = Effect.gen(function* () {
             Effect.forkScoped,
           );
       }
+      yield* codexRecovery
+        .monitor(() => pendingProviderDaemonCursor)
+        .pipe(
+          Effect.tapError(() =>
+            Effect.logWarning("Codex interruption recovery waiting for storage"),
+          ),
+          Effect.retry({ schedule: Schedule.spaced("30 seconds") }),
+          Effect.forkScoped,
+        );
       // An idle tail must be acknowledged too. Serialize with projection so
       // checkpoint writes cannot race each other or an in-flight buffer flush.
       yield* Effect.forever(
