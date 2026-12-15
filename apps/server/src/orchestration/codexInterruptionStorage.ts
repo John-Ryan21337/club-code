@@ -51,9 +51,11 @@ const MAX_JOURNAL_ROWS = 125_000;
 const MAX_DELTA_ROWS = 256;
 
 export function readCodexInterruptionJournalEnd(sql: SqlClient.SqlClient) {
-  return sql<{ cursor: number }>`
-    SELECT COALESCE(MAX(cursor), 0) AS cursor FROM provider_daemon_events
-  `.pipe(Effect.map(([row]) => row?.cursor ?? 0));
+  return sql<{ cursor: number; daemonCursor: number }>`
+    SELECT COALESCE((SELECT MAX(cursor) FROM provider_daemon_events), 0) AS cursor,
+      COALESCE((SELECT MAX(cursor) FROM provider_daemon_events
+        WHERE owner_key = 'provider-daemon'), 0) AS "daemonCursor"
+  `.pipe(Effect.map(([row]) => row ?? { cursor: 0, daemonCursor: 0 }));
 }
 
 // Exact lifecycle checks only. Assistant item IDs can legitimately recur;
@@ -93,12 +95,21 @@ function competingJournalRow(sql: SqlClient.SqlClient, target: CodexInterruption
     ELSE 1 END`;
 }
 
+function exactThreadJournalRow(sql: SqlClient.SqlClient, threadId: ThreadId) {
+  return sql`CASE
+    WHEN instr(event_json, ${JSON.stringify(threadId)}) = 0 THEN 0
+    WHEN NOT json_valid(event_json) THEN 1
+    WHEN json_extract(event_json, '$.threadId') = ${threadId} THEN 1
+    ELSE 0 END`;
+}
+
 function readJournalPage(
   sql: SqlClient.SqlClient,
   target: CodexInterruptionJournalTarget,
   after: number,
   through: number,
   maxRows: number,
+  rejectAnyThreadEvent = false,
 ) {
   return sql<{ cursor: number; rows: number; competing: number }>`
     WITH page AS MATERIALIZED (
@@ -106,7 +117,11 @@ function readJournalPage(
       ORDER BY cursor LIMIT ${maxRows}
     )
     SELECT COALESCE(MAX(page.cursor), 0) AS cursor, COUNT(*) AS rows,
-      COALESCE(MAX(${competingJournalRow(sql, target)}), 0) AS competing
+      COALESCE(MAX(${
+        rejectAnyThreadEvent
+          ? exactThreadJournalRow(sql, target.threadId)
+          : competingJournalRow(sql, target)
+      }), 0) AS competing
     FROM page JOIN provider_daemon_events journal ON journal.cursor = page.cursor
   `.pipe(Effect.map(([page]) => page));
 }
@@ -144,13 +159,14 @@ export function hasCompetingCodexJournalChanges(
       through,
       Number.MAX_SAFE_INTEGER,
       MAX_DELTA_ROWS + 1,
+      true,
     );
     if (!page || page.competing || page.rows > MAX_DELTA_ROWS) return true;
-    // A failed projection can be inserted at an older daemon cursor, so this
-    // small, already retention-bounded table is checked at commit.
+    // A projection failure can preserve undelivered text at an older cursor.
+    // Check the retention-bounded table even when the journal cursor is stable.
     const failures = yield* sql`
       SELECT 1 FROM provider_projection_failures
-      WHERE ${competingJournalRow(sql, target)} = 1
+      WHERE ${exactThreadJournalRow(sql, target.threadId)} = 1
       LIMIT 1
     `;
     return failures.length > 0;

@@ -1,4 +1,4 @@
-﻿# Codex recovery after a lost terminal notification
+# Codex recovery after a lost terminal notification
 
 Codex app-server normally reports the exact turn outcome with `turn/completed`.
 A daemon can exit after Codex persists an interruption to its rollout and before
@@ -11,8 +11,10 @@ the thread, an exact Codex instance and resume binding, a confirmed absent
 runtime owner, and a complete native `turn_aborted` record with reason
 `interrupted` for the projected running turn. Club Code checks the original
 rollout's identity and looks for conflicting records before updating storage.
-It keeps the saved Codex resume cursor, preserves the assistant text already
-received, and closes the streaming row. It never starts Codex, replays input,
+The ingestion worker persists buffered assistant text for that exact turn
+before closing its streaming row. An unresolved proposal or a newer journal
+record for the same thread defers recovery. Club Code keeps the Codex resume
+cursor and never starts Codex, replays input,
 or continues a goal as part of recovery. The next explicit user input follows
 the usual session resume path.
 

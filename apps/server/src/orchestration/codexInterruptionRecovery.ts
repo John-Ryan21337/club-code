@@ -5,6 +5,7 @@ import {
   ProviderDriverKind,
   type ProviderSession,
   ThreadId,
+  type TurnId,
 } from "@cafecode/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -22,16 +23,30 @@ import { recordProviderRuntimeIngestionRecovery } from "../providerDaemon/Provid
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   codexRuntimeBindingRevision,
+  hasCompetingCodexJournalChanges,
   hasCompetingCodexJournalHistory,
   readCodexInterruptionJournalEnd,
   readRunningCodexBinding,
 } from "./codexInterruptionStorage.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
-import { buildTerminalSessionReconciliationCommand } from "./terminalSessionReconciliation.ts";
+import {
+  buildTerminalSessionReconciliationCommand,
+  canReconcileTerminalSession,
+} from "./terminalSessionReconciliation.ts";
+
+export interface CodexInterruptionRecoveryRequest {
+  readonly command: NonNullable<ReturnType<typeof buildTerminalSessionReconciliationCommand>>;
+  readonly sessionId: string;
+  readonly runtimeRevision: string;
+  readonly journalThrough: number;
+  readonly isCaughtUp: () => boolean;
+  readonly readNativeInterruption: Effect.Effect<string | undefined>;
+}
 
 const PAGE_SIZE = 8;
 const RECOVERY_INTERVAL_MS = 15_000;
+const SETTLEMENT_EVIDENCE_TIMEOUT = "1 second";
 const PROVIDER = ProviderDriverKind.make("codex");
 const decodeSettings = Schema.decodeUnknownExit(CodexSettings);
 const decodeRuntimePayload = Schema.decodeUnknownSync(
@@ -84,7 +99,7 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
       LIMIT ${PAGE_SIZE}
     `;
     afterThreadId = rows.length === PAGE_SIZE ? (rows.at(-1)?.threadId ?? "") : "";
-    if (!rows.length) return;
+    if (!rows.length) return [];
 
     const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
     const instances = deriveProviderInstanceConfigMap(yield* settings.getSettings);
@@ -183,31 +198,58 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
           };
       }).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
     );
-    const proven = commands.filter((item) => item !== undefined);
-    if (!proven.length) return;
-
-    for (const item of proven) {
-      const journalThrough = yield* readCodexInterruptionJournalEnd(sql);
-      if (yield* hasCompetingCodexJournalHistory(sql, item.target, journalThrough)) continue;
-      const current = yield* provider.listSessionsInventory();
-      if (!current.available || !isDetached(current.sessions, item.target.threadId, item.sessionId))
-        continue;
-      if ((yield* item.readNativeInterruption) !== item.target.completedAt) continue;
-      const result = yield* engine
-        .dispatch({
-          ...item.command,
-          expectedCodexInterruption: { runtimeRevision: item.runtimeRevision, journalThrough },
-        })
-        .pipe(Effect.exit);
-      if (Exit.isSuccess(result)) {
-        recordProviderRuntimeIngestionRecovery("succeeded");
-      } else {
-        recordProviderRuntimeIngestionRecovery("inconclusive");
-      }
-    }
+    return commands.filter((item) => item !== undefined);
   });
 
-  const monitor = (readProgress: () => number) =>
+  // The ingestion worker owns the settlement step so the turn's last accepted
+  // deltas become durable before a terminal projection can close the message.
+  const settle = <E>(
+    request: CodexInterruptionRecoveryRequest,
+    flush: (threadId: ThreadId, turnId: TurnId) => Effect.Effect<boolean, E>,
+  ) =>
+    Effect.gen(function* () {
+      const { command, sessionId, runtimeRevision, journalThrough } = request;
+      if (!request.isCaughtUp()) return;
+      const current = Option.getOrUndefined(
+        yield* provider
+          .listSessionsInventory()
+          .pipe(Effect.timeoutOption(SETTLEMENT_EVIDENCE_TIMEOUT)),
+      );
+      if (!current?.available || !isDetached(current.sessions, command.threadId, sessionId)) return;
+      const thread = Option.getOrUndefined(yield* snapshots.getThreadShellById(command.threadId));
+      if (
+        !thread ||
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null ||
+        thread.hasPendingApprovals ||
+        thread.hasPendingUserInput ||
+        thread.manualFollowUpCount > 0 ||
+        !canReconcileTerminalSession(thread, command)
+      )
+        return;
+      const binding = yield* readRunningCodexBinding(sql, command.threadId);
+      if (!binding || codexRuntimeBindingRevision(binding) !== runtimeRevision) return;
+      if (yield* hasCompetingCodexJournalChanges(sql, command, journalThrough)) return;
+      if (!(yield* flush(command.threadId, command.turnId))) return;
+      const nativeInterruption = Option.getOrUndefined(
+        yield* request.readNativeInterruption.pipe(
+          Effect.timeoutOption(SETTLEMENT_EVIDENCE_TIMEOUT),
+        ),
+      );
+      if (nativeInterruption !== command.completedAt) return;
+      const result = yield* engine
+        .dispatch({
+          ...command,
+          expectedCodexInterruption: { runtimeRevision, journalThrough },
+        })
+        .pipe(Effect.exit);
+      recordProviderRuntimeIngestionRecovery(Exit.isSuccess(result) ? "succeeded" : "inconclusive");
+    });
+
+  const monitor = (
+    readProgress: () => number,
+    enqueue: (request: CodexInterruptionRecoveryRequest) => Effect.Effect<void>,
+  ) =>
     Effect.gen(function* () {
       const [startup] = yield* sql<{ boundary: number | null; ack: number | null }>`
       SELECT (SELECT MAX(cursor) FROM provider_daemon_events WHERE owner_key='provider-daemon') AS boundary,
@@ -216,10 +258,23 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
       let interval = 2_000;
       while (true) {
         yield* Effect.sleep(interval);
-        if (Math.max(startup?.ack ?? 0, readProgress()) < (startup?.boundary ?? 0)) continue;
-        yield* recoverPage;
+        const consumed = () => Math.max(startup?.ack ?? 0, readProgress());
+        if (consumed() < (startup?.boundary ?? 0)) continue;
+        for (const item of yield* recoverPage) {
+          const { cursor: journalThrough, daemonCursor } =
+            yield* readCodexInterruptionJournalEnd(sql);
+          if (yield* hasCompetingCodexJournalHistory(sql, item.target, journalThrough)) continue;
+          yield* enqueue({
+            command: item.command,
+            sessionId: item.sessionId,
+            runtimeRevision: item.runtimeRevision,
+            journalThrough,
+            isCaughtUp: () => consumed() >= daemonCursor,
+            readNativeInterruption: item.readNativeInterruption,
+          });
+        }
         interval = afterThreadId === "" ? RECOVERY_INTERVAL_MS : 2_000;
       }
     });
-  return { monitor };
+  return { monitor, settle };
 });

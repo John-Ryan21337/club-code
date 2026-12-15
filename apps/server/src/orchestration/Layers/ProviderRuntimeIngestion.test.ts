@@ -468,6 +468,11 @@ describe("ProviderRuntimeIngestion", () => {
     "aggregate-reopen",
     "aggregate-completion-deferred",
     "rollout-changed-after-inventory",
+    "streaming-tail",
+    "buffered-tail",
+    "pending-plan",
+    "staged-plan",
+    "unconsumed-tail",
   ] as const)(
     "uses exact native interruption evidence with %s journal or binding state",
     async (scenario) => {
@@ -480,10 +485,33 @@ describe("ProviderRuntimeIngestion", () => {
       const sessionId = created.slice(0, 8) + "-" + created.slice(8) + "-7000-8000-0123456789ab";
       const threadId = ThreadId.make("restart-recovery-thread");
       const turnId = TurnId.make("restart-recovery-turn");
-      const messageId = MessageId.make("restart-recovery-message");
+      const streamingTail = scenario === "streaming-tail";
+      const bufferedTail = scenario === "buffered-tail";
+      const withTail = streamingTail || bufferedTail;
+      const itemId = RuntimeItemId.make("restart-recovery-item");
+      const messageId = MessageId.make(
+        withTail ? "assistant:" + itemId : "restart-recovery-message",
+      );
       const legacy = scenario === "legacy-default-settings";
       const instanceId = ProviderInstanceId.make(legacy ? "codex" : "restart-recovery-codex");
       const driver = ProviderDriverKind.make("codex");
+      const deltaEvents: ProviderRuntimeEvent[] = ["Hello", " world"].map((delta, index) => ({
+        type: "content.delta",
+        eventId: asEventId("restart-recovery-tail-" + index),
+        threadId,
+        turnId,
+        provider: driver,
+        providerInstanceId: instanceId,
+        itemId,
+        createdAt,
+        payload: { streamKind: "assistant_text", delta },
+      }));
+      const pendingPlan: ProviderRuntimeEvent = {
+        ...deltaEvents[0]!,
+        type: "turn.proposed.delta",
+        eventId: asEventId("restart-recovery-proposal"),
+        payload: { delta: "Unresolved proposal" },
+      };
       const record = (type: string, payload: Record<string, unknown>) =>
         JSON.stringify({ timestamp: completedAt, type, payload });
       const rollout = path.join(directory, `rollout-2026-01-01T00-00-00-${sessionId}.jsonl`);
@@ -532,6 +560,7 @@ describe("ProviderRuntimeIngestion", () => {
               },
             }
           : {
+              enableAssistantStreaming: !bufferedTail,
               providerInstances: { [instanceId]: { driver, enabled: true, config: { homePath } } },
             },
         beforeDispatch: (command) =>
@@ -541,6 +570,17 @@ describe("ProviderRuntimeIngestion", () => {
               !command.expectedCodexInterruption
             )
               return;
+            if (scenario === "unconsumed-tail") {
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+                    VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(deltaEvents[0])})`;
+                  }),
+                ),
+              );
+            }
             if (scenario === "successor-binding") {
               yield* Effect.promise(() =>
                 harness.run(
@@ -631,15 +671,17 @@ describe("ProviderRuntimeIngestion", () => {
         },
         createdAt,
       });
-      await dispatch({
-        type: "thread.message.assistant.delta",
-        commandId: CommandId.make("restart-recovery-delta"),
-        threadId,
-        turnId,
-        messageId,
-        delta: "Already streamed",
-        createdAt,
-      });
+      if (!withTail) {
+        await dispatch({
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("restart-recovery-delta"),
+          threadId,
+          turnId,
+          messageId,
+          delta: "Already streamed",
+          createdAt,
+        });
+      }
       const resumeCursor = JSON.stringify({ threadId: sessionId });
       const runtimePayload = JSON.stringify({
         activeTurnId: turnId,
@@ -658,6 +700,16 @@ describe("ProviderRuntimeIngestion", () => {
           ${threadId}, 'codex', ${instanceId}, 'running', 'codex',
           ${runtimePayload}, ${resumeCursor}, ${createdAt}
         )`;
+          if (withTail || scenario === "pending-plan") {
+            for (const event of withTail ? deltaEvents : [pendingPlan]) {
+              yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+              VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(event)})`;
+            }
+          }
+          if (scenario === "staged-plan") {
+            yield* sql`INSERT INTO provider_pending_plans (plan_id, thread_id, through_cursor, markdown, created_at)
+              VALUES ('restart-recovery-staged-plan', ${threadId}, 1, 'Unresolved proposal', ${createdAt})`;
+          }
           if (scenario === "contiguous") {
             for (const eventId of ["assistant-one", "assistant-two"]) {
               const event = {
@@ -688,6 +740,8 @@ describe("ProviderRuntimeIngestion", () => {
               VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(originalStart)})`;
             yield* sql`INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
             VALUES ('provider-daemon-runtime-ingestion', 3, ${createdAt})`;
+            yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+            VALUES ('provider-supervisor', ${createdAt}, '{"type":"unrelated supervisor activity"}')`;
           }
         }),
       );
@@ -696,11 +750,30 @@ describe("ProviderRuntimeIngestion", () => {
           ?.state,
       ).toBe("running");
       await harness.start();
-      const blocked = scenario !== "empty" && scenario !== "contiguous" && !legacy;
+      await waitForEventLoopTurn();
+      if (withTail) {
+        for (const [index, event] of deltaEvents.entries()) {
+          harness.emit(attachProviderDaemonRuntimeEventCursor(event, index + 1));
+        }
+        await waitForEventLoopTurn();
+        await harness.drain();
+        const beforeRecovery = (await harness.readModel()).threads.find(
+          (thread) => thread.id === threadId,
+        )?.messages;
+        expect(beforeRecovery?.map((message) => message.text)).toEqual(
+          streamingTail ? ["Hello"] : [],
+        );
+      }
+      if (scenario === "pending-plan") {
+        harness.emit(attachProviderDaemonRuntimeEventCursor(pendingPlan, 1));
+      }
+      const blocked = scenario !== "empty" && scenario !== "contiguous" && !legacy && !withTail;
       if (blocked) {
         if (
           scenario === "inventory-unavailable" ||
-          scenario === "rollout-changed-after-inventory"
+          scenario === "rollout-changed-after-inventory" ||
+          scenario === "pending-plan" ||
+          scenario === "staged-plan"
         ) {
           await expect
             .poll(() => inventoryReads, { timeout: 10_000 })
@@ -738,7 +811,11 @@ describe("ProviderRuntimeIngestion", () => {
         expect(repaired.latestTurn).toMatchObject({ turnId, completedAt, recovered: true });
         expect(repaired.session).toMatchObject({ status: "interrupted", activeTurnId: null });
         expect(repaired.messages).toEqual([
-          expect.objectContaining({ id: messageId, text: "Already streamed", streaming: false }),
+          expect.objectContaining({
+            id: messageId,
+            text: withTail ? "Hello world" : "Already streamed",
+            streaming: false,
+          }),
         ]);
       }
       const [binding] = await harness.run(

@@ -226,6 +226,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     readRunningCodexBinding(sql, threadId),
                     sql`SELECT 1 FROM projection_thread_goals
                           WHERE thread_id = ${threadId} AND status = 'active'
+                        UNION ALL SELECT 1 FROM provider_pending_plans
+                          WHERE thread_id = ${threadId}
                         UNION ALL SELECT 1 FROM projection_turns
                           WHERE thread_id = ${threadId} AND turn_id IS NOT ${turnId}
                             AND state IN ('pending', 'running')
