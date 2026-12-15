@@ -64,13 +64,19 @@ function competingJournalRow(sql: SqlClient.SqlClient, target: CodexInterruption
     WHEN NOT (instr(event_json, '"turn.started"') > 0 OR
               instr(event_json, '"turn.completed"') > 0 OR
               instr(event_json, '"turn.aborted"') > 0 OR
-              instr(event_json, '"runtime.error"') > 0) THEN 0
+              instr(event_json, '"runtime.error"') > 0 OR
+              instr(event_json, '"codex.aggregateTurn/completionDeferred"') > 0 OR
+              instr(event_json, '"codex.aggregateTurn/reopened"') > 0) THEN 0
     WHEN NOT json_valid(event_json) THEN 1
-    WHEN json_extract(event_json, '$.threadId') IS NOT ${target.threadId} OR
-         json_extract(event_json, '$.type') NOT IN ('turn.started', 'turn.completed', 'turn.aborted', 'runtime.error') THEN 0
+    WHEN json_extract(event_json, '$.threadId') IS NOT ${target.threadId} THEN 0
+    WHEN json_extract(event_json, '$.turnId') = ${target.turnId} AND
+         json_extract(event_json, '$.raw.method') IN (
+           'codex.aggregateTurn/completionDeferred', 'codex.aggregateTurn/reopened'
+         ) THEN 1
+    WHEN json_extract(event_json, '$.type') NOT IN ('turn.started', 'turn.completed', 'turn.aborted', 'runtime.error') THEN 0
     WHEN json_extract(event_json, '$.type') = 'turn.started' THEN
-      CASE WHEN json_extract(event_json, '$.turnId') = ${target.turnId} THEN 0
-           WHEN julianday(json_extract(event_json, '$.createdAt')) < julianday(${target.completedAt}) THEN 0
+      CASE WHEN json_extract(event_json, '$.createdAt') GLOB '????-??-??T??:??:??*Z' AND
+                julianday(json_extract(event_json, '$.createdAt')) < julianday(${target.completedAt}) THEN 0
            ELSE 1 END
     WHEN json_extract(event_json, '$.turnId') IS NOT ${target.turnId} THEN 0
     WHEN json_extract(event_json, '$.provider') IS NOT 'codex' OR

@@ -19,6 +19,7 @@ import {
   RuntimeRequestId,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   ProjectId,
@@ -461,6 +462,12 @@ describe("ProviderRuntimeIngestion", () => {
     "successor-binding",
     "competing-terminal",
     "inventory-unavailable",
+    "legacy-default-settings",
+    "same-turn-start-after-abort",
+    "same-turn-start-ambiguous-time",
+    "aggregate-reopen",
+    "aggregate-completion-deferred",
+    "rollout-changed-after-inventory",
   ] as const)(
     "uses exact native interruption evidence with %s journal or binding state",
     async (scenario) => {
@@ -474,12 +481,14 @@ describe("ProviderRuntimeIngestion", () => {
       const threadId = ThreadId.make("restart-recovery-thread");
       const turnId = TurnId.make("restart-recovery-turn");
       const messageId = MessageId.make("restart-recovery-message");
-      const instanceId = ProviderInstanceId.make("restart-recovery-codex");
+      const legacy = scenario === "legacy-default-settings";
+      const instanceId = ProviderInstanceId.make(legacy ? "codex" : "restart-recovery-codex");
       const driver = ProviderDriverKind.make("codex");
       const record = (type: string, payload: Record<string, unknown>) =>
         JSON.stringify({ timestamp: completedAt, type, payload });
+      const rollout = path.join(directory, `rollout-2026-01-01T00-00-00-${sessionId}.jsonl`);
       fs.writeFileSync(
-        path.join(directory, `rollout-2026-01-01T00-00-00-${sessionId}.jsonl`),
+        rollout,
         [
           record("session_meta", { id: sessionId, timestamp: "2026-01-01T00:00:00.000Z" }),
           record("event_msg", { type: "task_started", turn_id: turnId }),
@@ -489,10 +498,23 @@ describe("ProviderRuntimeIngestion", () => {
         ].join("\n"),
       );
       let guardReached = false;
+      let inventoryReads = 0;
       const nextCursor = JSON.stringify({ threadId: "successor-native-session" });
       const harness = await createHarness({
         deferIngestionStart: true,
         sessionInventoryAvailable: () => scenario !== "inventory-unavailable",
+        observeSessionInventoryRead: Effect.sync(() => {
+          inventoryReads++;
+          if (scenario === "rollout-changed-after-inventory" && inventoryReads === 2) {
+            fs.appendFileSync(
+              rollout,
+              record("event_msg", {
+                type: "task_started",
+                turn_id: "successor-native-turn",
+              }) + "\n",
+            );
+          }
+        }),
         afterDispatch: (command) =>
           Effect.sync(() => {
             if (
@@ -502,11 +524,16 @@ describe("ProviderRuntimeIngestion", () => {
               guardReached = true;
             }
           }),
-        serverSettings: {
-          providerInstances: {
-            [instanceId]: { driver, enabled: true, config: { homePath } },
-          },
-        },
+        serverSettings: legacy
+          ? {
+              providers: {
+                ...DEFAULT_SERVER_SETTINGS.providers,
+                codex: { ...DEFAULT_SERVER_SETTINGS.providers.codex, homePath },
+              },
+            }
+          : {
+              providerInstances: { [instanceId]: { driver, enabled: true, config: { homePath } } },
+            },
         beforeDispatch: (command) =>
           Effect.gen(function* () {
             if (
@@ -525,15 +552,40 @@ describe("ProviderRuntimeIngestion", () => {
                 ),
               );
             }
-            if (scenario === "competing-terminal" || scenario === "contiguous") {
+            const newStart =
+              scenario === "same-turn-start-after-abort" ||
+              scenario === "same-turn-start-ambiguous-time" ||
+              scenario === "aggregate-reopen";
+            if (
+              scenario === "competing-terminal" ||
+              scenario === "contiguous" ||
+              scenario === "aggregate-completion-deferred" ||
+              newStart
+            ) {
               const event = {
-                type: "turn.completed",
+                type: newStart
+                  ? "turn.started"
+                  : scenario === "aggregate-completion-deferred"
+                    ? "runtime.warning"
+                    : "turn.completed",
                 eventId: "new-journal-event",
                 threadId: scenario === "contiguous" ? "unrelated-thread" : threadId,
                 provider: driver,
                 providerInstanceId: instanceId,
                 turnId,
-                createdAt: completedAt,
+                createdAt:
+                  scenario === "same-turn-start-ambiguous-time"
+                    ? "2026-01-01"
+                    : scenario === "aggregate-reopen" ||
+                        scenario === "aggregate-completion-deferred"
+                      ? createdAt
+                      : completedAt,
+                raw:
+                  scenario === "aggregate-reopen"
+                    ? { method: "codex.aggregateTurn/reopened" }
+                    : scenario === "aggregate-completion-deferred"
+                      ? { method: "codex.aggregateTurn/completionDeferred" }
+                      : undefined,
                 payload: { state: "completed" },
               };
               yield* Effect.promise(() =>
@@ -622,8 +674,20 @@ describe("ProviderRuntimeIngestion", () => {
               yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
               VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(event)})`;
             }
+            const originalStart = {
+              type: "turn.started",
+              eventId: "original-start",
+              threadId,
+              turnId,
+              provider: driver,
+              providerInstanceId: instanceId,
+              createdAt,
+              raw: { method: "turn/started" },
+            };
+            yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+              VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(originalStart)})`;
             yield* sql`INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
-            VALUES ('provider-daemon-runtime-ingestion', 2, ${createdAt})`;
+            VALUES ('provider-daemon-runtime-ingestion', 3, ${createdAt})`;
           }
         }),
       );
@@ -632,12 +696,29 @@ describe("ProviderRuntimeIngestion", () => {
           ?.state,
       ).toBe("running");
       await harness.start();
-      const blocked = scenario !== "empty" && scenario !== "contiguous";
+      const blocked = scenario !== "empty" && scenario !== "contiguous" && !legacy;
       if (blocked) {
-        if (scenario === "inventory-unavailable") {
+        if (
+          scenario === "inventory-unavailable" ||
+          scenario === "rollout-changed-after-inventory"
+        ) {
           await expect
-            .poll(harness.countSessionInventoryReads, { timeout: 10_000 })
-            .toBeGreaterThan(0);
+            .poll(() => inventoryReads, { timeout: 10_000 })
+            .toBeGreaterThanOrEqual(scenario === "inventory-unavailable" ? 1 : 2);
+          // Wait across Node I/O so a late terminal dispatch would be observed.
+          await waitForThread(
+            harness.readModel,
+            (thread) => thread.latestTurn?.state === "interrupted",
+            500,
+            threadId,
+          ).then(
+            () => {
+              throw new Error("Recovery used superseded evidence");
+            },
+            (error: unknown) => {
+              expect(error).toEqual(new Error("Timed out waiting for thread state"));
+            },
+          );
           expect(guardReached).toBe(false);
         } else {
           await expect.poll(() => guardReached, { timeout: 10_000 }).toBe(true);

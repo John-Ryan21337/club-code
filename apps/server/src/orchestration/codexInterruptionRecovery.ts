@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { readCodexRolloutInterruption } from "../provider/codexRolloutInterruption.ts";
+import { deriveProviderInstanceConfigMap } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
 import { hasExitedProviderRuntimeOwner } from "../provider/providerRuntimeOwnerEvidence.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { recordProviderRuntimeIngestionRecovery } from "../providerDaemon/ProviderRuntimeIngestionProgress.ts";
@@ -86,7 +87,7 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
     if (!rows.length) return;
 
     const observedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const currentSettings = yield* settings.getSettings;
+    const instances = deriveProviderInstanceConfigMap(yield* settings.getSettings);
     let inventory: { available: boolean; sessions: ReadonlyArray<ProviderSession> } | undefined;
 
     const commands = yield* Effect.forEach(rows, ({ threadId: rawId }) =>
@@ -122,16 +123,16 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
         )
           return;
 
-        const instance = currentSettings.providerInstances[binding.providerInstanceId];
-        if (instance?.driver !== PROVIDER || instance.enabled === false) return;
+        const instance = instances[binding.providerInstanceId];
+        if (instance?.driver !== PROVIDER) return;
         const config = decodeSettings(instance.config ?? {});
-        if (Exit.isFailure(config)) return;
+        if (Exit.isFailure(config) || !(instance.enabled ?? config.value.enabled)) return;
         // Club Code's auth overlays share the physical sessions directory
         // from this same layout. There is no need to materialize an overlay.
         const layout = yield* resolveCodexHomeLayout(config.value).pipe(
           Effect.provideService(Path.Path, path),
         );
-        const completedAt = yield* Effect.promise(() =>
+        const readNativeInterruption = Effect.promise(() =>
           readCodexRolloutInterruption(layout.sharedHomePath, {
             sessionId,
             turnId: turn.turnId,
@@ -143,6 +144,7 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
             ),
           }),
         );
+        const completedAt = yield* readNativeInterruption;
         if (!completedAt) return;
         const target = {
           threadId,
@@ -172,7 +174,13 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
           payload: { state: "interrupted" },
         });
         if (command)
-          return { command, target: { ...target, completedAt }, sessionId, runtimeRevision };
+          return {
+            command,
+            target: { ...target, completedAt },
+            sessionId,
+            runtimeRevision,
+            readNativeInterruption,
+          };
       }).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
     );
     const proven = commands.filter((item) => item !== undefined);
@@ -184,6 +192,7 @@ export const makeCodexInterruptionRecovery = Effect.gen(function* () {
       const current = yield* provider.listSessionsInventory();
       if (!current.available || !isDetached(current.sessions, item.target.threadId, item.sessionId))
         continue;
+      if ((yield* item.readNativeInterruption) !== item.target.completedAt) continue;
       const result = yield* engine
         .dispatch({
           ...item.command,
