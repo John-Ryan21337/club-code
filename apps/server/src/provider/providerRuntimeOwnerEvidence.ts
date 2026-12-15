@@ -67,9 +67,12 @@ export function makeProviderRuntimeOwnerPayload(
   };
 }
 
-export function hasLiveProviderRuntimeOwner(payload: unknown, observedAtMs: number): boolean {
+function readOwner(
+  payload: unknown,
+  observedAtMs: number,
+): ProviderRuntimeOwnerEvidence | undefined {
   if (!isRecord(payload)) {
-    return false;
+    return;
   }
 
   const ownerId = payload.runtimeOwnerId;
@@ -85,13 +88,13 @@ export function hasLiveProviderRuntimeOwner(payload: unknown, observedAtMs: numb
     typeof ownerStartedAt !== "string" ||
     typeof ownerHeartbeatAt !== "string"
   ) {
-    return false;
+    return;
   }
 
   const startedAtMs = Date.parse(ownerStartedAt);
   const heartbeatAtMs = Date.parse(ownerHeartbeatAt);
   if (!Number.isFinite(startedAtMs) || !Number.isFinite(heartbeatAtMs)) {
-    return false;
+    return;
   }
 
   // Reject malformed or future-dated leases before probing an arbitrary PID.
@@ -99,11 +102,37 @@ export function hasLiveProviderRuntimeOwner(payload: unknown, observedAtMs: numb
   if (
     startedAtMs > observedAtMs + PROVIDER_RUNTIME_OWNER_MAX_FUTURE_SKEW_MS ||
     heartbeatAtMs > observedAtMs + PROVIDER_RUNTIME_OWNER_MAX_FUTURE_SKEW_MS ||
-    heartbeatAtMs + PROVIDER_RUNTIME_OWNER_MAX_FUTURE_SKEW_MS < startedAtMs ||
-    observedAtMs - heartbeatAtMs > PROVIDER_RUNTIME_OWNER_MAX_HEARTBEAT_AGE_MS
+    heartbeatAtMs + PROVIDER_RUNTIME_OWNER_MAX_FUTURE_SKEW_MS < startedAtMs
   ) {
-    return false;
+    return;
   }
 
-  return isProcessAlive(ownerPid);
+  return {
+    runtimeOwnerId: ownerId,
+    runtimeOwnerPid: ownerPid,
+    runtimeOwnerStartedAt: ownerStartedAt,
+    runtimeOwnerHeartbeatAt: ownerHeartbeatAt,
+  };
+}
+
+export function hasLiveProviderRuntimeOwner(payload: unknown, observedAtMs: number): boolean {
+  const owner = readOwner(payload, observedAtMs);
+  return (
+    owner !== undefined &&
+    observedAtMs - Date.parse(owner.runtimeOwnerHeartbeatAt) <=
+      PROVIDER_RUNTIME_OWNER_MAX_HEARTBEAT_AGE_MS &&
+    isProcessAlive(owner.runtimeOwnerPid)
+  );
+}
+
+/** Only a valid lease and an OS-confirmed absent PID permit exact crash recovery. */
+export function hasExitedProviderRuntimeOwner(payload: unknown, observedAtMs: number): boolean {
+  const owner = readOwner(payload, observedAtMs);
+  if (!owner || owner.runtimeOwnerPid > 0x7fffffff) return false;
+  try {
+    process.kill(owner.runtimeOwnerPid, 0);
+    return false;
+  } catch (error) {
+    return isRecord(error) && error.code === "ESRCH";
+  }
 }

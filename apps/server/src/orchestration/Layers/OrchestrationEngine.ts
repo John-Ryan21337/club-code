@@ -43,6 +43,12 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
+import {
+  codexRuntimeBindingRevision,
+  hasCompetingCodexJournalChanges,
+  readRunningCodexBinding,
+} from "../codexInterruptionStorage.ts";
+import { hasExitedProviderRuntimeOwner } from "../../provider/providerRuntimeOwnerEvidence.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
 import {
@@ -194,6 +200,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 if (
                   Option.isNone(thread) ||
                   thread.value.latestTurnId !== turnId ||
+                  thread.value.archivedAt !== null ||
+                  thread.value.deletedAt !== null ||
                   thread.value.pendingApprovalCount > 0 ||
                   thread.value.pendingUserInputCount > 0 ||
                   Option.isSome(pending) ||
@@ -211,6 +219,52 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                     commandType: command.type,
                     detail: "The running turn changed or has pending work.",
                   });
+                }
+                const recovery = command.expectedCodexInterruption;
+                if (recovery) {
+                  const [runtime, competing] = yield* Effect.all([
+                    readRunningCodexBinding(sql, threadId),
+                    sql`SELECT 1 FROM projection_thread_goals
+                          WHERE thread_id = ${threadId} AND status = 'active'
+                        UNION ALL SELECT 1 FROM provider_pending_plans
+                          WHERE thread_id = ${threadId}
+                        UNION ALL SELECT 1 FROM projection_turns
+                          WHERE thread_id = ${threadId} AND turn_id IS NOT ${turnId}
+                            AND state IN ('pending', 'running')
+                        UNION ALL SELECT 1 FROM projection_thread_activities
+                          WHERE thread_id = ${threadId} AND turn_id = ${turnId}
+                            AND kind = 'runtime.error' AND summary = 'Provider safety block'
+                        LIMIT 1`,
+                  ]);
+                  const observedAtMs = yield* Clock.currentTimeMillis;
+                  if (
+                    command.provider !== "codex" ||
+                    command.state !== "interrupted" ||
+                    thread.value.manualFollowUps.length > 0 ||
+                    competing.length > 0 ||
+                    !runtime ||
+                    runtime.providerInstanceId !== command.providerInstanceId ||
+                    codexRuntimeBindingRevision(runtime) !== recovery.runtimeRevision ||
+                    !hasExitedProviderRuntimeOwner(
+                      JSON.parse(runtime.runtimePayload),
+                      observedAtMs,
+                    ) ||
+                    (yield* hasCompetingCodexJournalChanges(sql, command, recovery.journalThrough))
+                  ) {
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: TERMINAL_OWNER_CHANGED,
+                    });
+                  }
+                  // The runtime row and the reconciliation event commit together.
+                  // Keep the original resume cursor for the next explicit input.
+                  yield* sql`
+                    UPDATE provider_session_runtime
+                    SET status = 'stopped', runtime_payload_json = json_set(runtime_payload_json,
+                      '$.activeTurnId', NULL, '$.lastRuntimeEvent', 'codex.rollout-interruption',
+                      '$.lastRuntimeEventAt', ${command.completedAt})
+                    WHERE thread_id = ${threadId}
+                  `;
                 }
               }
               if (command.type === "thread.session.set" && command.expectedTerminalOwner) {

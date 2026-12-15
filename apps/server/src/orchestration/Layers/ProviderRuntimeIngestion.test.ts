@@ -19,6 +19,7 @@ import {
   RuntimeRequestId,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  DEFAULT_SERVER_SETTINGS,
   EventId,
   MessageId,
   ProjectId,
@@ -129,6 +130,7 @@ function isLegacyTurnCompletedEvent(
 function createProviderServiceHarness(
   observeRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<void>,
   observeSessionInventoryRead?: Effect.Effect<void>,
+  sessionInventoryAvailable = () => true,
 ) {
   const runtimeEventPubSub = Effect.runSync(PubSub.unbounded<ProviderRuntimeEvent>());
   const runtimeSessions: ProviderSession[] = [];
@@ -152,7 +154,7 @@ function createProviderServiceHarness(
     listSessionsInventory: () =>
       readSessions.pipe(
         Effect.tap(() => observeSessionInventoryRead ?? Effect.void),
-        Effect.map((sessions) => ({ available: true, sessions })),
+        Effect.map((sessions) => ({ available: sessionInventoryAvailable(), sessions })),
       ),
     getCapabilities: () =>
       Effect.succeed({ sessionModelSwitch: "in-session", liveSteer: "unsupported" }),
@@ -281,9 +283,11 @@ describe("ProviderRuntimeIngestion", () => {
 
   async function createHarness(options?: {
     serverSettings?: Partial<ServerSettings>;
+    deferIngestionStart?: boolean;
     persistence?: typeof SqlitePersistenceMemory;
     observeRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<void>;
     observeSessionInventoryRead?: Effect.Effect<void>;
+    sessionInventoryAvailable?: () => boolean;
     wrapThreadShellRead?: (read: ThreadShellRead) => ThreadShellRead;
     /**
      * Fail specific orchestration commands so a test can prove that derived,
@@ -291,12 +295,14 @@ describe("ProviderRuntimeIngestion", () => {
      */
     beforeDispatch?: (command: OrchestrationCommand) => Effect.Effect<void>;
     failDispatch?: (command: OrchestrationCommand) => boolean;
+    afterDispatch?: (command: OrchestrationCommand) => Effect.Effect<void>;
   }) {
     const workspaceRoot = makeTempDir("t3-provider-project-");
     fs.mkdirSync(path.join(workspaceRoot, ".git"));
     const provider = createProviderServiceHarness(
       options?.observeRuntimeEvent,
       options?.observeSessionInventoryRead,
+      options?.sessionInventoryAvailable,
     );
     const persistence = options?.persistence ?? SqlitePersistenceMemory;
     const baseOrchestrationLayer = OrchestrationEngineLive.pipe(
@@ -310,7 +316,7 @@ describe("ProviderRuntimeIngestion", () => {
     const failDispatch = options?.failDispatch;
     const rejectedCommands: Array<OrchestrationCommand> = [];
     const orchestrationLayer =
-      failDispatch === undefined && !options?.beforeDispatch
+      failDispatch === undefined && !options?.beforeDispatch && !options?.afterDispatch
         ? baseOrchestrationLayer
         : Layer.effect(
             OrchestrationEngineService,
@@ -322,6 +328,7 @@ describe("ProviderRuntimeIngestion", () => {
                   if (!failDispatch?.(command)) {
                     return (options?.beforeDispatch?.(command) ?? Effect.void).pipe(
                       Effect.andThen(inner.dispatch(command)),
+                      Effect.ensuring(options?.afterDispatch?.(command) ?? Effect.void),
                     );
                   }
                   rejectedCommands.push(command);
@@ -367,8 +374,10 @@ describe("ProviderRuntimeIngestion", () => {
     const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
     const ingestion = await runtime.runPromise(Effect.service(ProviderRuntimeIngestionService));
     const receiptBus = await runtime.runPromise(Effect.service(RuntimeReceiptBus));
-    scope = await Effect.runPromise(Scope.make("sequential"));
-    await Effect.runPromise(ingestion.start().pipe(Scope.provide(scope)));
+    const ingestionScope = await Effect.runPromise(Scope.make("sequential"));
+    scope = ingestionScope;
+    const start = () => Effect.runPromise(ingestion.start().pipe(Scope.provide(ingestionScope)));
+    if (!options?.deferIngestionStart) await start();
     const drain = () => Effect.runPromise(ingestion.drain);
 
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -443,8 +452,426 @@ describe("ProviderRuntimeIngestion", () => {
         harnessRuntime.runPromise(effect),
       rejectedCommands,
       drain,
+      start,
     };
   }
+
+  it.each([
+    "empty",
+    "contiguous",
+    "successor-binding",
+    "competing-terminal",
+    "inventory-unavailable",
+    "legacy-default-settings",
+    "same-turn-start-after-abort",
+    "same-turn-start-ambiguous-time",
+    "aggregate-reopen",
+    "aggregate-completion-deferred",
+    "rollout-changed-after-inventory",
+    "streaming-tail",
+    "buffered-tail",
+    "pending-plan",
+    "staged-plan",
+    "unconsumed-tail",
+    "previous-turn-failure",
+    "unknown-turn-failure",
+    "current-turn-failure",
+  ] as const)(
+    "uses exact native interruption evidence with %s journal or binding state",
+    async (scenario) => {
+      const homePath = makeTempDir("t3-codex-interruption-home-");
+      const directory = path.join(homePath, "sessions", "2026", "01", "01");
+      fs.mkdirSync(directory, { recursive: true });
+      const createdAt = "2026-01-01T00:01:00.000Z";
+      const completedAt = "2026-01-01T00:02:00.000Z";
+      const created = Date.parse("2026-01-01T00:00:00.000Z").toString(16).padStart(12, "0");
+      const sessionId = created.slice(0, 8) + "-" + created.slice(8) + "-7000-8000-0123456789ab";
+      const threadId = ThreadId.make("restart-recovery-thread");
+      const turnId = TurnId.make("restart-recovery-turn");
+      const previousTurnId = TurnId.make("restart-recovery-previous-turn");
+      const previousStartedAt = "2026-01-01T00:00:10.000Z";
+      const previousCompletedAt = "2026-01-01T00:00:20.000Z";
+      const previousFailure = scenario === "previous-turn-failure";
+      const streamingTail = scenario === "streaming-tail";
+      const bufferedTail = scenario === "buffered-tail";
+      const withTail = streamingTail || bufferedTail;
+      const itemId = RuntimeItemId.make("restart-recovery-item");
+      const messageId = MessageId.make(
+        withTail ? "assistant:" + itemId : "restart-recovery-message",
+      );
+      const legacy = scenario === "legacy-default-settings";
+      const instanceId = ProviderInstanceId.make(legacy ? "codex" : "restart-recovery-codex");
+      const driver = ProviderDriverKind.make("codex");
+      const deltaEvents: ProviderRuntimeEvent[] = ["Hello", " world"].map((delta, index) => ({
+        type: "content.delta",
+        eventId: asEventId("restart-recovery-tail-" + index),
+        threadId,
+        turnId,
+        provider: driver,
+        providerInstanceId: instanceId,
+        itemId,
+        createdAt,
+        payload: { streamKind: "assistant_text", delta },
+      }));
+      const pendingPlan: ProviderRuntimeEvent = {
+        ...deltaEvents[0]!,
+        type: "turn.proposed.delta",
+        eventId: asEventId("restart-recovery-proposal"),
+        payload: { delta: "Unresolved proposal" },
+      };
+      const record = (type: string, payload: Record<string, unknown>) =>
+        JSON.stringify({ timestamp: completedAt, type, payload });
+      const rollout = path.join(directory, `rollout-2026-01-01T00-00-00-${sessionId}.jsonl`);
+      fs.writeFileSync(
+        rollout,
+        [
+          record("session_meta", { id: sessionId, timestamp: "2026-01-01T00:00:00.000Z" }),
+          record("event_msg", { type: "task_started", turn_id: turnId }),
+          record("event_msg", { type: "turn_aborted", turn_id: turnId, reason: "interrupted" }),
+          record("event_msg", { type: "item_completed", turn_id: turnId }),
+          "",
+        ].join("\n"),
+      );
+      let guardReached = false;
+      let inventoryReads = 0;
+      const nextCursor = JSON.stringify({ threadId: "successor-native-session" });
+      const harness = await createHarness({
+        deferIngestionStart: true,
+        sessionInventoryAvailable: () => scenario !== "inventory-unavailable",
+        observeSessionInventoryRead: Effect.sync(() => {
+          inventoryReads++;
+          if (scenario === "rollout-changed-after-inventory" && inventoryReads === 2) {
+            fs.appendFileSync(
+              rollout,
+              record("event_msg", {
+                type: "task_started",
+                turn_id: "successor-native-turn",
+              }) + "\n",
+            );
+          }
+        }),
+        afterDispatch: (command) =>
+          Effect.sync(() => {
+            if (
+              command.type === "thread.session.reconcile-terminal" &&
+              command.expectedCodexInterruption
+            ) {
+              guardReached = true;
+            }
+          }),
+        serverSettings: legacy
+          ? {
+              providers: {
+                ...DEFAULT_SERVER_SETTINGS.providers,
+                codex: { ...DEFAULT_SERVER_SETTINGS.providers.codex, homePath },
+              },
+            }
+          : {
+              enableAssistantStreaming: !bufferedTail,
+              providerInstances: { [instanceId]: { driver, enabled: true, config: { homePath } } },
+            },
+        beforeDispatch: (command) =>
+          Effect.gen(function* () {
+            if (
+              command.type !== "thread.session.reconcile-terminal" ||
+              !command.expectedCodexInterruption
+            )
+              return;
+            if (scenario === "unconsumed-tail") {
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+                    VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(deltaEvents[0])})`;
+                  }),
+                ),
+              );
+            }
+            if (scenario === "current-turn-failure") {
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`INSERT INTO provider_projection_failures (cursor, owner_key, event_json)
+                    VALUES (1, 'provider-projection-failure', ${JSON.stringify(deltaEvents[0])})`;
+                  }),
+                ),
+              );
+            }
+            if (scenario === "successor-binding") {
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`UPDATE provider_session_runtime SET resume_cursor_json = ${nextCursor}
+                WHERE thread_id = ${threadId}`;
+                  }),
+                ),
+              );
+            }
+            const newStart =
+              scenario === "same-turn-start-after-abort" ||
+              scenario === "same-turn-start-ambiguous-time" ||
+              scenario === "aggregate-reopen";
+            if (
+              scenario === "competing-terminal" ||
+              scenario === "contiguous" ||
+              scenario === "aggregate-completion-deferred" ||
+              newStart
+            ) {
+              const event = {
+                type: newStart
+                  ? "turn.started"
+                  : scenario === "aggregate-completion-deferred"
+                    ? "runtime.warning"
+                    : "turn.completed",
+                eventId: "new-journal-event",
+                threadId: scenario === "contiguous" ? "unrelated-thread" : threadId,
+                provider: driver,
+                providerInstanceId: instanceId,
+                turnId,
+                createdAt:
+                  scenario === "same-turn-start-ambiguous-time"
+                    ? "2026-01-01"
+                    : scenario === "aggregate-reopen" ||
+                        scenario === "aggregate-completion-deferred"
+                      ? createdAt
+                      : completedAt,
+                raw:
+                  scenario === "aggregate-reopen"
+                    ? { method: "codex.aggregateTurn/reopened" }
+                    : scenario === "aggregate-completion-deferred"
+                      ? { method: "codex.aggregateTurn/completionDeferred" }
+                      : undefined,
+                payload: { state: "completed" },
+              };
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+                VALUES ('provider-daemon', ${completedAt}, ${JSON.stringify(event)})`;
+                  }),
+                ),
+              );
+            }
+          }),
+      });
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("restart-recovery-create"),
+        threadId,
+        projectId: ProjectId.make("project-1"),
+        title: "Restart recovery",
+        modelSelection: { instanceId, model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      });
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("restart-recovery-running"),
+        threadId,
+        session: {
+          threadId,
+          providerName: "codex",
+          providerInstanceId: instanceId,
+          status: "running",
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          updatedAt: createdAt,
+          lastError: null,
+        },
+        createdAt,
+      });
+      if (!withTail) {
+        await dispatch({
+          type: "thread.message.assistant.delta",
+          commandId: CommandId.make("restart-recovery-delta"),
+          threadId,
+          turnId,
+          messageId,
+          delta: "Already streamed",
+          createdAt,
+        });
+      }
+      const resumeCursor = JSON.stringify({ threadId: sessionId });
+      const runtimePayload = JSON.stringify({
+        activeTurnId: turnId,
+        runtimeOwnerId: "00000000-0000-4000-8000-0123456789ab",
+        runtimeOwnerPid: 2_147_483_647,
+        runtimeOwnerStartedAt: createdAt,
+        runtimeOwnerHeartbeatAt: createdAt,
+      });
+      await harness.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO provider_session_runtime (
+          thread_id, provider_name, provider_instance_id, status, adapter_key,
+          runtime_payload_json, resume_cursor_json, last_seen_at
+        ) VALUES (
+          ${threadId}, 'codex', ${instanceId}, 'running', 'codex',
+          ${runtimePayload}, ${resumeCursor}, ${createdAt}
+        )`;
+          if (withTail || scenario === "pending-plan") {
+            for (const event of withTail ? deltaEvents : [pendingPlan]) {
+              yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+              VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(event)})`;
+            }
+          }
+          if (previousFailure) {
+            yield* sql`INSERT INTO projection_turns (thread_id, turn_id, state, requested_at,
+              started_at, completed_at, checkpoint_files_json)
+              VALUES (${threadId}, ${previousTurnId}, 'completed', ${previousStartedAt},
+                ${previousStartedAt}, ${previousCompletedAt}, '[]')`;
+          }
+          if (previousFailure || scenario === "unknown-turn-failure") {
+            const failedDelta = {
+              ...deltaEvents[0],
+              turnId: previousTurnId,
+              createdAt: previousStartedAt,
+            };
+            yield* sql`INSERT INTO provider_projection_failures (cursor, owner_key, event_json)
+            VALUES (1, 'provider-projection-failure', ${JSON.stringify(failedDelta)})`;
+          }
+          if (scenario === "staged-plan") {
+            yield* sql`INSERT INTO provider_pending_plans (plan_id, thread_id, through_cursor, markdown, created_at)
+              VALUES ('restart-recovery-staged-plan', ${threadId}, 1, 'Unresolved proposal', ${createdAt})`;
+          }
+          if (scenario === "contiguous") {
+            for (const eventId of ["assistant-one", "assistant-two"]) {
+              const event = {
+                type: "item.completed",
+                eventId,
+                threadId,
+                turnId,
+                provider: driver,
+                providerInstanceId: instanceId,
+                itemId: "repeated-assistant-item",
+                createdAt,
+                payload: { itemType: "assistant_message" },
+              };
+              yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+              VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(event)})`;
+            }
+            const originalStart = {
+              type: "turn.started",
+              eventId: "original-start",
+              threadId,
+              turnId,
+              provider: driver,
+              providerInstanceId: instanceId,
+              createdAt,
+              raw: { method: "turn/started" },
+            };
+            yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+              VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(originalStart)})`;
+            yield* sql`INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
+            VALUES ('provider-daemon-runtime-ingestion', 3, ${createdAt})`;
+            yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
+            VALUES ('provider-supervisor', ${createdAt}, '{"type":"unrelated supervisor activity"}')`;
+          }
+        }),
+      );
+      expect(
+        (await harness.readModel()).threads.find((thread) => thread.id === threadId)?.latestTurn
+          ?.state,
+      ).toBe("running");
+      await harness.start();
+      await waitForEventLoopTurn();
+      if (withTail) {
+        for (const [index, event] of deltaEvents.entries()) {
+          harness.emit(attachProviderDaemonRuntimeEventCursor(event, index + 1));
+        }
+        await waitForEventLoopTurn();
+        await harness.drain();
+        const beforeRecovery = (await harness.readModel()).threads.find(
+          (thread) => thread.id === threadId,
+        )?.messages;
+        expect(beforeRecovery?.map((message) => message.text)).toEqual(
+          streamingTail ? ["Hello"] : [],
+        );
+      }
+      if (scenario === "pending-plan") {
+        harness.emit(attachProviderDaemonRuntimeEventCursor(pendingPlan, 1));
+      }
+      const blocked =
+        scenario !== "empty" &&
+        scenario !== "contiguous" &&
+        !legacy &&
+        !withTail &&
+        !previousFailure;
+      if (blocked) {
+        if (
+          scenario === "inventory-unavailable" ||
+          scenario === "rollout-changed-after-inventory" ||
+          scenario === "pending-plan" ||
+          scenario === "staged-plan" ||
+          scenario === "unknown-turn-failure"
+        ) {
+          await expect
+            .poll(() => inventoryReads, { timeout: 10_000 })
+            .toBeGreaterThanOrEqual(scenario === "inventory-unavailable" ? 1 : 2);
+          // Wait across Node I/O so a late terminal dispatch would be observed.
+          await waitForThread(
+            harness.readModel,
+            (thread) => thread.latestTurn?.state === "interrupted",
+            500,
+            threadId,
+          ).then(
+            () => {
+              throw new Error("Recovery used superseded evidence");
+            },
+            (error: unknown) => {
+              expect(error).toEqual(new Error("Timed out waiting for thread state"));
+            },
+          );
+          expect(guardReached).toBe(false);
+        } else {
+          await expect.poll(() => guardReached, { timeout: 10_000 }).toBe(true);
+        }
+        const unchanged = (await harness.readModel()).threads.find(
+          (thread) => thread.id === threadId,
+        );
+        expect(unchanged?.latestTurn?.state).toBe("running");
+        expect(unchanged?.messages[0]?.streaming).toBe(true);
+      } else {
+        const repaired = await waitForThread(
+          harness.readModel,
+          (thread) => thread.latestTurn?.state === "interrupted",
+          10_000,
+          threadId,
+        );
+        expect(repaired.latestTurn).toMatchObject({ turnId, completedAt, recovered: true });
+        expect(repaired.session).toMatchObject({ status: "interrupted", activeTurnId: null });
+        expect(repaired.messages).toEqual([
+          expect.objectContaining({
+            id: messageId,
+            text: withTail ? "Hello world" : "Already streamed",
+            streaming: false,
+          }),
+        ]);
+      }
+      const [binding] = await harness.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ status: string; cursor: string; turnId: string | null }>`
+          SELECT status, resume_cursor_json AS cursor, json_extract(runtime_payload_json, '$.activeTurnId') AS turnId
+          FROM provider_session_runtime WHERE thread_id = ${threadId}`;
+        }),
+      );
+      expect(binding).toEqual({
+        status: blocked ? "running" : "stopped",
+        cursor: scenario === "successor-binding" ? nextCursor : resumeCursor,
+        turnId: blocked ? turnId : null,
+      });
+    },
+  );
 
   async function createQueuedBurstHarness(
     fenceEventId: EventId,

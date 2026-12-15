@@ -28,6 +28,7 @@ import { readCafeCodeEnv } from "@cafecode/shared/compatEnv";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -57,6 +58,10 @@ import {
   readProviderDaemonRuntimeEventCursor,
 } from "../../providerDaemon/ProviderDaemonRuntimeCursor.ts";
 import { TERMINAL_OWNER_CHANGED } from "../terminalSessionReconciliation.ts";
+import {
+  makeCodexInterruptionRecovery,
+  type CodexInterruptionRecoveryRequest,
+} from "../codexInterruptionRecovery.ts";
 import { makeProviderReplayRecovery } from "../providerReplayRecovery.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import {
@@ -164,6 +169,11 @@ type RuntimeIngestionInput =
   | {
       source: "domain";
       event: RuntimeIngestionDomainEvent;
+    }
+  | {
+      source: "codex-interruption-recovery";
+      request: CodexInterruptionRecoveryRequest;
+      done: Deferred.Deferred<void>;
     }
   | { source: "accounting-retry" }
   | { source: "checkpoint" };
@@ -1084,21 +1094,20 @@ const make = Effect.gen(function* () {
     return providerCursor === undefined ? {} : { providerCursor };
   };
   let replayCoverageThrough = 0;
-  const pendingChunks = new Map<
-    MessageId,
-    {
-      first: number;
-      last: number;
-      commandId: CommandId;
-      threadId: ThreadId;
-      messageId: MessageId;
-      turnId?: TurnId;
-      createdAt: string;
-    }
-  >();
-  const pendingPlans = new Map<string, { first: number; last: number }>();
+  interface PendingAssistantChunk {
+    first: number;
+    last: number;
+    commandId: CommandId;
+    threadId: ThreadId;
+    messageId: MessageId;
+    turnId?: TurnId;
+    createdAt: string;
+  }
+  const pendingChunks = new Map<MessageId, PendingAssistantChunk>();
+  const pendingPlans = new Map<string, { first: number; last: number; threadId: ThreadId }>();
   const stagedPlans = new Map<string, { cursor: number; threadId: ThreadId }>();
   const recovery = yield* makeProviderReplayRecovery;
+  const codexRecovery = yield* makeCodexInterruptionRecovery;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
   const receiptBus = yield* RuntimeReceiptBus;
@@ -1774,6 +1783,56 @@ const make = Effect.gen(function* () {
       replayBarrier.release("plan:" + planId);
     });
 
+  const persistPendingAssistantChunk = (key: MessageId, chunk: PendingAssistantChunk) =>
+    Effect.gen(function* () {
+      const delta = yield* readBufferedAssistantText(key);
+      if (delta.length) {
+        yield* dispatchProjection({
+          type: "thread.message.assistant.delta",
+          commandId: chunk.commandId,
+          providerCursor: chunk.last,
+          threadId: chunk.threadId,
+          messageId: chunk.messageId,
+          ...(chunk.turnId ? { turnId: chunk.turnId } : {}),
+          createdAt: chunk.createdAt,
+          delta,
+        });
+      }
+      yield* clearBufferedAssistantText(key);
+    });
+
+  const flushCodexInterruption = (threadId: ThreadId, turnId: TurnId) =>
+    Effect.gen(function* () {
+      // Proposal completion has a separate handoff. Keep it available to the
+      // normal ingestion path while it has no authoritative disposition.
+      for (const plan of stagedPlans.values()) {
+        if (plan.threadId === threadId) return false;
+      }
+      for (const plan of pendingPlans.values()) {
+        if (plan.threadId === threadId) return false;
+      }
+      for (const plan of yield* Cache.values(bufferedProposedPlanById)) {
+        if (plan.threadId === threadId) return false;
+      }
+      const chunks = [...pendingChunks].filter(
+        ([, chunk]) => chunk.threadId === threadId && chunk.turnId === turnId,
+      );
+      for (const messageId of yield* getAssistantMessageIdsForTurn(threadId, turnId)) {
+        const key = streamKey(threadId, messageId);
+        // A native journal recovery can only commit text with a proven cursor.
+        if (
+          pendingChunks.get(key)?.turnId !== turnId &&
+          (yield* readBufferedAssistantText(key)).length
+        )
+          return false;
+      }
+      for (const [key, chunk] of chunks) {
+        if (!(yield* readBufferedAssistantText(key)).length) return false;
+        yield* persistPendingAssistantChunk(key, chunk);
+      }
+      return true;
+    });
+
   // Even one quiet partial answer must not pin a busy journal. Spill only
   // after sustained interleaving, serialized with the normal completion path.
   const releaseOldBuffers = (cursor: number) =>
@@ -1782,20 +1841,7 @@ const make = Effect.gen(function* () {
       if (through < replayBarrier.firstPending()) return;
       for (const [key, chunk] of pendingChunks) {
         if (chunk.first > through) break;
-        const delta = yield* readBufferedAssistantText(key);
-        if (delta.length) {
-          yield* dispatchProjection({
-            type: "thread.message.assistant.delta",
-            commandId: chunk.commandId,
-            providerCursor: chunk.last,
-            threadId: chunk.threadId,
-            messageId: chunk.messageId,
-            ...(chunk.turnId ? { turnId: chunk.turnId } : {}),
-            createdAt: chunk.createdAt,
-            delta,
-          });
-        }
-        yield* clearBufferedAssistantText(key);
+        yield* persistPendingAssistantChunk(key, chunk);
       }
       for (const [id, range] of pendingPlans) {
         if (range.first > through) break;
@@ -2967,6 +3013,7 @@ const make = Effect.gen(function* () {
             pendingPlans.set(planId, {
               first: pendingPlans.get(planId)?.first ?? cursor,
               last: cursor,
+              threadId: thread.id,
             });
             replayBarrier.hold("plan:" + planId, cursor);
           }
@@ -3470,8 +3517,18 @@ const make = Effect.gen(function* () {
   const processInputSafely = (
     input: RuntimeIngestionInput,
     projectionIsNoop?: Effect.Effect<boolean, ProjectionRepositoryError>,
-  ) =>
-    input.source === "checkpoint"
+  ) => {
+    if (input.source === "codex-interruption-recovery") {
+      return codexRecovery.settle(input.request, flushCodexInterruption).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Codex interruption recovery could not settle pending ingestion"),
+        ),
+        Effect.ensuring(Deferred.succeed(input.done, undefined)),
+      );
+    }
+    return input.source === "checkpoint"
       ? persistProviderDaemonCursor({ force: true }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -3541,6 +3598,7 @@ const make = Effect.gen(function* () {
               });
             }),
           );
+  };
 
   const makeBatchProcessor = (inputs: ReadonlyArray<RuntimeIngestionInput>) => {
     const stableProjectionSequence = orchestrationEngine.stableProjectionSequence;
@@ -3672,6 +3730,23 @@ const make = Effect.gen(function* () {
             Effect.forkScoped,
           );
       }
+      yield* codexRecovery
+        .monitor(
+          () => pendingProviderDaemonCursor,
+          (request) =>
+            Effect.gen(function* () {
+              const done = yield* Deferred.make<void>();
+              yield* worker.enqueue({ source: "codex-interruption-recovery", request, done });
+              yield* Deferred.await(done);
+            }),
+        )
+        .pipe(
+          Effect.tapError(() =>
+            Effect.logWarning("Codex interruption recovery waiting for storage"),
+          ),
+          Effect.retry({ schedule: Schedule.spaced("30 seconds") }),
+          Effect.forkScoped,
+        );
       // An idle tail must be acknowledged too. Serialize with projection so
       // checkpoint writes cannot race each other or an in-flight buffer flush.
       yield* Effect.forever(
