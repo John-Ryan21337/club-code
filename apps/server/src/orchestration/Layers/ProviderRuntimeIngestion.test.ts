@@ -473,6 +473,9 @@ describe("ProviderRuntimeIngestion", () => {
     "pending-plan",
     "staged-plan",
     "unconsumed-tail",
+    "previous-turn-failure",
+    "unknown-turn-failure",
+    "current-turn-failure",
   ] as const)(
     "uses exact native interruption evidence with %s journal or binding state",
     async (scenario) => {
@@ -485,6 +488,10 @@ describe("ProviderRuntimeIngestion", () => {
       const sessionId = created.slice(0, 8) + "-" + created.slice(8) + "-7000-8000-0123456789ab";
       const threadId = ThreadId.make("restart-recovery-thread");
       const turnId = TurnId.make("restart-recovery-turn");
+      const previousTurnId = TurnId.make("restart-recovery-previous-turn");
+      const previousStartedAt = "2026-01-01T00:00:10.000Z";
+      const previousCompletedAt = "2026-01-01T00:00:20.000Z";
+      const previousFailure = scenario === "previous-turn-failure";
       const streamingTail = scenario === "streaming-tail";
       const bufferedTail = scenario === "buffered-tail";
       const withTail = streamingTail || bufferedTail;
@@ -577,6 +584,17 @@ describe("ProviderRuntimeIngestion", () => {
                     const sql = yield* SqlClient.SqlClient;
                     yield* sql`INSERT INTO provider_daemon_events (owner_key, emitted_at, event_json)
                     VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(deltaEvents[0])})`;
+                  }),
+                ),
+              );
+            }
+            if (scenario === "current-turn-failure") {
+              yield* Effect.promise(() =>
+                harness.run(
+                  Effect.gen(function* () {
+                    const sql = yield* SqlClient.SqlClient;
+                    yield* sql`INSERT INTO provider_projection_failures (cursor, owner_key, event_json)
+                    VALUES (1, 'provider-projection-failure', ${JSON.stringify(deltaEvents[0])})`;
                   }),
                 ),
               );
@@ -706,6 +724,21 @@ describe("ProviderRuntimeIngestion", () => {
               VALUES ('provider-daemon', ${createdAt}, ${JSON.stringify(event)})`;
             }
           }
+          if (previousFailure) {
+            yield* sql`INSERT INTO projection_turns (thread_id, turn_id, state, requested_at,
+              started_at, completed_at, checkpoint_files_json)
+              VALUES (${threadId}, ${previousTurnId}, 'completed', ${previousStartedAt},
+                ${previousStartedAt}, ${previousCompletedAt}, '[]')`;
+          }
+          if (previousFailure || scenario === "unknown-turn-failure") {
+            const failedDelta = {
+              ...deltaEvents[0],
+              turnId: previousTurnId,
+              createdAt: previousStartedAt,
+            };
+            yield* sql`INSERT INTO provider_projection_failures (cursor, owner_key, event_json)
+            VALUES (1, 'provider-projection-failure', ${JSON.stringify(failedDelta)})`;
+          }
           if (scenario === "staged-plan") {
             yield* sql`INSERT INTO provider_pending_plans (plan_id, thread_id, through_cursor, markdown, created_at)
               VALUES ('restart-recovery-staged-plan', ${threadId}, 1, 'Unresolved proposal', ${createdAt})`;
@@ -767,13 +800,19 @@ describe("ProviderRuntimeIngestion", () => {
       if (scenario === "pending-plan") {
         harness.emit(attachProviderDaemonRuntimeEventCursor(pendingPlan, 1));
       }
-      const blocked = scenario !== "empty" && scenario !== "contiguous" && !legacy && !withTail;
+      const blocked =
+        scenario !== "empty" &&
+        scenario !== "contiguous" &&
+        !legacy &&
+        !withTail &&
+        !previousFailure;
       if (blocked) {
         if (
           scenario === "inventory-unavailable" ||
           scenario === "rollout-changed-after-inventory" ||
           scenario === "pending-plan" ||
-          scenario === "staged-plan"
+          scenario === "staged-plan" ||
+          scenario === "unknown-turn-failure"
         ) {
           await expect
             .poll(() => inventoryReads, { timeout: 10_000 })

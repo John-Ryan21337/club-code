@@ -162,11 +162,36 @@ export function hasCompetingCodexJournalChanges(
       true,
     );
     if (!page || page.competing || page.rows > MAX_DELTA_ROWS) return true;
-    // A projection failure can preserve undelivered text at an older cursor.
-    // Check the retention-bounded table even when the journal cursor is stable.
+    // An undelivered projection for this turn still matters after its journal
+    // row is pruned. A failure from a provably closed earlier turn can remain
+    // in the retention-bounded table without blocking the current turn.
     const failures = yield* sql`
       SELECT 1 FROM provider_projection_failures
-      WHERE ${exactThreadJournalRow(sql, target.threadId)} = 1
+      WHERE CASE
+        WHEN ${exactThreadJournalRow(sql, target.threadId)} = 0 THEN 0
+        WHEN NOT json_valid(event_json) THEN 1
+        WHEN json_type(event_json, '$.turnId') IS NOT 'text'
+          OR json_extract(event_json, '$.providerRefs.childProviderThreadId') IS NOT NULL
+          OR json_extract(event_json, '$.compaction') IS NOT NULL THEN 1
+        WHEN EXISTS (
+          SELECT 1
+          FROM projection_turns previous
+          JOIN projection_turns current
+            ON current.thread_id = previous.thread_id AND current.turn_id = ${target.turnId}
+          WHERE previous.thread_id = ${target.threadId}
+            AND previous.turn_id = json_extract(event_json, '$.turnId')
+            AND previous.turn_id <> current.turn_id
+            AND previous.state IN ('completed', 'interrupted', 'error')
+            AND current.state = 'running'
+            AND previous.completed_at GLOB '????-??-??T??:??:??*Z'
+            AND COALESCE(current.started_at, current.requested_at) GLOB '????-??-??T??:??:??*Z'
+            AND json_extract(event_json, '$.createdAt') GLOB '????-??-??T??:??:??*Z'
+            AND julianday(previous.completed_at) <
+              julianday(COALESCE(current.started_at, current.requested_at))
+            AND julianday(json_extract(event_json, '$.createdAt')) <
+              julianday(COALESCE(current.started_at, current.requested_at))
+        ) THEN 0
+        ELSE 1 END = 1
       LIMIT 1
     `;
     return failures.length > 0;
